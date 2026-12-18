@@ -9,45 +9,25 @@
                 <input id="pocket_phone_enabled" type="checkbox" />
                 <span>启用小手机</span>
             </label>
-            <label class="checkbox_label" for="pocket_phone_show_fab">
+            <label class="checkbox_label pp-fab-setting" for="pocket_phone_show_fab">
                 <input id="pocket_phone_show_fab" type="checkbox" />
-                <span>额外显示右下角悬浮按钮（默认从左下二级菜单「小手机」进入）</span>
+                <span>启用悬浮小气泡</span>
+                <span id="pocket_phone_fab_preview" aria-hidden="true"></span>
             </label>
             <label class="checkbox_label" for="pocket_phone_sync_main">
                 <input id="pocket_phone_sync_main" type="checkbox" />
                 <span>关闭小手机时自动导入主聊天（默认开：整段只写一轮；优先压缩记忆，否则原文；&lt;phone&gt; 包裹）</span>
             </label>
-            <label class="checkbox_label" for="pocket_phone_inject_main">
-                <input id="pocket_phone_inject_main" type="checkbox" />
-                <span>生成时注入酒馆开场白 + 主聊天近期上下文（建议开启）</span>
+            <label class="checkbox_label" for="pocket_phone_confirm_exit">
+                <input id="pocket_phone_confirm_exit" type="checkbox" />
+                <span>退出小手机前询问确认</span>
             </label>
-
+            <small>主聊天记录和角色设定请在小手机「预设」中管理。</small>
             <hr />
-            <h4>短信 API</h4>
-            <div class="flex-container flexGap5 flexFlowColumn">
-                <label>
-                    <input type="radio" name="pocket_phone_api_mode" value="st" id="pocket_phone_api_mode_st" />
-                    <span>使用酒馆当前聊天 API</span>
-                </label>
-                <label>
-                    <input type="radio" name="pocket_phone_api_mode" value="custom" id="pocket_phone_api_mode_custom" />
-                    <span>使用自定义 API（OpenAI 兼容）</span>
-                </label>
-            </div>
             <div class="flex-container flexGap5 marginTop10">
-                <div id="pocket_phone_import_st_api" class="menu_button menu_button_icon">
-                    <i class="fa-solid fa-plug"></i>
-                    <span>一键接入正在使用的 API</span>
+                <div id="pocket_phone_model_settings" class="menu_button menu_button_icon">
+                    <i class="fa-solid fa-plug"></i><span>API 设置</span>
                 </div>
-            </div>
-            <small id="pocket_phone_api_hint" class="marginTop5"></small>
-            <div id="pocket_phone_custom_api_fields" class="marginTop10">
-                <label for="pocket_phone_api_url"><span>API Base URL</span></label>
-                <input id="pocket_phone_api_url" type="text" class="text_pole" placeholder="https://api.openai.com/v1" />
-                <label for="pocket_phone_api_key" class="marginTop5"><span>API Key</span></label>
-                <input id="pocket_phone_api_key" type="password" class="text_pole" placeholder="sk-..." autocomplete="off" />
-                <label for="pocket_phone_api_model" class="marginTop5"><span>Model</span></label>
-                <input id="pocket_phone_api_model" type="text" class="text_pole" placeholder="模型名" />
             </div>
             <div class="flex-container flexGap5 marginTop10">
                 <div id="pocket_phone_open_from_settings" class="menu_button menu_button_icon">
@@ -55,7 +35,7 @@
                     <span>打开小手机</span>
                 </div>
             </div>
-            <small class="marginTop10">入口：聊天输入栏左侧汉堡菜单 →「小手机」。短信/API/预设三个全屏页签。</small>
+            <small class="marginTop10">气泡跟随主题，轻点打开，拖动移位。</small>
         </div>
     </div>
 </div>

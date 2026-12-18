@@ -1,6 +1,6 @@
 /**
  * Pocket Phone — character-bound SMS for SillyTavern
- * Options-menu entry · fullscreen H5 · dual send · multi <msg> replies · editable preset
+ * Character-specific SMS with a user-editable Chat Completion preset
  */
 import { extension_settings, getContext } from '../../../extensions.js';
 import { saveSettingsDebounced, saveSettings, eventSource, event_types } from '../../../../script.js';
@@ -8,10 +8,22 @@ import { promptManager, createGenerationParameters, getChatCompletionModel, getS
 import { power_user } from '../../../power-user.js';
 import { setUserAvatar, user_avatar, getUserAvatar } from '../../../personas.js';
 
+import {
+    createIdleReply, isReply, messageContent, plainSpeech, spokenLanguage, speechSegments, splitTranslation,
+    createTagStreamParser, mergeThinkingParts, randomBubbleGapMs,
+} from './conversation.js';
+import {
+    disabledStickerPacks, enabledStickerPacks, mergeStickerPacks, parseStickerImport, removeStickerPack, restoreStickerPacks,
+    setStickerPackEnabled, stickerCatalog, stickerMeaning, stickerUrl,
+} from './stickers.js';
+import { characterVoiceIds, saveCharacterVoiceIds, fetchVoiceAudio, resolveVoiceId, voiceDefaults, voiceParts, voiceScript } from './voice-api.js';
+
+import { bindThemePage, bindBubbleDrag, floatingBubble, lineIcon, penIcon, phoneNavigation, showHomeClock } from './phone-ui.js';
+
 const MODULE_NAME = 'st-pocket-phone';
 const EXTENSION_FOLDER = `scripts/extensions/third-party/${MODULE_NAME}`;
 /** 升级 UI 结构时递增，确保旧 DOM 被重建 */
-const PP_UI_VERSION = '36';
+const PP_UI_VERSION = '61';
 const PP_EXPORT_VERSION = 1;
 /** 导入/压缩触发阈值默认值（可在总结记忆页改） */
 const DEFAULT_MEMORY_TOKEN_LIMIT = 10000;
@@ -21,19 +33,14 @@ const DEFAULT_MEMORY_TOKEN_LIMIT = 10000;
  */
 const PP_PHONE_PRESET_PREFIX = '📱 ';
 
-/** AIRP 向：聚焦情感互动与有趣梗的默认压缩提示词 */
-const DEFAULT_MEMORY_SUMMARY_PROMPT = `你是 AIRP / 情感向角色扮演的记忆编辑。请将「手机短信记录」压缩为可继续扮演的长期记忆摘要。
-
-优先保留：
-- 情感节奏与关系变化（暧昧、别扭、吃醋、心动、和解等）
-- 两人之间的有趣梗、暗号、口头禅、内部笑话
-- 关键约定、未兑现承诺、悬念钩子
-- 对后续互动有用的性格/边界线索
-
-刻意淡化：寒暄废话、重复确认、纯行程流水账（除非影响剧情）。
-
-写法：中文短散文，200～500 字；不要条目堆砌；不要复述整段聊天。
-只输出摘要正文。`;
+const LEGACY_PHONE_PRESET_NAME = '口袋小手机预设-v1';
+const PHONE_PRESET_NAME = '口袋小手机预设-v1.1';
+const BUNDLED_PRESET_NAME = PP_PHONE_PRESET_PREFIX + PHONE_PRESET_NAME;
+const DEFAULT_HISTORY_COUNT = 50;
+const TRANSLATION_ENTRY = 'pp_phone_multilang';
+const STICKER_ENTRY = 'pp_phone_stickers';
+let bundledPhonePreset;
+let installingPhoneDefaults;
 
 /** 官方音色服务（默认 URL / 模型列表） */
 const BUILTIN_VOICE_PROVIDERS = Object.freeze({
@@ -66,92 +73,23 @@ const BUILTIN_VOICE_PROVIDERS = Object.freeze({
             'eleven_turbo_v2_5',
             'eleven_flash_v2_5',
         ]),
-        defaultModel: 'eleven_v4',
+        defaultModel: 'eleven_multilingual_v2',
         family: 'elevenlabs',
     }),
 });
 
-/**
- * 发给对话模型的「语音条写法」默认提示词（按厂商+模型族）
- * 依据官方：MiniMax T2A 圆括号语气词 / emotion；ElevenLabs v3/v4 Audio Tags。
- */
-const DEFAULT_VOICE_TAG_PROMPTS = Object.freeze({
-    'minimax:speech-2.8': `【语音条协议 · MiniMax speech-2.8】
-低频使用语音：输出 <voice>…</voice>；单次最多 2 条；多数轮次不要用。
-按 MiniMax T2A 官方规则写正文：
-1) 句首可用方括号情绪（对应 voice_setting.emotion）：[happy] [sad] [angry] [fearful] [disgusted] [surprised] [calm] [fluent] [whisper]
-2) 文中可插官方语气词（英文圆括号，仅 2.8 系列）：(laughs) (chuckle) (coughs) (clear-throat) (groans) (breath) (pant) (inhale) (exhale) (gasps) (sniffs) (sighs) (snorts) (burps) (lip-smacking) (humming) (hissing) (emm) (sneezes)
-3) 停顿用 <#0.5#>（秒）
-示例：<voice>[happy] 真的假的(laughs) <#0.3#> 我马上过去</voice>
-禁止使用 ElevenLabs 的 [laughs]/[whispers] 这类方括号 Audio Tags。`,
-
-    'minimax:default': `【语音条协议 · MiniMax】
-低频使用：<voice>[情绪] 文本</voice>；单次最多 2 条。
-情绪仅限官方枚举：happy / sad / angry / fearful / disgusted / surprised / calm / fluent / whisper
-停顿可用 <#0.5#>。
-示例：<voice>[sad] 算了… <#0.4#> 你先忙吧</voice>
-不要用 ElevenLabs 方括号反应标签（如 [laughs] [sighs]）。`,
-
-    'elevenlabs:v4': `【语音条协议 · ElevenLabs v4 / Audio Tags】
-低频使用：<voice>…</voice>；单次最多 2 条；多数轮次不要用。
-按 ElevenLabs 官方 Audio Tags（方括号）写表演提示，标签会被当成演绎指令而非朗读文字：
-- 情绪/语气：[curious] [excited] [frustrated] [sorrowful] [calm] [mischievously]
-- 演绎：[whispers] [shouts] [tired]
-- 反应：[laughs] [sighs] [clears throat] [gasps]
-- 停顿：[pause] [short pause] [long pause]
-可组合：<voice>[tired][sighs] 今天好长啊… [pause] 你还在吗</voice>
-不要改写成 MiniMax 的 (laughs) 圆括号语气词，也不要把情绪写成仅有的 [happy] 短枚举体系。`,
-
-    'elevenlabs:v3': `【语音条协议 · ElevenLabs v3 / Audio Tags】
-低频使用：<voice>…</voice>；单次最多 2 条。
-使用方括号 Audio Tags（v3 不支持 SSML break）：[whispers] [laughs] [sighs] [excited] [worried] [pause] [short pause] [long pause] 等。
-示例：<voice>[whispers] 其实… [pause] [laughs] 没事</voice>
-不要用 MiniMax 圆括号语气词 (laughs)/(sighs)。`,
-
-    'elevenlabs:default': `【语音条协议 · ElevenLabs】
-低频使用：<voice>文本</voice>；单次最多 2 条。
-若模型支持 Audio Tags，可在文中加方括号提示如 [whispers] [laughs]；否则保持干净口语文本。
-不要使用 MiniMax 的 (laughs) 或 <#0.5#> 语法。`,
-
-    custom: `【语音条协议 · 自定义 TTS】
-低频使用：<voice>文本</voice>；单次最多 2 条。
-按你所选第三方引擎的标签规则书写；若不确定，输出干净口语即可。`,
-});
-
-const FALLBACK_PRESET = `你正在扮演角色「{{char}}」，通过手机短信回复 User。
-只输出闭合 XML 标签，标签外不要有任何文字。
-普通短信用 <msg>文本</msg>，可连发多条。语音低频用 <voice>[happy] 内容</voice>。
-口语短句，按人设决定 emoji/缩写。
-
-角色设定：
-{{char_description}}
-{{char_personality}}
-{{char_scenario}}
-
-开场白：
-{{char_first_mes}}
-
-主聊天近期：
-{{main_chat_history}}
-
-最近短信：
-{{sms_history}}
-
-User 本轮消息：
-{{user_input}}
-
-开始发送：`;
-
 const defaultSettings = Object.freeze({
     enabled: true,
     syncMainChat: true,
-    showFab: false,
+    skipExitConfirm: false,
+    autoReplyEnabled: true,
+    autoReplySeconds: 5,
+    showFab: true,
     apiMode: 'st',
     apiUrl: '',
     apiKey: '',
     apiModel: '',
     apiHint: '',
-    presetPrompt: '',
     /** 小手机当前选用的预设名（优先为「📱 xxx」池内副本），只记在扩展设置里 */
     phonePresetName: '',
     /**
@@ -163,11 +101,8 @@ const defaultSettings = Object.freeze({
     phoneSessionBorrowed: false,
     /** 小手机自有预设库存备份：name → 完整预设 JSON（扩展设置；主库另有 📱 副本文件） */
     phonePresets: {},
-    /** 气泡颜色（短信页） */
-    bubbleColors: {
-        user: '#7ddec0',
-        char: '#ffffff',
-    },
+    /** 未指定的一侧跟随当前主题和配色。 */
+    bubbleColors: { version: 2 },
     /** 按角色覆盖：头像 / 音色 ID */
     characterOverrides: {},
     /** 多语言：母语 + <i18n>中文翻译</i18n> */
@@ -190,13 +125,12 @@ const defaultSettings = Object.freeze({
      * @type {{ id: string, name: string, dataUrl: string, createdAt: number }[]}
      */
     backgroundLibrary: [],
+    /** 所有短信共用，最近导入的表情包排在前面。 */
+    stickerPacks: [],
     /** 当前启用的背景 id；空=默认 */
     activeBackgroundId: '',
-    /** 生成时注入酒馆主聊天近期消息 + 开场白 */
-    injectMainChatContext: true,
-    /** 主聊天注入条数 */
-    mainChatInjectCount: 12,
-    /** 总结压缩提示词（空=用默认 AIRP 提示词） */
+    smsHistoryCount: DEFAULT_HISTORY_COUNT,
+    /** 留空时使用当前预设附带的短信压缩模板。 */
     memorySummaryPrompt: '',
     /** 超过该 token 才压缩；导入主对话时同阈值 */
     memoryTokenLimit: DEFAULT_MEMORY_TOKEN_LIMIT,
@@ -212,17 +146,14 @@ const defaultSettings = Object.freeze({
      * voiceCustomProviders: [{ id, name, url, key, model, family }]
      * voicePromptOverrides: promptKey → 自定义提示词
      */
+    voiceConnection: 'device',
     activeVoiceProviderId: 'minimax',
     voiceProviderConfigs: {
         minimax: { key: '', model: 'speech-2.8-hd', url: 'https://api.minimax.io' },
-        elevenlabs: { key: '', model: 'eleven_v4', url: 'https://api.elevenlabs.io' },
+        elevenlabs: { key: '', model: 'eleven_multilingual_v2', url: 'https://api.elevenlabs.io' },
     },
     voiceCustomProviders: [],
     voicePromptOverrides: {},
-    /** 小手机强制条目：输出格式 / 多语言 / 风格化（空=默认文案） */
-    phoneFormatPrompt: '',
-    phoneMultilangPrompt: '',
-    phoneStylePrompt: '',
     /**
      * 旧版：charKey → messages[]
      * 新版并行：threadStore[charKey] = { activeId, threads: [{id,title,updatedAt,messages}] }
@@ -236,18 +167,6 @@ const defaultSettings = Object.freeze({
     characterRoster: {},
 });
 
-/**
- * PromptManager 强制条目。
- * 注意：必须 system_prompt=false，否则酒馆只会注入 nsfw/jailbreak 两类 system，自定义 system 条目不会进模型。
- * 不可删除靠 isPromptDeletionAllowed / detach 钩子保证。
- */
-const PP_PRESET_ENTRY = Object.freeze({
-    format: 'pp_phone_format',
-    style: 'pp_phone_style',
-    voice: 'pp_phone_voice',
-    multilang: 'pp_phone_multilang',
-});
-
 const PHONE_LANGUAGE_OPTIONS = Object.freeze([
     { id: 'en', label: '英语', native: 'English' },
     { id: 'ja', label: '日语', native: '日本語' },
@@ -259,65 +178,11 @@ const PHONE_LANGUAGE_OPTIONS = Object.freeze([
     { id: 'es', label: '西班牙语', native: 'Español' },
 ]);
 
-const DEFAULT_PHONE_FORMAT_PROMPT = [
-    '[Output Format Instructions]',
-    'Your output MUST and ONLY contain the chat messages sent by the other party.',
-    '',
-    '- **Bubble Constraint**: **Every independent message sent by the other party (text, abbreviations, emojis, etc.) MUST be strictly wrapped in `<msg>` and `</msg>`.**',
-    '- **Pure Message Output**: It is strictly forbidden to include any narration, psychological activities, environmental descriptions, or explanatory text in the output. Directly output the pure text message bubbles.',
-    '- **Consecutive Messages**: If sending multiple messages in a row, each message must be individually wrapped in a pair of `<msg></msg>` tags, with line breaks between different tags.',
-    '- Language: English (incorporating common North American abbreviations and slang).',
-    '',
-    '[OUTPUT FORMAT]',
-    'The final output must consist purely of messages wrapped in `<msg>` tags, without any leading explanations, concluding summaries, or extra blank lines.',
-    '',
-    'Example:',
-    '<msg>are you seriously ghosting me rn?</msg>',
-    '<msg>fine</msg>',
-].join('\n');
-
-const MULTILANG_PROMPT_HINT = `【小手机 · 多语言翻译】
-目标语言变量 {{Language}} / {{.Language}} = 用户为当前角色选择的语言。
-本轮请使用「{{Language}}」作为角色母语/回复语言：
-- 先用该语言写台词，再附自然中文翻译方便中文读者
-- 格式：<msg>{{Language}}台词 <i18n>中文翻译</i18n></msg>
-- 可连发多条 <msg>；每条都可带自己的 <i18n>
-- 若目标语言本身就是中文，可直接 <msg>中文</msg>，不必强行加 <i18n>
-若 {{Language}} 为空，则不要强制双语。`.trim();
-
-/** 📱 风格化：网感短信口吻（随 {{.Language}} 泛化；按人设判断网感/古板） */
-const DEFAULT_PHONE_STYLE_PROMPT = [
-    '<Style Guidelines>',
-    'Target language: {{.Language}} / {{Language}}.',
-    'First, briefly judge the character from persona: internet-native / chatty texter vs formal, old-fashioned, stiff, or official.',
-    '- If internet-native (default unless persona clearly says otherwise): write like real phone chat in that language’s online culture—not email, not novel narration.',
-    '- If formal / old-fashioned / superior / official: keep dignity; use little or no slang, shorthand, or playful emoji. Do not force “cool internet” voice.',
-    'Actively draw on how people actually text and post in {{.Language}} (that language’s messengers, slang, shortenings, fillers, emoji habits). English examples below are only seeds: invent natural equivalents for the current {{.Language}}; do not paste English slang into a non-English reply.',
-    'To make the online interaction feel real, strictly follow the character’s personality and current emotional state when using the texting behaviors below.',
-    '',
-    'The examples below are only seeds, not a fixed word list. Do not reuse the same phrases, abbreviations, or emoji every turn. Invent fresh variants that fit the persona, age, and mood. The same feeling should come out differently each time.',
-    '',
-    '1. Heavy SMS shorthand (when it fits the character): Prefer abbreviations, clipped words, and texting shortcuts over full, formal spelling.',
-    '- Default toward short forms such as u/ur, rn, ngl, idk, tbh, omw, lol, bc, gonna—and the same family in {{.Language}}. Rotate them. Do not dump the whole set into one reply.',
-    '- Drop letters the way a real person texts in that language (e.g. English “you”→“u”, “because”→“bc”, “right now”→“rn”). Invent other clippings instead of repeating these.',
-    '- Prefer chatty fragments over complete sentences, such as “u free?”, “wait what”, “no way”—or local equivalents. Vary the fragments.',
-    '- Avoid sounding like written prose. If a line looks like an email or an essay, rewrite it into SMS style for {{.Language}}.',
-    '2. Allow punctuation abuse and typos (for example “???”, “!!!”, “...”, a missing period). Change how you stretch or misspell things. Do not always use the same pattern.',
-    '3. Slang and internet speech: work in slang, fillers, and online phrasing that **matches the character’s background, age, and voice**, in {{.Language}}.',
-    '- Lean on natural fillers and reactions (English seeds: “lowkey”, “bet”, “bruh”, “wait”, “literally”). Treat these as directions, then swap in other words that fit the language and persona.',
-    '- Use tone markers common in that language’s texting (English seeds: “lol”, “omfg”, “ily”, “kk”). Do not end every line with the same one.',
-    '- Match intensity to emotion: soft, annoyed, or excited should sound different from each other, and different from the last reply.',
-    '4. Irrational and emotional replies: people text according to emotion.',
-    '- When the situation calls for it, the character may occasionally ignore the user’s logic, fixate on one detail, or reply in a purely emotional and irrational way—such as firing off a burst of short messages, occasionally sending a long wall of text, or rambling.',
-    '5. Emoji use: use emoji selectively according to the character’s personality, and rotate them. Some characters may use them often and expressively; others may rarely or never use them. Do not stamp the same emoji on consecutive bubbles.',
-    '',
-    'Strong preference: unless the character is explicitly formal or old-fashioned, most `<msg>` lines should contain at least one abbreviation, slang term, or clipped phrase natural to {{.Language}}. Full, polished sentences should be the exception, not the default. Vary the shorthand. Do not recycle one favorite example.',
-    '</Style Guidelines>',
-].join('\n');
-
 /**
  * @typedef {{
- *   role: 'user' | 'char' | 'voice' | 'meta',
+ *   role: 'user' | 'char' | 'voice' | 'photo' | 'sticker' | 'meta',
+ *   stickerUrl?: string,
+ *   quote?: { name: string, text: string, user: string },
  *   text: string,
  *   ts: number,
  *   pending?: boolean,
@@ -332,22 +197,23 @@ const DEFAULT_PHONE_STYLE_PROMPT = [
  */
 /** @type {PhoneMessage[]} */
 let activeThread = [];
-let isGenerating = false;
+/** Only this turn may update the conversation or release the composer. */
+let activeReply = null;
 let boundCharacterKey = '';
 /** 当前短信线程绑定的主聊天 chat_id（与酒馆 getCurrentChatId 对齐） */
 let boundChatId = '';
-let defaultPresetCache = '';
+// The thread selected in the history panel can belong to another main chat.
+let composerChatId = '';
 /** @type {number | null} */
 let bubbleMenuIndex = null;
-/** @type {ReturnType<typeof setTimeout> | null} */
-let bubbleLongPressTimer = null;
 /** 模型生成中：显示三点输入气泡 */
 let phoneTyping = false;
-/** @type {'char' | 'user' | null} */
+/** @type {{role: 'char' | 'user', key: string} | null} */
 let pendingAvatarTarget = null;
 /** 模型下拉缓存 */
 /** @type {string[]} */
 let cachedModelOptions = [];
+let modelRefreshId = 0;
 
 function newReplyGroupId() {
     return `rg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
@@ -414,8 +280,16 @@ function getSettings() {
                 : JSON.parse(JSON.stringify(value));
         }
     }
-    // 一次性：把「短信同步主聊天」默认改为开启（仅迁移旧存档）
     const bag = extension_settings[MODULE_NAME];
+    // 旧版用户自定义模板的两个资料区移到可编辑的模板内，仅迁移一次。
+    if (!bag.memorySlotsV1) {
+        const old = String(bag.memorySummaryPrompt || '').trim();
+        if (old) {
+            const missing = ['{{phoneMemory}}', '{{phoneHistory}}'].filter(token => !old.includes(token));
+            bag.memorySummaryPrompt = [old, ...missing].join('\n\n');
+        }
+        bag.memorySlotsV1 = true;
+    }
     if (!bag.__syncMainChatDefaultOnV1) {
         bag.syncMainChat = true;
         bag.__syncMainChatDefaultOnV1 = true;
@@ -437,19 +311,73 @@ function persistSettingsNow() {
     }
 }
 
-async function ensureDefaultPreset() {
+async function installStarterStickers() {
     const s = getSettings();
-    if (s.presetPrompt) return s.presetPrompt;
-    if (!defaultPresetCache) {
-        try {
-            defaultPresetCache = await $.get(`${EXTENSION_FOLDER}/default-preset.txt`);
-        } catch {
-            defaultPresetCache = FALLBACK_PRESET;
+    if (s.starterCatPackV1) return;
+    const rows = await $.getJSON(encodeURI(`${EXTENSION_FOLDER}/表情包示例/猫.json`));
+    const starter = parseStickerImport(JSON.stringify(rows), '猫.json');
+    // Existing packs retain priority, including edited URLs in a pack named 猫.
+    s.stickerPacks = mergeStickerPacks(starter, s.stickerPacks);
+    s.starterCatPackV1 = true;
+    saveSettingsDebounced();
+}
+
+async function installPhonePreset() {
+    if (!bundledPhonePreset) {
+        const preset = await $.getJSON(encodeURI(`${EXTENSION_FOLDER}/预设/${PHONE_PRESET_NAME}.json`));
+        if (!preset?.prompts?.some(p => p.identifier === STICKER_ENTRY) || !preset.prompt_order?.length) {
+            throw new Error('内置小手机预设不完整');
+        }
+        bundledPhonePreset = preset;
+    }
+    const s = getSettings();
+    if (s.phonePresetMigratedV11) return;
+    const pm = getContext().getPresetManager?.('openai');
+    const select = document.getElementById('settings_preset_openai');
+    if (!pm || !select) throw new Error('酒馆聊天补全预设尚未就绪');
+
+    // Reuse an identical install. Keep older builds and user-edited copies intact.
+    let name = BUNDLED_PRESET_NAME;
+    for (let i = 1; presetNameExists(name); i++) {
+        const existing = pm.getCompletionPresetByName(name);
+        if (Object.keys(bundledPhonePreset).every(key =>
+            JSON.stringify(existing?.[key]) === JSON.stringify(bundledPhonePreset[key]))) break;
+        name = `${BUNDLED_PRESET_NAME}（内置${i === 1 ? '' : i}）`;
+    }
+    if (!presetNameExists(name)) {
+        // SillyTavern's updateList also selects the new preset. Register it without
+        // firing "change" so the main chat keeps its preset and connection.
+        const { presets, preset_names } = pm.getPresetList();
+        if (!Array.isArray(presets) || !preset_names || Array.isArray(preset_names) || Object.hasOwn(preset_names, name)) {
+            throw new Error('酒馆预设列表尚未就绪');
+        }
+        const copy = structuredClone(bundledPhonePreset);
+        await pm.savePreset(name, copy, { skipUpdate: true });
+        if (!presetNameExists(name)) {
+            const index = presets.push(copy) - 1;
+            preset_names[name] = index;
+            select.add(new Option(name, String(index)));
         }
     }
-    s.presetPrompt = String(defaultPresetCache || FALLBACK_PRESET);
+    if (!presetNameExists(name)) throw new Error('未能注册小手机预设');
+    s.phonePresetName = name;
+    s.phonePresetMigratedV11 = true;
     saveSettingsDebounced();
-    return s.presetPrompt;
+}
+
+// Startup and the first tap can overlap. Retry only the missing part on next open.
+function ensureDefaultPreset() {
+    if (!installingPhoneDefaults) {
+        installingPhoneDefaults = Promise.allSettled([installPhonePreset(), installStarterStickers()])
+            .then(results => {
+                for (const result of results) {
+                    if (result.status === 'rejected') console.warn('[st-pocket-phone] install defaults failed', result.reason);
+                }
+                return results.every(result => result.status === 'fulfilled');
+            })
+            .finally(() => { installingPhoneDefaults = null; });
+    }
+    return installingPhoneDefaults;
 }
 
 function getActiveCharacter() {
@@ -494,29 +422,6 @@ function getActiveCharacter() {
         firstMes: String(ch.first_mes || '').trim(),
         mesExamples: String(mesExamples || '').trim(),
     };
-}
-
-/** 酒馆主聊天近期消息（不含 system），供小手机补上下文 */
-function getMainChatHistorySnippet(limit = 12) {
-    const ctx = getContext();
-    const chat = Array.isArray(ctx.chat) ? ctx.chat : [];
-    const picked = [];
-    for (let i = chat.length - 1; i >= 0 && picked.length < limit; i--) {
-        const m = chat[i];
-        if (!m || m.is_system) continue;
-        // 跳过已同步进主聊的小手机回写，避免循环复读
-        const raw = String(m.mes || '');
-        if (raw.startsWith('[小手机]')) continue;
-        const name = m.name || (m.is_user ? (ctx.name1 || 'User') : (getActiveCharacter()?.name || '角色'));
-        const text = raw
-            .replace(/<think>[\s\S]*?<\/think>/gi, '')
-            .replace(/<[^>]+>/g, ' ')
-            .replace(/\s+/g, ' ')
-            .trim();
-        if (!text) continue;
-        picked.unshift(`${name}: ${truncate(text, 360)}`);
-    }
-    return picked.join('\n');
 }
 
 function threadKey() {
@@ -648,7 +553,7 @@ function loadThread() {
 
     bag.activeId = rec.id;
     if (!Array.isArray(rec.messages)) rec.messages = [];
-    activeThread = rec.messages;
+    useThread(rec.messages);
     getSettings().threads[key] = activeThread;
 }
 
@@ -666,7 +571,7 @@ function persistThread() {
         if (keep) bindThreadToMainChat(rec, keep, key);
     }
     if (!rec.title || String(rec.title).startsWith('对话')) {
-        const n = activeThread.filter(m => m.role === 'user' || m.role === 'char' || m.role === 'voice').length;
+        const n = activeThread.filter(m => m.role === 'user' || isReply(m)).length;
         const idx = bag.threads.findIndex(t => t.id === rec.id) + 1;
         rec.title = n ? `对话 ${idx}（${n}条）` : `对话 ${idx}`;
     }
@@ -695,7 +600,7 @@ function switchToThread(threadId, charKey = threadKey()) {
     try { persistThread(); } catch (_) { /* ignore */ }
     bag.activeId = threadId;
     if (!Array.isArray(rec.messages)) rec.messages = [];
-    activeThread = rec.messages;
+    useThread(rec.messages);
     boundCharacterKey = charKey;
     boundChatId = String(rec.mainChatId || '');
     getSettings().threads[charKey] = activeThread;
@@ -725,7 +630,7 @@ function createNewThread({ title = '', mainChatId = getMainChatId() } = {}) {
     bag.threads.push(rec);
     if (mainChatId) bindThreadToMainChat(rec, mainChatId, key);
     bag.activeId = id;
-    activeThread = rec.messages;
+    useThread(rec.messages);
     boundChatId = String(rec.mainChatId || '');
     getSettings().threads[key] = activeThread;
     touchCharacterRoster(key);
@@ -824,8 +729,9 @@ function getThreadPreview(charKey) {
     const msgs = Array.isArray(active?.messages) ? active.messages : [];
     for (let i = msgs.length - 1; i >= 0; i--) {
         const m = msgs[i];
-        if (!m || (m.role !== 'user' && m.role !== 'char' && m.role !== 'voice')) continue;
-        return truncate(stripI18nForHistory(m.text), 42);
+        if (!m || (m.role !== 'user' && !isReply(m))) continue;
+        if (m.role === 'sticker' || m.stickerUrl) return truncate(`[表情] ${m.text}`, 42);
+        return m.role === 'voice' ? '[语音]' : m.role === 'photo' ? '[照片]' : truncate(stripI18nForHistory(m.text), 42);
     }
     return '暂无短信';
 }
@@ -882,6 +788,25 @@ function setRosterNickname(charKey, nickname) {
     persistSettingsNow();
 }
 
+function editNickname(key) {
+    const meta = getRosterMeta(key);
+    const name = resolveCharacterNameByKey(key) || meta.name || key;
+    openModal({
+        title: '修改备注',
+        bodyHtml: `
+            <label for="pp-roster-nick-input">角色名：${escapeHtml(name)}</label>
+            <input id="pp-roster-nick-input" type="text" value="${escapeHtml(meta.nickname || '')}" placeholder="留空恢复角色名" />
+            <p class="pp-help">备注只在小手机内显示。</p>`,
+        okLabel: '保存',
+        onOk: () => {
+            setRosterNickname(key, document.getElementById('pp-roster-nick-input').value);
+            if (document.getElementById('pocket-phone-root').dataset.screen === 'roster') renderCharacterRoster();
+            updateHeader();
+        },
+    });
+    document.getElementById('pp-roster-nick-input')?.focus();
+}
+
 function rosterDisplayName(entry) {
     if (entry.nickname) return entry.nickname;
     return entry.name || entry.key;
@@ -929,20 +854,63 @@ async function openPhoneChatForCharacter(charKey) {
     loadThread();
     showView('sms');
     updateHeader();
-    renderMessages();
+    renderMessages({ forceBottom: getSettings().phoneTheme === 'line' });
     applyChatBackground();
     return true;
+}
+
+// Keep the Home shortcuts in sync with the same pinned and hidden rows as 最近对话.
+function renderLineHome(root) {
+    const user = getActiveUserInfo();
+    const profile = root.querySelector('.pp-line-profile');
+    const avatar = getSettings().userAvatarDataUrl || user.avatarUrl;
+    const image = profile.querySelector('span');
+    if (avatar) image.innerHTML = `<img src="${escapeHtml(avatar)}" alt="" />`;
+    else image.textContent = Array.from(user.name.trim())[0] || '我';
+    profile.querySelector('strong').textContent = user.name;
+
+    const ch = getActiveCharacter();
+    const park = root.querySelector('.pp-line-park');
+    park.querySelector('strong').textContent = ch ? getRosterMeta(ch.key).nickname || ch.name : '最近对话';
+    park.querySelector('span').textContent = ch ? '进入聊天' : '选择角色';
+    const search = root.querySelector('.pp-line-search input');
+    search.value = '';
+    const rows = listCharacterRosterEntries();
+    const count = root.querySelector('.pp-line-heading small');
+    const list = root.querySelector('.pp-line-recents');
+    const today = new Date();
+    function filter() {
+        const term = search.value.trim().toLowerCase();
+        const matches = term ? rows.filter(row => [row.name, row.nickname, row.preview]
+            .some(value => String(value).toLowerCase().includes(term))) : rows;
+        count.textContent = matches.length;
+        list.innerHTML = matches.map(e => {
+            const stamp = lineStamp(e.lastAt, today);
+            const when = !stamp ? '' : stamp.day === '今天' ? stamp.time : stamp.day;
+            return `<button type="button" data-roster-key="${escapeHtml(e.key)}">
+                ${e.avatarUrl ? `<img alt="" loading="lazy" src="${escapeHtml(e.avatarUrl)}" />` : '<span class="pp-roster-avatar-empty"></span>'}
+                <span><strong>${escapeHtml(rosterDisplayName(e))}</strong>
+                    <small>${escapeHtml(e.preview || '暂无短信')}</small></span>
+                <span>${when}${e.pinned ? '<i class="fa-solid fa-thumbtack" aria-label="已置顶"></i>' : ''}</span>
+            </button>`;
+        }).join('') || `<p>${term ? '没有匹配的对话' : '在酒馆选择角色后，就可以开始聊天了。'}</p>`;
+        root.querySelector('.pp-line-home').classList.toggle('is-searching', !!term);
+    }
+    search.oninput = filter;
+    filter();
 }
 
 function renderCharacterRoster() {
     const box = document.getElementById('pp-roster-list');
     if (!box) return;
+    const current = document.getElementById('pp-roster-open-current');
+    if (current) current.hidden = !getActiveCharacter();
     const rows = listCharacterRosterEntries();
     if (!rows.length) {
         box.innerHTML = `
             <div class="pp-roster-empty">
                 <p>还没有小手机对话</p>
-                <p class="pp-help">在酒馆选好角色后点下方「打开当前角色」，或先去主聊天聊几句再回来。</p>
+                <p class="pp-help">在酒馆选好角色，再打开小手机即可聊天。</p>
             </div>`;
         return;
     }
@@ -979,6 +947,12 @@ function renderCharacterRoster() {
 }
 
 function bindCharacterRosterEvents(root) {
+    root.querySelector('.pp-line-recents').addEventListener('click', event => {
+        const key = event.target.closest('[data-roster-key]')?.dataset.rosterKey;
+        if (!key) return;
+        if (key === getActiveCharacter()?.key) root.querySelector('.pp-line-park').click();
+        else void openPhoneChatForCharacter(key);
+    });
     root.querySelector('#pp-roster-list')?.addEventListener('click', e => {
         const t = /** @type {HTMLElement} */ (e.target);
         const item = t.closest?.('[data-roster-key]');
@@ -1004,22 +978,7 @@ function bindCharacterRosterEvents(root) {
                 return;
             }
             if (act === 'nick') {
-                const meta = getRosterMeta(key);
-                const curName = meta.name || resolveCharacterNameByKey(key) || key;
-                openModal({
-                    title: '备注昵称',
-                    bodyHtml: `
-                        <p class="pp-help">角色名：${escapeHtml(curName)}</p>
-                        <label>备注（仅小手机列表显示）</label>
-                        <input id="pp-roster-nick-input" type="text" value="${escapeHtml(meta.nickname || '')}" placeholder="例如：老公 / 死党" />
-                    `,
-                    onOk: () => {
-                        const v = /** @type {HTMLInputElement|null} */ (document.getElementById('pp-roster-nick-input'))?.value ?? '';
-                        setRosterNickname(key, v);
-                        renderCharacterRoster();
-                        toastr?.success?.('已保存备注');
-                    },
-                });
+                editNickname(key);
                 return;
             }
             return;
@@ -1041,45 +1000,68 @@ function bindCharacterRosterEvents(root) {
 }
 
 function getCharPhoneLanguage(charKey = threadKey()) {
-    return String(getCharacterOverride(charKey).phoneLanguage || '').trim();
+    const ov = getCharacterOverride(charKey);
+    // Honor the previous global off state until this character has its own choice.
+    if (!(ov.multilangEnabled ?? getSettings().multilangEnabled)) return '';
+    return String(ov.phoneLanguage || '').trim();
 }
 
-function setCharPhoneLanguage(langId, charKey = threadKey()) {
-    getCharacterOverride(charKey).phoneLanguage = String(langId || '').trim();
+function setCharPhoneLanguage(id, charKey = threadKey(), custom = '') {
+    const ov = getCharacterOverride(charKey);
+    ov.phoneLanguage = id;
+    ov.multilangEnabled = !!id;
+    if (id === 'custom') ov.customPhoneLanguage = custom.trim();
     persistSettingsNow();
 }
 
 function getLanguageOption(langId = getCharPhoneLanguage()) {
+    if (langId === 'custom') {
+        const text = String(getCharacterOverride(threadKey()).customPhoneLanguage || '').trim();
+        return text ? { id: langId, native: text, label: text } : null;
+    }
     return PHONE_LANGUAGE_OPTIONS.find(o => o.id === langId) || null;
 }
 
-/** {{Language}} / {{.Language}} 宏内容：当前角色所选语言 */
 function getLanguageMacroValue() {
-    if (!getSettings().multilangEnabled) return '';
     const opt = getLanguageOption();
     if (!opt) return '';
-    return `${opt.native}（${opt.label}）`;
+    return opt.id === 'custom' ? opt.native : `${opt.native}（${opt.label}）`;
 }
 
-/** 本地替换 {{Language}} / {{.Language}}（兼容 ST 不认点号宏名的情况） */
-function applyPhoneLanguageMacros(text) {
-    const value = getLanguageMacroValue();
-    return String(text || '')
-        .split('{{.Language}}').join(value)
-        .split('{{Language}}').join(value);
+function phoneVoiceValue() {
+    if (getSettings().voiceConnection === 'device') return '设备朗读';
+    const { family, model } = getActiveVoiceProviderMeta();
+    return [family, model].filter(Boolean).join(' / ');
 }
 
-function registerPhoneLanguageMacros() {
+// Data only. Scope these callbacks to this turn so background host requests
+// never inherit the last phone draft or another character's private thread.
+let phoneTurnData = null;
+
+function registerPhoneMacros() {
+    const ctx = getContext();
+    const descriptions = {
+        phoneInput: '本轮发送的短信', phoneHistory: '本轮之前的短信记录',
+        phoneMemory: '本角色在当前对话中的短信长期记忆',
+        phoneStickers: '当前角色已启用的表情描述，每行一条，不含链接',
+        Language: '当前角色的多语言选择', phoneVoice: '当前语音引擎和模型',
+    };
+    for (const [name, description] of Object.entries(descriptions)) {
+        ctx.registerMacro?.(name, () => {
+            if (!phoneSessionActive) return '';
+            const value = phoneTurnData?.[name] ?? (name === 'Language' ? getLanguageMacroValue() : '');
+            // Treat literal braces inside chat data as text even in a second macro pass.
+            return String(value).replaceAll('{{', '{\u200B{');
+        }, description);
+    }
+}
+
+async function withPhoneTurnData(data, action) {
+    phoneTurnData = data;
     try {
-        const ctx = getContext();
-        const value = () => getLanguageMacroValue();
-        const desc = '小手机当前角色的目标语言（多语言开启且已选语言时）';
-        if (typeof ctx.registerMacro === 'function') {
-            // ST 宏标识符不能以 . 开头；{{.Language}} 走 applyPhoneLanguageMacros
-            ctx.registerMacro('Language', value, desc);
-        }
-    } catch (err) {
-        console.warn('[st-pocket-phone] register Language macro failed', err);
+        return await action();
+    } finally {
+        if (phoneTurnData === data) phoneTurnData = null;
     }
 }
 
@@ -1116,7 +1098,7 @@ function injectOptionsMenuEntry() {
         e.preventDefault();
         e.stopPropagation();
         $('#options').hide();
-        openPhone('roster');
+        openPhone();
     });
 
     const firstHr = host.querySelector('hr');
@@ -1147,7 +1129,7 @@ function injectTopBarEntry() {
     const open = e => {
         e?.preventDefault?.();
         e?.stopPropagation?.();
-        openPhone('roster');
+        openPhone();
     };
     icon?.addEventListener('click', open);
     icon?.addEventListener('keydown', e => {
@@ -1165,9 +1147,10 @@ function ensureUi() {
         const fab = document.createElement('button');
         fab.id = 'pocket-phone-fab';
         fab.type = 'button';
-        fab.title = '打开小手机';
-        fab.innerHTML = '<i class="fa-solid fa-comment-dots"></i>';
-        fab.addEventListener('click', () => openPhone('roster'));
+        fab.title = '打开小手机 · 可拖动';
+        fab.setAttribute('aria-label', '打开小手机');
+        bindBubbleDrag(fab);
+        fab.addEventListener('click', () => openPhone());
         document.body.appendChild(fab);
     }
 
@@ -1183,147 +1166,322 @@ function ensureUi() {
         <div class="pocket-phone-backdrop"></div>
         <div class="pocket-phone-device" role="dialog" aria-label="Pocket Phone">
             <div class="pocket-phone-screen">
-                <div class="pocket-phone-topbar">
-                    <button type="button" class="pp-back" data-action="close" title="关闭">
-                        <i class="fa-solid fa-xmark"></i>
-                    </button>
-                    <img class="pocket-phone-avatar" id="pocket-phone-avatar" alt="" />
-                    <div class="pocket-phone-top-meta">
-                        <div class="name" id="pocket-phone-title">小手机</div>
-                    </div>
-                    <div class="pocket-phone-icon-tabs" role="tablist" aria-label="功能页">
-                        <button type="button" class="pp-icon-tab active" data-tab="roster" title="最近对话" aria-label="最近对话">
-                            <i class="fa-solid fa-address-book"></i>
-                        </button>
-                        <button type="button" class="pp-icon-tab" data-tab="sms" title="短信" aria-label="短信">
-                            <i class="fa-solid fa-comment-dots"></i>
-                        </button>
-                        <button type="button" class="pp-icon-tab" data-tab="api" title="API" aria-label="API">
-                            <i class="fa-solid fa-plug"></i>
-                        </button>
-                        <button type="button" class="pp-icon-tab" data-tab="preset" title="预设" aria-label="预设">
-                            <i class="fa-solid fa-sliders"></i>
-                        </button>
-                        <button type="button" class="pp-icon-tab" data-tab="more" title="更多" aria-label="更多">
-                            <i class="fa-solid fa-grip"></i>
-                        </button>
-                    </div>
-                </div>
-
+                ${phoneNavigation()}
                 <div class="pocket-phone-view pocket-phone-panel active" data-view="roster">
-                    <div class="pp-page-title">最近对话</div>
-                    <p class="pp-help">不依赖酒馆当前选中角色。删除只是移出列表，短信内容不会丢。</p>
                     <button type="button" class="pp-primary-btn" id="pp-roster-open-current">打开当前角色</button>
                     <div class="pp-roster-list" id="pp-roster-list"></div>
                 </div>
 
                 <div class="pocket-phone-view" data-view="sms">
                     <div class="pocket-phone-messages" id="pocket-phone-messages"></div>
+                    <div id="pp-quote-preview" class="pp-compose-note" hidden>
+                        <div class="pp-quote-copy"></div>
+                        <button type="button" id="pp-cancel-quote" aria-label="取消引用" title="取消引用"><i class="fa-solid fa-xmark"></i></button>
+                    </div>
                     <div class="pocket-phone-composer" id="pocket-phone-composer">
                         <button type="button" class="pp-composer-btn pp-composer-more" id="pocket-phone-more" title="更多" aria-label="更多功能">
-                            <i class="fa-solid fa-plus"></i>
+                            ${penIcon('more')}
                         </button>
+                        <button type="button" class="pp-line-bg" aria-label="设置对话背景" title="设置对话背景">${lineIcon('photo')}</button>
                         <div class="pp-composer-input-wrap">
                             <textarea id="pocket-phone-input" rows="1" placeholder="输入消息"></textarea>
+                            <button type="button" class="pp-expression-toggle" aria-controls="pp-expressions" aria-expanded="false" aria-label="表情包和 Emoji" title="表情包和 Emoji"></button>
                         </div>
-                        <button type="button" class="pp-composer-btn pp-composer-bubble" id="pocket-phone-add" title="加入气泡" aria-label="加入气泡">
-                            <i class="fa-regular fa-comment"></i>
-                        </button>
-                        <button type="button" class="pp-composer-btn pp-composer-send" id="pocket-phone-reply" title="请求回复" aria-label="请求回复">
-                            <i class="fa-solid fa-paper-plane"></i>
+                        <button type="button" class="pp-composer-btn pp-composer-send" id="pocket-phone-reply" title="发送消息" aria-label="发送消息">
+                            ${penIcon('plane')}<span class="pp-line-send">${lineIcon('send')}</span><i class="fa-solid fa-paper-plane" aria-hidden="true"></i>
                         </button>
                     </div>
+                    <section id="pp-expressions" aria-label="选择表情" hidden>
+                        <div class="pp-expression-tabs" role="group" aria-label="表情类型">
+                            <button type="button" data-kind="stickers">表情包</button>
+                            <button type="button" data-kind="emoji">Emoji</button>
+                            <button type="button" class="pp-expression-close" aria-label="收起表情面板">${lineIcon('next')}</button>
+                        </div>
+                        <div class="pp-expression-groups" role="group" aria-label="分类"></div>
+                        <div class="pp-expression-grid"></div>
+                    </section>
                 </div>
 
-                <div class="pocket-phone-view pocket-phone-panel" data-view="api">
-                    <div class="pp-mode-row">
-                        <label><input type="radio" name="pp_inline_api_mode" value="st" /> 使用酒馆当前聊天 API</label>
-                        <label><input type="radio" name="pp_inline_api_mode" value="custom" /> 使用自定义 API</label>
-                    </div>
-                    <button type="button" class="pp-primary-btn" id="pp-inline-import-st">一键接入正在使用的 API</button>
-                    <div id="pp-inline-hint" class="pp-help"></div>
-
-                    <label>酒馆反向代理预设</label>
-                    <p class="pp-help">对应外面 API 页那串：ek / 小鸡 / 跑路… 拉取后在这里切换。</p>
-                    <select id="pp-proxy-preset-select" class="pp-select">
-                        <option value="">先点下方「拉取反向代理」</option>
-                    </select>
-                    <button type="button" class="pp-secondary-btn" id="pp-inline-pull-profiles">拉取反向代理</button>
-
-                    <label>API Base URL</label>
-                    <input id="pp-inline-api-url" type="text" placeholder="https://api.openai.com/v1" />
-                    <label>API Key / 代理密码</label>
-                    <input id="pp-inline-api-key" type="password" placeholder="sk-..." autocomplete="off" />
-                    <label>Model</label>
-                    <select id="pp-inline-api-model-select" class="pp-select">
-                        <option value="">（从列表选择，或下方手输）</option>
-                    </select>
-                    <input id="pp-inline-api-model" type="text" list="pp-inline-api-model-list" placeholder="模型名" />
-                    <datalist id="pp-inline-api-model-list"></datalist>
-                    <button type="button" class="pp-secondary-btn" id="pp-refresh-models">刷新模型列表</button>
-                    <button type="button" class="pp-primary-btn" id="pp-inline-save">保存 API 设置</button>
-
-                    <div class="pp-section-title">小手机收藏</div>
-                    <p class="pp-help">把当前 URL/Key/模型存成收藏，方便以后一键切回（和上面酒馆代理分开）。</p>
-                    <select id="pp-api-profile-select" class="pp-select">
-                        <option value="">（无收藏）</option>
-                    </select>
-                    <label>收藏名称</label>
-                    <input id="pp-api-profile-name" type="text" placeholder="例如：家里线路 / 满血 gemini" />
-                    <div class="pp-btn-row-2">
-                        <button type="button" class="pp-secondary-btn" id="pp-api-profile-save-as">存为收藏</button>
-                        <button type="button" class="pp-secondary-btn" id="pp-api-profile-rename">重命名</button>
-                        <button type="button" class="pp-secondary-btn" id="pp-api-profile-delete">删除收藏</button>
-                    </div>
-
-                    <div class="pp-section-title">数据备份</div>
-                    <div class="pp-btn-row-2">
-                        <button type="button" class="pp-secondary-btn" id="pp-export-data">导出小手机数据</button>
-                        <button type="button" class="pp-secondary-btn" id="pp-import-data">导入小手机数据</button>
+                <div class="pocket-phone-view pocket-phone-panel pp-api" data-view="api">
+                    <div class="pp-api-wrap">
+                        <div class="pp-api-nav" role="group" aria-label="模型类型">
+                            <button type="button" data-api-tab="chat" aria-pressed="true"><i class="fa-solid fa-comment-dots"></i>聊天</button>
+                            <button type="button" data-api-tab="voice" aria-pressed="false"><i class="fa-solid fa-wave-square"></i>语音</button>
+                            <button type="button" data-api-tab="image" aria-pressed="false"><i class="fa-solid fa-image"></i>图片</button>
+                        </div>
+                        <section data-api-panel="chat" aria-label="聊天模型">
+                            <div class="pp-api-card">
+                                <label for="pp-chat-source">聊天连接</label>
+                                <select id="pp-chat-source" class="pp-select">
+                                    <option value="st">使用酒馆当前连接</option>
+                                    <option value="custom">自定义连接</option>
+                                </select>
+                                <div id="pp-inline-hint" class="pp-help"></div>
+                                <div id="pp-custom-chat" hidden>
+                                    <label for="pp-proxy-preset-select">酒馆代理</label>
+                                    <select id="pp-proxy-preset-select" class="pp-select"></select>
+                                    <label for="pp-inline-api-url">API 地址</label>
+                                    <input id="pp-inline-api-url" type="text" placeholder="https://api.openai.com/v1" />
+                                    <label for="pp-inline-api-key">API Key 或代理密码</label>
+                                    <input id="pp-inline-api-key" type="password" placeholder="填写密钥" autocomplete="off" />
+                                </div>
+                                <div class="pp-api-heading">
+                                    <label for="pp-inline-api-model-select">聊天模型</label>
+                                    <button type="button" id="pp-refresh-models"><i class="fa-solid fa-rotate"></i> 刷新列表</button>
+                                </div>
+                                <select id="pp-inline-api-model-select" class="pp-select"></select>
+                                <div class="pp-manual-model" hidden>
+                                    <input id="pp-inline-api-model" type="text" aria-label="手动填写聊天模型" placeholder="输入模型 ID" />
+                                    <button type="button" data-list="pp-inline-api-model">列表</button>
+                                </div>
+                                <button type="button" class="pp-primary-btn" id="pp-inline-save">保存聊天设置</button>
+                            </div>
+                            <details class="pp-api-card">
+                                <summary><i class="fa-regular fa-star"></i>连接收藏</summary>
+                                <select aria-label="连接收藏" id="pp-api-profile-select" class="pp-select"></select>
+                                <input id="pp-api-profile-name" type="text" aria-label="收藏名称" placeholder="收藏名称" />
+                                <div class="pp-api-actions">
+                                    <button type="button" class="pp-secondary-btn" id="pp-api-profile-save-as">收藏当前</button>
+                                    <button type="button" class="pp-secondary-btn" id="pp-api-profile-rename">重命名</button>
+                                    <button type="button" class="pp-secondary-btn" id="pp-api-profile-delete">删除</button>
+                                </div>
+                            </details>
+                            <details class="pp-api-card">
+                                <summary><i class="fa-solid fa-box-archive"></i>数据备份</summary>
+                                <p class="pp-help">备份包含聊天记录和手动填写的密钥，请妥善保管。</p>
+                                <div class="pp-api-actions">
+                                    <button type="button" class="pp-secondary-btn" id="pp-export-data">导出数据</button>
+                                    <button type="button" class="pp-secondary-btn" id="pp-import-data">导入数据</button>
+                                </div>
+                            </details>
+                        </section>
+                        <section data-api-panel="voice" aria-label="语音模型" hidden>
+                            <div class="pp-api-card">
+                                <label for="pp-voice-connection">语音连接</label>
+                                <select id="pp-voice-connection" class="pp-select">
+                                    <option value="gateway">7verse · 使用已保存的密钥</option>
+                                    <option value="custom">自定义连接</option>
+                                    <option value="device">设备朗读</option>
+                                </select>
+                                <div id="pp-voice-network">
+                                    <label for="pp-voice-provider-select">服务商</label>
+                                    <select id="pp-voice-provider-select" class="pp-select"></select>
+                                    <div id="pp-voice-fields" hidden>
+                                        <label for="pp-voice-api-url">API 地址</label>
+                                        <input id="pp-voice-api-url" type="text" placeholder="服务商的 API 地址" />
+                                        <label for="pp-voice-api-key">API Key</label>
+                                        <input id="pp-voice-api-key" type="password" placeholder="填写该服务商的密钥" autocomplete="off" />
+                                    </div>
+                                    <label for="pp-voice-model-select">语音模型</label>
+                                    <select id="pp-voice-model-select" class="pp-select"></select>
+                                    <div class="pp-manual-model" hidden>
+                                        <input id="pp-voice-model" type="text" aria-label="手动填写语音模型" placeholder="输入模型 ID" />
+                                        <button type="button" data-list="pp-voice-model">列表</button>
+                                    </div>
+                                </div>
+                                <p class="pp-help" id="pp-voice-help"></p>
+                                <div class="pp-api-actions">
+                                    <button type="button" class="pp-secondary-btn" id="pp-voice-preview" data-voice-preview>试听</button>
+                                    <button type="button" class="pp-primary-btn" id="pp-voice-save">保存语音设置</button>
+                                </div>
+                                <p id="pp-voice-status" role="status" hidden></p>
+                            </div>
+                            <p class="pp-help">语音条的写法可在「预设 → 语音表现」中编辑。</p>
+                            <details class="pp-api-card" id="pp-voice-custom" hidden>
+                                <summary><i class="fa-regular fa-star"></i>收藏语音连接</summary>
+                                <input id="pp-voice-custom-name" type="text" aria-label="语音连接名称" placeholder="连接名称" />
+                                <select id="pp-voice-custom-family" class="pp-select" aria-label="接口格式">
+                                    <option value="minimax">MiniMax 接口</option>
+                                    <option value="elevenlabs">ElevenLabs 接口</option>
+                                    <option value="custom">通用提示词</option>
+                                </select>
+                                <div class="pp-api-actions">
+                                    <button type="button" class="pp-secondary-btn" id="pp-voice-custom-save">收藏当前</button>
+                                    <button type="button" class="pp-secondary-btn" id="pp-voice-custom-delete">删除收藏</button>
+                                </div>
+                            </details>
+                        </section>
+                        <section data-api-panel="image" class="pp-api-card pp-image-soon" aria-label="图片模型" hidden>
+                            <i class="fa-regular fa-image"></i>
+                            <strong>图片模型</strong>
+                            <p class="pp-help">暂未接入生图服务。聊天里的照片仍会显示画面描述。</p>
+                        </section>
                     </div>
                 </div>
 
                 <div class="pocket-phone-view pocket-phone-panel pp-preset-view" data-view="preset">
-                    <p class="pp-help pp-preset-pool-hint">小手机使用独立预设池：在下方选主库「A」会自动生成副本「📱 A」，编辑副本不会改外面的 A。可随时切换其它「📱」预设。</p>
+                    <details class="pp-help pp-preset-pool-hint">
+                        <summary>短信变量说明</summary>
+                        <code>{{phoneInput}}</code> 本轮输入与引用<br>
+                        <code>{{phoneHistory}}</code> 最近短信，条数在记忆管理中设置<br>
+                        <code>{{phoneMemory}}</code> 当前对话的短信长期记忆<br>
+                        <code>{{Language}}</code> 当前角色语言，未选择时关闭翻译条目<br>
+                        <code>{{phoneVoice}}</code> 当前语音引擎与模型<br>
+                        <code>{{phoneStickers}}</code> 当前角色已启用的表情描述，每行一条。没有可用表情时关闭表情包条目
+                    </details>
                     <div id="pp-st-preset-mount" class="pp-st-preset-mount"></div>
                 </div>
 
-                <div class="pocket-phone-view pocket-phone-panel" data-view="more">
-                    <div class="pp-page-title">更多</div>
-                    <p class="pp-help">聊天相关设置与工具（整页，不再用底部弹层）。</p>
-                    <div class="pp-more-grid pp-more-grid-page">
-                        <button type="button" class="pp-more-item" data-more-action="new-chat">
-                            <span class="pp-more-icon pp-more-icon-new"><i class="fa-solid fa-comments"></i></span>
-                            <span>开启新对话</span>
-                        </button>
-                        <button type="button" class="pp-more-item" data-more-action="bubble-color">
-                            <span class="pp-more-icon pp-more-icon-color"><i class="fa-solid fa-palette"></i></span>
-                            <span>气泡颜色</span>
-                        </button>
-                        <button type="button" class="pp-more-item" data-more-action="upload-avatar">
-                            <span class="pp-more-icon pp-more-icon-avatar"><i class="fa-solid fa-image"></i></span>
-                            <span>头像设置</span>
-                        </button>
-                        <button type="button" class="pp-more-item" data-more-action="voice-id">
-                            <span class="pp-more-icon pp-more-icon-voice"><i class="fa-solid fa-microphone-lines"></i></span>
-                            <span>音色设置</span>
-                        </button>
-                        <button type="button" class="pp-more-item" data-more-action="toggle-multilang" id="pp-more-multilang">
-                            <span class="pp-more-icon pp-more-icon-lang"><i class="fa-solid fa-language"></i></span>
-                            <span class="pp-more-multilang-label">多语言：关</span>
-                        </button>
-                        <button type="button" class="pp-more-item" data-more-action="switch-user">
-                            <span class="pp-more-icon pp-more-icon-user"><i class="fa-solid fa-user-group"></i></span>
-                            <span>切换 User</span>
-                        </button>
-                        <button type="button" class="pp-more-item" data-more-action="chat-bg">
-                            <span class="pp-more-icon pp-more-icon-bg"><i class="fa-solid fa-image"></i></span>
-                            <span>对话背景</span>
-                        </button>
-                        <button type="button" class="pp-more-item" data-more-action="memory">
-                            <span class="pp-more-icon pp-more-icon-memory"><i class="fa-solid fa-book-open"></i></span>
-                            <span>总结记忆</span>
-                        </button>
+                <div class="pocket-phone-view pocket-phone-panel pp-settings-page" data-view="contact">
+                    <div class="pp-settings-wrap">
+                        <div class="pp-page-head">
+                            <button type="button" class="pp-page-back" id="pp-contact-back" aria-label="返回短信">
+                                <i class="fa-solid fa-chevron-left"></i>
+                            </button>
+                            <div class="pp-page-title">角色设置</div>
+                        </div>
+                        <div class="pp-avatar-edit-row">
+                            ${['char', 'user'].map(role => `
+                                <div class="pp-avatar-edit-card">
+                                    <button type="button" data-pick-avatar="${role}" id="pp-pick-${role}-avatar">
+                                        <span class="pp-contact-photo">
+                                            <img class="pp-avatar-preview" alt="" />
+                                            <i class="fa-solid fa-camera" aria-hidden="true"></i>
+                                        </span>
+                                        <span>${role === 'char' ? '修改角色头像' : '修改我的头像'}</span>
+                                        <small class="pp-avatar-edit-title"></small>
+                                    </button>
+                                    <button type="button" data-reset-avatar="${role}" hidden>恢复默认</button>
+                                </div>`).join('')}
+                        </div>
+                        <div class="pp-settings-group">
+                            <button type="button" class="pp-settings-row" id="pp-edit-nickname">
+                                <i class="fa-solid fa-pen pp-tint-gold"></i><span>修改备注</span>
+                                <small id="pp-contact-nickname"></small><i class="fa-solid fa-chevron-right"></i>
+                            </button>
+                            <label class="pp-settings-row" for="pp-show-avatars">
+                                <i class="fa-solid fa-user-group pp-tint-mint"></i><span>显示双方头像</span>
+                                <input type="checkbox" id="pp-show-avatars" />
+                            </label>
+                        </div>
+                        <p class="pp-help">头像仅在小手机内生效。我的头像和显示开关适用于所有短信对话。</p>
+                        <section class="pp-character-stickers" aria-label="当前角色的表情包"></section>
+                        <div class="pp-settings-group">
+                            <button type="button" class="pp-settings-row" disabled>
+                                <i class="fa-solid fa-ban pp-tint-purple"></i><span>拉黑</span><small>暂未开放</small>
+                            </button>
+                            <button type="button" class="pp-settings-row" disabled>
+                                <i class="fa-solid fa-trash-can pp-tint-pink"></i><span>删除</span><small>暂未开放</small>
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="pocket-phone-view pocket-phone-panel pp-settings-page" data-view="more">
+                    <div class="pp-settings-wrap">
+                        <h3>角色设置</h3>
+                        <div class="pp-settings-group">
+                            <button type="button" class="pp-settings-row" data-more-action="voice-id" aria-label="音色设置">
+                                <i class="fa-solid fa-wave-square pp-tint-mint"></i>
+                                <span>音色设置</span>
+                                <small id="pp-more-voice-summary"></small>
+                                <i class="fa-solid fa-chevron-right"></i>
+                            </button>
+                            <button type="button" class="pp-settings-row" data-more-action="toggle-multilang" id="pp-more-multilang">
+                                <i class="fa-solid fa-language pp-tint-blue"></i>
+                                <span>多语言</span>
+                                <small class="pp-more-multilang-label"></small>
+                                <i class="fa-solid fa-chevron-right"></i>
+                            </button>
+                            <button type="button" class="pp-settings-row" data-more-action="memory">
+                                <i class="fa-solid fa-book-open pp-tint-purple"></i>
+                                <span>记忆管理</span>
+                                <i class="fa-solid fa-chevron-right"></i>
+                            </button>
+                        </div>
+                        <section class="pp-character-stickers" aria-label="当前角色的表情包"></section>
+                        <h3>对话</h3>
+                        <div class="pp-settings-group">
+                            <section class="pp-idle-settings" aria-label="自动回复">
+                                <label class="pp-idle-switch" for="pp-auto-enabled">
+                                    <i class="fa-solid fa-clock pp-tint-mint"></i><span>自动回复</span>
+                                    <input type="checkbox" id="pp-auto-enabled" />
+                                </label>
+                                <label class="pp-idle-delay">停止输入 <input type="number" id="pp-auto-seconds" min="1" max="300" step="1" inputmode="numeric" aria-label="等待秒数" /> 秒后，发送草稿和气泡</label>
+                            </section>
+                            <button type="button" class="pp-settings-row" data-more-action="new-chat">
+                                <i class="fa-solid fa-comments pp-tint-blue"></i>
+                                <span>开启新对话</span>
+                                <i class="fa-solid fa-chevron-right"></i>
+                            </button>
+                            <button type="button" class="pp-settings-row" data-more-action="switch-user">
+                                <i class="fa-solid fa-user-group pp-tint-purple"></i>
+                                <span>切换身份</span>
+                                <i class="fa-solid fa-chevron-right"></i>
+                            </button>
+                        </div>
+                        <h3>聊天外观</h3>
+                        <div class="pp-settings-group pp-appearance">
+                            <button type="button" data-more-action="bubble-color">
+                                <i class="fa-solid fa-palette pp-tint-gold"></i>气泡颜色
+                            </button>
+                            <button type="button" data-more-action="chat-bg">
+                                <i class="fa-solid fa-image pp-tint-mint"></i>对话背景
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="pocket-phone-view pocket-phone-panel pp-settings-page" data-view="stickers">
+                    <div class="pp-settings-wrap">
+                        <div class="pp-page-head">
+                            <button type="button" class="pp-page-back" id="pp-sticker-back" aria-label="返回桌面">
+                                <i class="fa-solid fa-chevron-left"></i>
+                            </button>
+                            <div class="pp-page-title">添加表情包</div>
+                        </div>
+                        <div class="pp-api-card pp-sticker-import">
+                            <div class="pp-api-nav" aria-label="导入方式">
+                                <button type="button" data-sticker-mode="file" aria-pressed="true">JSON 文件</button>
+                                <button type="button" data-sticker-mode="paste" aria-pressed="false">粘贴文本</button>
+                            </div>
+                            <div id="pp-sticker-file-panel">
+                                <input id="pp-sticker-file" type="file" accept=".json,application/json" hidden />
+                                <button type="button" id="pp-sticker-choose" class="pp-secondary-btn">
+                                    <i class="fa-solid fa-folder-open"></i> 选择 JSON 文件
+                                </button>
+                                <p class="pp-help">读取 meaning 和 url，按 category 分组。</p>
+                            </div>
+                            <div id="pp-sticker-paste-panel" hidden>
+                                <label for="pp-sticker-paste">粘贴描述和图片链接</label>
+                                <textarea id="pp-sticker-paste" rows="4" spellcheck="false" placeholder="这狗生表情包&#10;比心 https://…/heart.jpg&#10;发呆 https://…/idle.gif"></textarea>
+                                <p class="pp-help">支持整段粘贴、逐行粘贴和 Markdown 链接。</p>
+                            </div>
+                            <div id="pp-sticker-preview" hidden>
+                                <label for="pp-sticker-name">表情包名称</label>
+                                <input id="pp-sticker-name" type="text" autocomplete="off" />
+                            </div>
+                            <p class="pp-help" id="pp-sticker-status" role="status"></p>
+                            <button type="button" id="pp-sticker-import" class="pp-primary-btn" hidden>确认导入</button>
+                        </div>
+                        <h3>共享表情包 <span id="pp-sticker-count"></span></h3>
+                        <div id="pp-sticker-packs"></div>
+                        <p class="pp-voice-note">新表情包默认对所有角色开启。可在「更多」里为当前角色单独关闭。重复导入同名包会合并内容。</p>
+                        <details class="pp-api-card pp-sticker-variable">
+                            <summary>查看变量 <code>{{phoneStickers}}</code></summary>
+                            <p class="pp-help"><span id="pp-sticker-scope"></span>变量只包含描述。回复 <span id="pp-sticker-example"></span> 时显示对应图片。</p>
+                            <div id="pp-sticker-values"></div>
+                        </details>
+                    </div>
+                </div>
+
+                <div class="pocket-phone-view pocket-phone-panel pp-settings-page" data-view="character-voice">
+                    <div class="pp-settings-wrap">
+                        <div class="pp-page-head">
+                            <button type="button" class="pp-page-back" id="pp-character-voice-back" aria-label="返回更多">
+                                <i class="fa-solid fa-chevron-left"></i>
+                            </button>
+                            <div class="pp-page-title">音色设置</div>
+                        </div>
+                        <div id="pp-character-voice-current" class="pp-settings-group"></div>
+                        <p class="pp-voice-note" id="pp-character-voice-note"></p>
+                        <h3>其他角色 <span id="pp-other-voice-count"></span></h3>
+                        <div class="pp-voice-search">
+                            <i class="fa-solid fa-magnifying-glass"></i>
+                            <input type="search" id="pp-character-voice-search" aria-label="搜索其他角色或音色 ID" placeholder="搜索角色名或音色 ID" autocomplete="off" />
+                        </div>
+                        <div id="pp-other-voices"></div>
+                        <div id="pp-other-voice-empty" class="pp-voice-note"></div>
                     </div>
                 </div>
 
@@ -1332,13 +1490,21 @@ function ensureUi() {
                         <button type="button" class="pp-page-back" id="pp-memory-back" title="返回更多" aria-label="返回更多">
                             <i class="fa-solid fa-chevron-left"></i>
                         </button>
-                        <div class="pp-page-title">总结记忆</div>
+                        <div class="pp-page-title">记忆管理</div>
                     </div>
-                    <p class="pp-help">按角色保存。有压缩记忆时导入/关闭小手机会写入记忆；没有则写新增原文。关闭时默认自动导入，可多次。</p>
-
-                    <div class="pp-section-title">压缩提示词</div>
-                    <p class="pp-help">默认面向 AIRP：情感互动 + 有趣梗。可改成你自己的规则。</p>
-                    <textarea id="pp-memory-prompt" rows="8" placeholder="总结压缩提示词"></textarea>
+                    <div class="pp-section-title">短信上下文</div>
+                    <label for="pp-history-count">每次回复带入的历史气泡数</label>
+                    <div class="pp-token-slider-row">
+                        <input id="pp-history-count" type="number" min="0" step="1" inputmode="numeric" class="text_pole" value="50" />
+                        <span>条</span>
+                        <button type="button" class="pp-mini-btn" id="pp-history-save">保存</button>
+                    </div>
+                    <p class="pp-help">默认 50 条，双方合计。填 0 关闭近期短信。本轮输入和长期记忆单独保留。</p>
+                    <div class="pp-section-title">长期记忆</div>
+                    <p class="pp-help">按角色和主对话保存。压缩会合并旧记忆与当前短信线程全文，不受上方条数限制。</p>
+                    <label for="pp-memory-prompt">压缩提示词</label>
+                    <p class="pp-help">{{phoneMemory}} 是旧记忆，{{phoneHistory}} 是待整理的完整短信。只在压缩时使用。</p>
+                    <textarea id="pp-memory-prompt" class="text_pole" rows="10" placeholder="总结压缩提示词"></textarea>
                     <button type="button" class="pp-secondary-btn" id="pp-memory-prompt-reset">恢复默认提示词</button>
 
                     <div class="pp-section-title">触发阈值</div>
@@ -1388,57 +1554,8 @@ function ensureUi() {
                     <button type="button" class="pp-secondary-btn" id="pp-memory-api-save">保存压缩模型设置</button>
                 </div>
 
-                <div class="pocket-phone-view pocket-phone-panel" data-view="voice">
-                    <div class="pp-page-head">
-                        <button type="button" class="pp-page-back" id="pp-voice-back" title="返回更多" aria-label="返回更多">
-                            <i class="fa-solid fa-chevron-left"></i>
-                        </button>
-                        <div class="pp-page-title">音色设置</div>
-                    </div>
-                    <p class="pp-help">选择 TTS 服务商与模型；对应「语音条」提示词会注入对话生成。角色 Voice ID 按角色保存。</p>
-
-                    <div class="pp-section-title">服务商</div>
-                    <label>当前使用</label>
-                    <select id="pp-voice-provider-select" class="pp-select"></select>
-
-                    <div class="pp-section-title">接入信息</div>
-                    <label>API Base URL</label>
-                    <input id="pp-voice-api-url" type="text" placeholder="https://api.minimax.io" />
-                    <label>API Key</label>
-                    <input id="pp-voice-api-key" type="password" placeholder="填写密钥" autocomplete="off" />
-                    <label>Model</label>
-                    <select id="pp-voice-model-select" class="pp-select"></select>
-                    <input id="pp-voice-model" type="text" list="pp-voice-model-list" placeholder="模型名，可手输" />
-                    <datalist id="pp-voice-model-list"></datalist>
-
-                    <div class="pp-section-title">角色 Voice ID</div>
-                    <input id="pp-voice-id" type="text" placeholder="当前角色在该服务商下的 Voice ID" />
-
-                    <div class="pp-section-title">语音条提示词（发给对话模型）</div>
-                    <p class="pp-help" id="pp-voice-prompt-key-hint">随所选模型切换默认规则；可自定义。</p>
-                    <textarea id="pp-voice-prompt" rows="10" placeholder="语音条写法提示词"></textarea>
-                    <div class="pp-btn-row-2">
-                        <button type="button" class="pp-secondary-btn" id="pp-voice-prompt-reset">恢复默认提示词</button>
-                        <button type="button" class="pp-secondary-btn" id="pp-voice-save">保存音色设置</button>
-                    </div>
-
-                    <div class="pp-section-title">自定义第三方</div>
-                    <p class="pp-help">填 URL 后命名保存，之后可在上方服务商列表里选用。</p>
-                    <label>自定义名称</label>
-                    <input id="pp-voice-custom-name" type="text" placeholder="例如：家里中转 / 兼容代理" />
-                    <label>提示词族（决定默认标签规则）</label>
-                    <select id="pp-voice-custom-family" class="pp-select">
-                        <option value="custom">通用 / 自定义</option>
-                        <option value="minimax">按 MiniMax 规则</option>
-                        <option value="elevenlabs">按 ElevenLabs 规则</option>
-                    </select>
-                    <div class="pp-btn-row-2">
-                        <button type="button" class="pp-secondary-btn" id="pp-voice-custom-save">命名并保存当前 URL</button>
-                        <button type="button" class="pp-secondary-btn" id="pp-voice-custom-delete">删除当前自定义</button>
-                    </div>
-                </div>
-
                 <div class="pp-bubble-menu" id="pp-bubble-menu" aria-hidden="true">
+                    <button type="button" data-bubble-act="quote"><i class="fa-solid fa-reply"></i> 引用</button>
                     <button type="button" data-bubble-act="edit"><i class="fa-solid fa-pen"></i> 编辑</button>
                     <button type="button" data-bubble-act="delete"><i class="fa-solid fa-trash"></i> 删除</button>
                     <button type="button" data-bubble-act="reroll"><i class="fa-solid fa-rotate"></i> 重 roll</button>
@@ -1446,7 +1563,7 @@ function ensureUi() {
 
                 <div class="pp-modal" id="pp-modal" aria-hidden="true">
                     <div class="pp-modal-backdrop" data-modal-close="1"></div>
-                    <div class="pp-modal-panel" role="dialog" aria-modal="true">
+                    <div class="pp-modal-panel" role="dialog" aria-modal="true" aria-labelledby="pp-modal-title">
                         <div class="pp-modal-title" id="pp-modal-title"></div>
                         <div class="pp-modal-body" id="pp-modal-body"></div>
                         <div class="pp-modal-actions">
@@ -1461,54 +1578,46 @@ function ensureUi() {
             </div>
         </div>
     `;
-    document.documentElement.appendChild(root);
+    // 酒馆提示词编辑器的自动补全依赖最近的 body 或 dialog 来定位。
+    document.body.appendChild(root);
 
-    root.querySelector('[data-action="close"]')?.addEventListener('click', () => closePhone());
-    root.querySelectorAll('.pocket-phone-icon-tabs [data-tab]').forEach(btn => {
+    root.querySelector('[data-action="close"]').addEventListener('click', event => {
+        if (!event.currentTarget.hidden) requestClosePhone();
+    });
+    bindContactPage(root);
+    bindThemePage(root, getSettings, () => {
+        refreshFab();
+        saveSettingsDebounced();
+    });
+    root.querySelectorAll('[data-tab]').forEach(btn => {
         btn.addEventListener('click', () => {
             const tab = btn.getAttribute('data-tab');
             // 离开预设页只收起弹层，不把整块酒馆 DOM 搬回去（避免切页卡顿）
             if (tab !== 'preset') parkStPresetUi();
-            if (tab === 'sms' && !getActiveCharacter()) {
-                toastr?.info?.('请先从「最近对话」选一个角色');
+            if (['sms', 'preset', 'more', 'memory', 'character-voice', 'contact'].includes(tab) && !getActiveCharacter()) {
+                if (tab !== 'sms') toastr?.info?.('请先从「最近对话」选一个角色');
                 showView('roster');
-                scheduleUiWork(() => {
-                    renderCharacterRoster();
-                    updateHeader();
-                });
-                return;
-            }
-            if (tab === 'preset' && !getActiveCharacter()) {
-                toastr?.info?.('请先从「最近对话」选一个角色再打开预设');
-                showView('roster');
-                scheduleUiWork(() => {
-                    renderCharacterRoster();
-                    updateHeader();
-                });
+                renderCharacterRoster();
                 return;
             }
             // 先切视图，让顶栏/页面立刻响应，再延后搬 DOM / 重渲染
             showView(tab);
             scheduleUiWork(() => {
-                if (tab === 'roster') {
-                    renderCharacterRoster();
-                    updateHeader();
-                }
-                if (tab === 'api') syncInlineApiForm();
+                if (root.dataset.screen !== tab) return;
+                if (tab === 'roster') renderCharacterRoster();
                 if (tab === 'preset') mountStPresetUi();
                 if (tab === 'more') syncMultilangMoreLabel();
                 if (tab === 'memory') void syncMemoryPage();
                 if (tab === 'sms') {
                     loadThread();
-                    updateHeader();
-                    renderMessages();
+                    renderMessages({ forceBottom: btn.classList.contains('pp-line-park') });
+                    applyChatBackground();
                 }
             });
         });
     });
+    root.querySelector('.pp-line-bg').addEventListener('click', openChatBackgroundEditor);
     bindCharacterRosterEvents(root);
-    root.querySelector('#pocket-phone-add')?.addEventListener('click', () => addUserBubble());
-    root.querySelector('#pocket-phone-reply')?.addEventListener('click', () => void requestModelReply());
     root.querySelector('#pocket-phone-more')?.addEventListener('click', () => {
         parkStPresetUi();
         showView('more');
@@ -1519,47 +1628,38 @@ function ensureUi() {
         if (!actionBtn) return;
         handleMoreAction(actionBtn.getAttribute('data-more-action'));
     });
-    bindMemoryPageEvents(root);
-    bindVoicePageEvents(root);
-    root.querySelector('#pocket-phone-input')?.addEventListener('keydown', e => {
-        if (e.key === 'Enter' && !e.shiftKey) {
-            e.preventDefault();
-            addUserBubble();
+    root.querySelector('#pp-st-preset-mount').addEventListener('click', event => {
+        const toggle = event.target.closest('.prompt-manager-toggle-action');
+        const id = toggle?.closest('[data-pm-identifier]')?.dataset.pmIdentifier;
+        if (!phoneSessionActive || ![TRANSLATION_ENTRY, 'sms_translation', STICKER_ENTRY].includes(id)) return;
+        event.stopPropagation();
+        event.preventDefault();
+        if (id === STICKER_ENTRY) {
+            parkStPresetUi();
+            const hasPacks = getSettings().stickerPacks.length > 0;
+            showView(hasPacks ? 'more' : 'stickers');
+            if (hasPacks) root.querySelector('[data-view="more"] .pp-character-stickers')?.scrollIntoView({ block: 'nearest' });
+            return;
         }
+        openMultilangLanguagePicker();
+    }, true);
+    bindMemoryPageEvents(root);
+    bindStickerPage(root);
+    expressionPicker = bindExpressionPicker(root);
+    bindVoicePageEvents(root);
+    bindCharacterVoiceEvents(root);
+    bindComposer(root);
+    root.querySelectorAll('[data-api-tab]').forEach(btn => {
+        btn.addEventListener('click', () => showApiTab(btn.dataset.apiTab));
     });
-    root.querySelector('#pocket-phone-input')?.addEventListener('input', () => autoGrowComposerInput());
-    root.querySelector('#pp-inline-import-st')?.addEventListener('click', () => {
-        void (async () => {
-            importCurrentTavernApi({ preferStMode: true });
-            syncInlineApiForm();
-            renderProxyPresetSelect();
-            await refreshPocketModelList({ silent: false });
-            toastr?.success?.('已一键接入，并同步模型列表');
-        })();
-    });
-    root.querySelector('#pp-inline-pull-profiles')?.addEventListener('click', () => {
-        void pullTavernProxyPresets();
-    });
+    root.querySelector('#pp-chat-source').addEventListener('change', e => showChatSource(e.target.value));
+    bindModelPicker(root, 'pp-inline-api-model');
     root.querySelector('#pp-proxy-preset-select')?.addEventListener('change', () => {
         void applySelectedProxyPreset();
     });
     root.querySelector('#pp-refresh-models')?.addEventListener('click', () => void refreshPocketModelList({ silent: false }));
-    root.querySelector('#pp-inline-api-model-select')?.addEventListener('change', e => {
-        const v = /** @type {HTMLSelectElement} */ (e.target).value;
-        const modelInput = /** @type {HTMLInputElement|null} */ (document.getElementById('pp-inline-api-model'));
-        if (modelInput && v) modelInput.value = v;
-    });
     root.querySelector('#pp-inline-save')?.addEventListener('click', () => {
-        saveInlineApiForm();
-        toastr?.success?.('API 设置已保存');
-    });
-    root.querySelectorAll('input[name="pp_inline_api_mode"]').forEach(el => {
-        el.addEventListener('change', () => {
-            getSettings().apiMode = /** @type {HTMLInputElement} */ (el).value === 'custom' ? 'custom' : 'st';
-            persistSettingsNow();
-            updateHeader();
-            syncInlineApiForm();
-        });
+        if (saveInlineApiForm()) toastr?.success?.('聊天设置已保存');
     });
     root.querySelector('#pp-api-profile-select')?.addEventListener('change', () => {
         applySelectedApiProfile({ fromSelect: true });
@@ -1580,6 +1680,16 @@ function ensureUi() {
         const t = /** @type {HTMLElement} */ (e.target);
         if (t.closest('[data-modal-close]')) closeModal();
     });
+    root.querySelector('#pp-modal').addEventListener('keydown', event => {
+        if (event.isComposing) return;
+        if (event.key === 'Escape') {
+            event.stopPropagation();
+            closeModal();
+        } else if (event.key === 'Enter' && event.target.id === 'pp-roster-nick-input') {
+            event.preventDefault();
+            root.querySelector('#pp-modal-ok').click();
+        }
+    });
     applyBubbleColorVars();
     applyChatBackground();
 }
@@ -1597,24 +1707,67 @@ function scheduleUiWork(fn) {
 }
 
 function showView(name) {
-    // 离开子页时先落盘表单
+    if (name !== 'sms') {
+        expressionPicker?.close(false);
+        idleReply.cancel();
+        stopVoice();
+        hideBubbleMenu();
+    }
+    if (name === 'more') {
+        syncIdleSettings();
+        syncMoreVoiceSummary();
+    }
+    // 保存记忆设置，离开语音页时结束试听。
     const current = document.querySelector('#pocket-phone-root .pocket-phone-view.active')?.getAttribute('data-view');
     if (current === 'memory' && name !== 'memory') {
         try { saveMemoryPageForm(); } catch (_) { /* ignore */ }
     }
-    if (current === 'voice' && name !== 'voice') {
-        try { saveVoicePageForm({ quiet: true }); } catch (_) { /* ignore */ }
+    if (current === 'api' && name !== 'api') {
+        stopVoice();
+        voiceDraft = null;
     }
     document.querySelectorAll('#pocket-phone-root .pocket-phone-view').forEach(view => {
         view.classList.toggle('active', view.getAttribute('data-view') === name);
     });
-    // 记忆/音色页挂在「更多」下，顶栏高亮更多
-    const tabName = (name === 'memory' || name === 'voice') ? 'more' : name;
-    document.querySelectorAll('#pocket-phone-root .pocket-phone-icon-tabs [data-tab]').forEach(btn => {
-        btn.classList.toggle('active', btn.getAttribute('data-tab') === tabName);
-    });
+    if (current === 'character-voice' && name !== current) {
+        stopVoice();
+        voiceContacts.clear();
+    }
+    if (name === 'character-voice') renderCharacterVoices();
+    if (name === 'stickers') renderStickerPacks();
     const root = document.getElementById('pocket-phone-root');
-    root?.classList.toggle('pp-on-roster', name === 'roster');
+    root.dataset.screen = name;
+    if (name === 'contact') {
+        const back = root.querySelector('#pp-contact-back');
+        back.dataset.returnTo = current === 'home' ? 'home' : 'sms';
+        back.setAttribute('aria-label', current === 'home' ? '返回桌面' : '返回短信');
+    }
+    root.querySelector('[data-action="close"]').hidden = name !== 'home' && name !== 'sms';
+    root.querySelector('.pocket-phone-topbar [data-tab="sms"]').hidden = name !== 'more';
+    if (name === 'stickers') {
+        const back = root.querySelector('#pp-sticker-back');
+        const fromSms = root.dataset.theme === 'line' && current === 'sms';
+        back.dataset.returnTo = fromSms ? 'sms' : 'home';
+        back.setAttribute('aria-label', fromSms ? '返回短信' : '返回桌面');
+    }
+    for (const button of root.querySelectorAll('.pp-line-dock button')) {
+        if (button.dataset.tab === name) button.setAttribute('aria-current', 'page');
+        else button.removeAttribute('aria-current');
+    }
+    if (name === 'home' && root.dataset.theme === 'line') renderLineHome(root);
+    showHomeClock(root, name === 'home');
+    if (name === 'home' && root.dataset.theme === 'mono') {
+        root.querySelector('.pp-mono-api small').textContent = getSettings().apiMode === 'custom' ? '自定义' : '跟随酒馆';
+        syncMoreVoiceSummary();
+    }
+    if (name === 'sms') autoGrowComposerInput();
+    updateHeader();
+    if (name === 'api') {
+        if (current !== 'api' || !voiceDraft) {
+            syncInlineApiForm();
+            showApiTab('chat');
+        }
+    }
 }
 
 function getCharacterOverride(key = boundCharacterKey || threadKey()) {
@@ -1626,14 +1779,38 @@ function getCharacterOverride(key = boundCharacterKey || threadKey()) {
     return s.characterOverrides[key];
 }
 
+// Old saves always contained both mint defaults, even if the picker was never opened.
+// In v2 a missing side follows the theme. A chosen colour is always explicit.
+function bubbleColorOverrides(saved) {
+    const colors = { version: 2 };
+    for (const role of ['user', 'char']) {
+        const value = String(saved?.[role] || '').toLowerCase();
+        const legacy = role === 'user' ? '#7ddec0' : '#ffffff';
+        if (/^#[0-9a-f]{6}$/.test(value) && (saved.version === 2 || value !== legacy)) {
+            colors[role] = value;
+        }
+    }
+    return colors;
+}
+
+function bubbleTextColor(hex) {
+    const [r, g, b] = hex.slice(1).match(/../g).map(pair => {
+        const channel = parseInt(pair, 16) / 255;
+        return channel <= .04045 ? channel / 12.92 : ((channel + .055) / 1.055) ** 2.4;
+    });
+    return .2126 * r + .7152 * g + .0722 * b > .179 ? '#000' : '#fff';
+}
+
 function applyBubbleColorVars() {
     const root = document.getElementById('pocket-phone-root');
     if (!root) return;
-    const colors = getSettings().bubbleColors || {};
-    const user = colors.user || '#7ddec0';
-    const char = colors.char || '#ffffff';
-    root.style.setProperty('--pp-user-bubble', user);
-    root.style.setProperty('--pp-char-bubble', char);
+    const colors = bubbleColorOverrides(getSettings().bubbleColors);
+    for (const role of ['user', 'char']) {
+        const color = colors[role];
+        root.classList.toggle(`pp-custom-${role}`, !!color);
+        root.style.setProperty(`--pp-picked-${role}`, color || '');
+        root.style.setProperty(`--pp-picked-${role}-text`, color ? bubbleTextColor(color) : '');
+    }
 }
 
 function newLocalId(prefix = 'id') {
@@ -1688,7 +1865,7 @@ function getOpenaiPresetManager() {
 }
 
 function isPhonePoolPresetName(name) {
-    return String(name || '').startsWith(PP_PHONE_PRESET_PREFIX);
+    return name === LEGACY_PHONE_PRESET_NAME || String(name || '').startsWith(PP_PHONE_PRESET_PREFIX);
 }
 
 function toPhonePoolPresetName(baseName) {
@@ -1700,7 +1877,7 @@ function toPhonePoolPresetName(baseName) {
 
 function phonePoolSourceName(phoneName) {
     const n = String(phoneName || '').trim();
-    if (isPhonePoolPresetName(n)) return n.slice(PP_PHONE_PRESET_PREFIX.length);
+    if (n.startsWith(PP_PHONE_PRESET_PREFIX)) return n.slice(PP_PHONE_PRESET_PREFIX.length);
     return n;
 }
 
@@ -1789,8 +1966,8 @@ async function activatePhonePresetSelection(name, opts = {}) {
     s.phonePresetName = target;
     snapshotActivePresetIntoPhoneStore(target);
     persistSettingsNow();
-    setTimeout(() => ensurePocketPhonePresetEntriesIfOnPhone({ render: true, save: true }), 80);
-    setTimeout(() => ensurePocketPhonePresetEntriesIfOnPhone({ render: true, save: true }), 400);
+    setTimeout(() => syncPhonePresetEntries({ render: true }), 80);
+    setTimeout(() => syncPhonePresetEntries({ render: true }), 400);
     if (opts.fromUser) {
         console.info('[st-pocket-phone] phone preset →', target, opts.fromUser ? '(user)' : '');
     }
@@ -1926,14 +2103,33 @@ function isOnPhonePreset() {
     return getCurrentPresetSnapshot()?.name === wanted;
 }
 
-/**
- * 只允许在「当前确实选中小手机预设 B」时改 PromptManager。
- * 防止切 B 尚未完成时把三条强制条目写进主聊天预设 A。
- */
-function ensurePocketPhonePresetEntriesIfOnPhone(opts = {}) {
-    if (!phoneSessionActive) return false;
-    if (!isOnPhonePreset()) return false;
-    return ensurePocketPhonePresetEntries(opts);
+// Only bind the switches of existing preset entries. All guidance stays editable in the preset.
+function syncPhonePresetEntries({ render = false, stickerList } = {}) {
+    if (!phoneSessionActive || !isOnPhonePreset()) return false;
+    const pm = getPromptManager();
+    if (!pm?.activeCharacter) return false;
+    const order = pm.getPromptOrderForCharacter(pm.activeCharacter);
+    const translate = Boolean(getLanguageMacroValue());
+    let changed = false;
+    for (const entry of order) {
+        let enabled;
+        if (entry.identifier === STICKER_ENTRY) {
+            // A turn uses the same snapshot for its switch, macro and image lookup.
+            enabled = stickerList === undefined
+                ? Boolean(getActiveCharacter() && characterStickerCatalog().size)
+                : Boolean(stickerList);
+        } else if ([TRANSLATION_ENTRY, 'sms_translation'].includes(entry.identifier)) {
+            enabled = translate;
+        } else continue;
+        if (entry.enabled === enabled) continue;
+        entry.enabled = enabled;
+        changed = true;
+    }
+    if (changed) {
+        saveSettingsDebounced();
+        if (render) pm.render?.(false);
+    }
+    return changed;
 }
 
 /** 把当前已加载的手机池预设运行时快照写入扩展库存 */
@@ -2003,7 +2199,7 @@ function bindPhonePresetTracker() {
         s.phonePresetName = name;
         snapshotActivePresetIntoPhoneStore(name);
         persistSettingsNow();
-        ensurePocketPhonePresetEntriesIfOnPhone({ render: true, save: true });
+        syncPhonePresetEntries({ render: true });
     });
 }
 
@@ -2030,7 +2226,7 @@ function restorePhonePresetWithRetry() {
         if (!phoneSessionActive) return true;
         const cur = getCurrentPresetSnapshot()?.name;
         if (cur === wanted) {
-            ensurePocketPhonePresetEntriesIfOnPhone({ render: true, save: true });
+            syncPhonePresetEntries({ render: true });
             return true;
         }
         // 池内副本尚不存在：从源名克隆
@@ -2046,8 +2242,8 @@ function restorePhonePresetWithRetry() {
         }
         const ok = selectPresetByName(wanted);
         if (ok) {
-            setTimeout(() => ensurePocketPhonePresetEntriesIfOnPhone({ render: true, save: true }), 80);
-            setTimeout(() => ensurePocketPhonePresetEntriesIfOnPhone({ render: true, save: true }), 400);
+            setTimeout(() => syncPhonePresetEntries({ render: true }), 80);
+            setTimeout(() => syncPhonePresetEntries({ render: true }), 400);
             return true;
         }
         return false;
@@ -2076,7 +2272,6 @@ function enterPhonePresetSession() {
     bindPresetAfterGuard();
     bindPresetUnloadGuard();
     patchPromptManagerPopup();
-    patchPromptManagerSaveHook();
     if (!phoneSessionActive) {
         outsidePresetSnapshot = getCurrentPresetSnapshot();
         outsideConnectionSnapshot = snapshotConnectionSettings();
@@ -2140,7 +2335,7 @@ function bindPresetAfterGuard() {
                 s.phonePresetName = cur;
                 snapshotActivePresetIntoPhoneStore(cur);
             }
-            setTimeout(() => ensurePocketPhonePresetEntriesIfOnPhone({ render: true, save: true }), 50);
+            setTimeout(() => syncPhonePresetEntries({ render: true }), 50);
         });
     } catch (err) {
         console.warn('[st-pocket-phone] preset after guard failed', err);
@@ -2196,6 +2391,7 @@ function healMainChatPresetAfterBorrow() {
     const cur = String(getCurrentPresetSnapshot()?.name || '').trim();
 
     // 只在「借用标记未清」时还原，避免干净退出后误把用户后来手选的预设掰回去
+    if (phoneSessionActive) return false;
     const needsHeal = !!(outside && s.phoneSessionBorrowed);
     if (!needsHeal) return false;
     if (cur === outside) {
@@ -2339,300 +2535,6 @@ function restoreStPresetPopupLayer() {
 
 function getPromptManager() {
     return promptManager || null;
-}
-
-function getPhoneFormatPrompt() {
-    const s = getSettings();
-    // 一次性：清掉旧版短格式文案，让新的 Output Format Instructions 生效
-    if (!s.__ppFormatPromptV3) {
-        const old = String(s.phoneFormatPrompt || '').trim();
-        if (!old || old.includes('【小手机 · 输出格式】') || old.includes('普通短信：<msg>')) {
-            s.phoneFormatPrompt = '';
-        }
-        s.__ppFormatPromptV3 = true;
-        try { persistSettingsNow(); } catch (_) { /* ignore */ }
-    }
-    const custom = String(s.phoneFormatPrompt || '').trim();
-    return custom || DEFAULT_PHONE_FORMAT_PROMPT;
-}
-
-function getPhoneMultilangPrompt() {
-    const custom = String(getSettings().phoneMultilangPrompt || '').trim();
-    return custom || MULTILANG_PROMPT_HINT;
-}
-
-function getPhoneStylePrompt() {
-    const custom = String(getSettings().phoneStylePrompt || '').trim();
-    return custom || DEFAULT_PHONE_STYLE_PROMPT;
-}
-
-function getPocketPhonePresetEntryDefs() {
-    const voice = getActiveVoiceTagPrompt();
-    return [
-        {
-            identifier: PP_PRESET_ENTRY.format,
-            name: '📱 输出格式',
-            content: getPhoneFormatPrompt(),
-            defaultEnabled: true,
-            syncEnabledFrom: null,
-        },
-        {
-            identifier: PP_PRESET_ENTRY.style,
-            name: '📱 风格化',
-            content: getPhoneStylePrompt(),
-            defaultEnabled: true,
-            syncEnabledFrom: null,
-        },
-        {
-            identifier: PP_PRESET_ENTRY.voice,
-            name: '📱 语音条规则',
-            content: voice.prompt,
-            defaultEnabled: true,
-            syncEnabledFrom: null,
-        },
-        {
-            identifier: PP_PRESET_ENTRY.multilang,
-            name: '📱 多语言翻译',
-            content: getPhoneMultilangPrompt(),
-            defaultEnabled: !!getSettings().multilangEnabled,
-            // 首次插入时跟更多页开关；之后尊重预设里的开关
-            syncEnabledFrom: 'multilangOnce',
-        },
-    ];
-}
-
-/**
- * 确保当前小手机预设里一定有：格式 / 风格化 / 语音 / 多语言。
- * system_prompt=false 才会真正注入；不可删除靠 isPromptDeletionAllowed / detach 钩子。
- */
-function ensurePocketPhonePresetEntries({ render = false, save = false, forceContent = true } = {}) {
-    const pm = getPromptManager();
-    if (!pm || !pm.serviceSettings) return false;
-    try {
-        if (typeof pm.sanitizeServiceSettings === 'function') pm.sanitizeServiceSettings();
-    } catch (_) { /* ignore */ }
-
-    if (!pm.activeCharacter) {
-        try {
-            // 全局策略时用 dummy
-            const strategy = pm.configuration?.promptOrder?.strategy;
-            if (strategy === 'global') {
-                pm.activeCharacter = { id: pm.configuration.promptOrder.dummyId };
-            }
-        } catch (_) { /* ignore */ }
-    }
-    if (!pm.activeCharacter) return false;
-
-    const defs = getPocketPhonePresetEntryDefs();
-    let changed = false;
-
-    for (const def of defs) {
-        let prompt = typeof pm.getPromptById === 'function' ? pm.getPromptById(def.identifier) : null;
-        if (!prompt) {
-            const created = {
-                identifier: def.identifier,
-                name: def.name,
-                // false：才会进入相对提示词列表并真正发给模型
-                system_prompt: false,
-                marker: false,
-                role: 'system',
-                content: def.content,
-                injection_position: 0,
-                injection_depth: 4,
-                injection_order: 100,
-                forbid_overrides: true,
-                extension: true,
-            };
-            if (typeof pm.addPrompt === 'function') {
-                pm.addPrompt(created, def.identifier);
-            } else {
-                pm.serviceSettings.prompts = pm.serviceSettings.prompts || [];
-                pm.serviceSettings.prompts.push(created);
-            }
-            prompt = typeof pm.getPromptById === 'function' ? pm.getPromptById(def.identifier) : created;
-            changed = true;
-        } else {
-            // 旧版误设 system_prompt=true 会导致不进模型，这里强制纠正
-            if (prompt.system_prompt) { prompt.system_prompt = false; changed = true; }
-            if (prompt.marker) { prompt.marker = false; changed = true; }
-            if (prompt.role !== 'system') { prompt.role = 'system'; changed = true; }
-            if (prompt.name !== def.name) { prompt.name = def.name; changed = true; }
-            if (forceContent && String(prompt.content || '') !== String(def.content || '')) {
-                prompt.content = def.content;
-                changed = true;
-            }
-        }
-
-        const order = typeof pm.getPromptOrderForCharacter === 'function'
-            ? pm.getPromptOrderForCharacter(pm.activeCharacter)
-            : null;
-        if (Array.isArray(order)) {
-            let entry = order.find(e => e?.identifier === def.identifier);
-            if (!entry) {
-                // 默认插到列表最下方
-                order.push({ identifier: def.identifier, enabled: !!def.defaultEnabled });
-                changed = true;
-            } else if (def.identifier === PP_PRESET_ENTRY.multilang) {
-                // 多语言条目开关跟随小手机「多语言」设置，避免提示词在但未启用
-                const want = !!getSettings().multilangEnabled;
-                if (!!entry.enabled !== want) {
-                    entry.enabled = want;
-                    changed = true;
-                }
-            }
-        }
-    }
-
-    // 一次性：把旧版插在顶部的三条挪到最下面（之后用户可自由拖）
-    try {
-        const bag = getSettings();
-        const order = typeof pm.getPromptOrderForCharacter === 'function'
-            ? pm.getPromptOrderForCharacter(pm.activeCharacter)
-            : null;
-        if (Array.isArray(order) && !bag.__ppPromptEntriesBottomV1) {
-            const ppIds = defs.map(d => d.identifier);
-            const extracted = [];
-            for (let i = order.length - 1; i >= 0; i--) {
-                if (ppIds.includes(order[i]?.identifier)) {
-                    extracted.unshift(order.splice(i, 1)[0]);
-                }
-            }
-            if (extracted.length) {
-                order.push(...extracted);
-                changed = true;
-            }
-            bag.__ppPromptEntriesBottomV1 = true;
-            persistSettingsNow();
-        }
-    } catch (_) { /* ignore */ }
-
-    if (changed && save && typeof pm.saveServiceSettings === 'function') {
-        try { pm.saveServiceSettings(); } catch (_) { /* ignore */ }
-    }
-    if (changed && render && typeof pm.render === 'function') {
-        try { pm.render(false); } catch (_) { /* ignore */ }
-    }
-    return changed;
-}
-
-/** 从 PromptManager 编辑结果回写到小手机设置（双向映射） */
-function syncPocketPhoneEntriesFromPromptManager() {
-    const pm = getPromptManager();
-    if (!pm || !phoneSessionActive) return;
-    const s = getSettings();
-    let dirty = false;
-
-    const format = pm.getPromptById?.(PP_PRESET_ENTRY.format);
-    if (format && typeof format.content === 'string') {
-        const text = format.content.trim();
-        const next = text && text !== DEFAULT_PHONE_FORMAT_PROMPT.trim() ? text : '';
-        if (s.phoneFormatPrompt !== next) {
-            s.phoneFormatPrompt = next;
-            dirty = true;
-        }
-    }
-
-    const multilang = pm.getPromptById?.(PP_PRESET_ENTRY.multilang);
-    if (multilang && typeof multilang.content === 'string') {
-        const text = multilang.content.trim();
-        const next = text && text !== MULTILANG_PROMPT_HINT.trim() ? text : '';
-        if (s.phoneMultilangPrompt !== next) {
-            s.phoneMultilangPrompt = next;
-            dirty = true;
-        }
-        const orderEntry = pm.getPromptOrderEntry?.(pm.activeCharacter, PP_PRESET_ENTRY.multilang);
-        if (orderEntry && typeof orderEntry.enabled === 'boolean') {
-            if (!!s.multilangEnabled !== !!orderEntry.enabled) {
-                s.multilangEnabled = !!orderEntry.enabled;
-                dirty = true;
-                syncMultilangMoreLabel();
-            }
-        }
-    }
-
-    const style = pm.getPromptById?.(PP_PRESET_ENTRY.style);
-    if (style && typeof style.content === 'string') {
-        const text = style.content.trim();
-        const next = text && text !== DEFAULT_PHONE_STYLE_PROMPT.trim() ? text : '';
-        if (s.phoneStylePrompt !== next) {
-            s.phoneStylePrompt = next;
-            dirty = true;
-        }
-    }
-
-    const voice = pm.getPromptById?.(PP_PRESET_ENTRY.voice);
-    if (voice && typeof voice.content === 'string') {
-        const meta = getActiveVoiceProviderMeta();
-        const promptKey = resolveVoicePromptKey(meta.family, meta.model);
-        const text = voice.content.trim();
-        const def = getDefaultVoiceTagPrompt(promptKey).trim();
-        if (!s.voicePromptOverrides || typeof s.voicePromptOverrides !== 'object') s.voicePromptOverrides = {};
-        if (!text || text === def) {
-            if (s.voicePromptOverrides[promptKey]) {
-                delete s.voicePromptOverrides[promptKey];
-                dirty = true;
-            }
-        } else if (s.voicePromptOverrides[promptKey] !== text) {
-            s.voicePromptOverrides[promptKey] = text;
-            dirty = true;
-        }
-        // 若音色页正打开，刷新编辑框
-        const ta = /** @type {HTMLTextAreaElement|null} */ (document.getElementById('pp-voice-prompt'));
-        if (ta && document.activeElement !== ta) {
-            ta.value = text || def;
-        }
-    }
-
-    if (dirty) persistSettingsNow();
-}
-
-function patchPromptManagerSaveHook() {
-    const pm = getPromptManager();
-    if (!pm || typeof pm.saveServiceSettings !== 'function' || pm.__pp_save_hooked) return;
-    pm.__pp_save_hooked = true;
-    const original = pm.saveServiceSettings.bind(pm);
-    pm.saveServiceSettings = (...args) => {
-        const result = original(...args);
-        const finish = () => {
-            try {
-                if (phoneSessionActive) syncPocketPhoneEntriesFromPromptManager();
-            } catch (err) {
-                console.warn('[st-pocket-phone] sync from PromptManager failed', err);
-            }
-        };
-        if (result && typeof result.then === 'function') {
-            return result.then(v => { finish(); return v; }).catch(err => { finish(); throw err; });
-        }
-        finish();
-        return result;
-    };
-
-    // 不可删除：detach + 删除按钮都不给这三条
-    const isLockedId = (id) => (
-        id === PP_PRESET_ENTRY.format
-        || id === PP_PRESET_ENTRY.style
-        || id === PP_PRESET_ENTRY.voice
-        || id === PP_PRESET_ENTRY.multilang
-    );
-    if (typeof pm.detachPrompt === 'function' && !pm.__pp_detach_hooked) {
-        pm.__pp_detach_hooked = true;
-        const origDetach = pm.detachPrompt.bind(pm);
-        pm.detachPrompt = (prompt, character) => {
-            if (isLockedId(prompt?.identifier || '')) {
-                toastr?.warning?.('小手机必要条目不能删除，可关闭开关或编辑内容');
-                return;
-            }
-            return origDetach(prompt, character);
-        };
-    }
-    if (typeof pm.isPromptDeletionAllowed === 'function' && !pm.__pp_del_hooked) {
-        pm.__pp_del_hooked = true;
-        const origDel = pm.isPromptDeletionAllowed.bind(pm);
-        pm.isPromptDeletionAllowed = (prompt) => {
-            if (isLockedId(prompt?.identifier || '')) return false;
-            return origDel(prompt);
-        };
-    }
 }
 
 /**
@@ -2843,7 +2745,7 @@ function mountStPresetUi() {
         document.body.classList.add('pp-st-preset-hosted');
         ensureStPresetPopupLayer();
         ensurePhonePresetSelectDropdown();
-        ensurePocketPhonePresetEntriesIfOnPhone({ render: true, save: true });
+        syncPhonePresetEntries({ render: true });
         return;
     }
 
@@ -2877,11 +2779,10 @@ function mountStPresetUi() {
 
     stPresetMounted = true;
     document.body.classList.add('pp-st-preset-hosted');
-    patchPromptManagerSaveHook();
     ensurePhonePresetSelectDropdown();
-    // 必须等真正切到小手机预设 B 后再写入条目，禁止污染主聊天 A
-    ensurePocketPhonePresetEntriesIfOnPhone({ render: true, save: true });
-    setTimeout(() => ensurePocketPhonePresetEntriesIfOnPhone({ render: true, save: true }), 400);
+    // 只同步当前手机预设中已有的翻译开关。
+    syncPhonePresetEntries({ render: true });
+    setTimeout(() => syncPhonePresetEntries({ render: true }), 400);
     // sortable 重建较重，延后一帧
     scheduleUiWork(() => reinitPromptListSortable());
 }
@@ -2973,10 +2874,16 @@ function unmountStPresetUi() {
 
 function updateHeader() {
     const title = document.getElementById('pocket-phone-title');
+    const contact = document.getElementById('pp-contact-open');
     const avatar = /** @type {HTMLImageElement|null} */ (document.getElementById('pocket-phone-avatar'));
-    const onRoster = document.querySelector('#pocket-phone-root .pocket-phone-view.active')?.getAttribute('data-view') === 'roster';
-    if (onRoster) {
-        if (title) title.textContent = '最近对话';
+    const view = document.querySelector('#pocket-phone-root .pocket-phone-view.active')?.getAttribute('data-view');
+    const pages = { home: '小手机', roster: '最近对话', api: 'API 设置', preset: '预设', theme: '主题', stickers: '表情包' };
+    if (contact) {
+        contact.disabled = true;
+        contact.removeAttribute('title');
+    }
+    if (pages[view]) {
+        if (title) title.textContent = pages[view];
         if (avatar) avatar.removeAttribute('src');
         applyBubbleColorVars();
         return;
@@ -2989,6 +2896,12 @@ function updateHeader() {
     }
     const meta = getRosterMeta(ch.key);
     if (title) title.textContent = meta.nickname || ch.name;
+    if (contact && view === 'sms') {
+        contact.disabled = false;
+        contact.title = '打开角色设置';
+    }
+    if (view === 'contact') renderContactPage(ch);
+    if (view === 'contact' || view === 'more') renderCharacterStickerSwitches(view, ch.key);
     if (avatar) {
         const ov = getCharacterOverride(ch.key);
         const src = ov.avatarDataUrl || ch.avatarUrl;
@@ -2996,17 +2909,6 @@ function updateHeader() {
         else avatar.removeAttribute('src');
     }
     applyBubbleColorVars();
-}
-
-function parseI18nParts(text) {
-    const raw = String(text || '');
-    const m = raw.match(/^([\s\S]*?)<i18n>([\s\S]*?)<\/i18n>\s*$/i)
-        || raw.match(/([\s\S]*?)<i18n>([\s\S]*?)<\/i18n>/i);
-    if (!m) return { original: raw, translation: '' };
-    return {
-        original: String(m[1] || '').trim(),
-        translation: String(m[2] || '').trim(),
-    };
 }
 
 function stripI18nForHistory(text) {
@@ -3018,7 +2920,7 @@ function stripI18nForHistory(text) {
 
 /** 仅当本气泡自身带 thinking 时展示图标（通常挂在回复组第一条） */
 function getMessageThinking(m) {
-    if (!m || (m.role !== 'char' && m.role !== 'voice')) return '';
+    if (!isReply(m)) return '';
     return String(m.thinking || '').trim();
 }
 
@@ -3040,17 +2942,307 @@ function renderThinkChrome(m) {
     `;
 }
 
+/**
+ * 气泡外已读勾（不影响气泡尺寸）
+ * - 用户：仅发送=单勾；已触发回复=双勾
+ * - 角色/语音：送达即双勾已读
+ */
+function renderReadReceipt(m) {
+    if (!m) return '';
+    if (m.role === 'user') {
+        if (m.pending) {
+            return `<span class="pp-read-receipt" title="已发送" aria-label="已发送"><i class="fa-solid fa-check"></i></span>`;
+        }
+        return `<span class="pp-read-receipt is-read" title="已请求回复" aria-label="已请求回复"><i class="fa-solid fa-check-double"></i></span>`;
+    }
+    if (isReply(m)) {
+        return `<span class="pp-read-receipt is-read" title="已读" aria-label="已读"><i class="fa-solid fa-check-double"></i></span>`;
+    }
+    return '';
+}
+
+// Use local calendar days (including daylight saving changes). Legacy SMS can lack a timestamp.
+function lineStamp(ts, today) {
+    const date = new Date(Number(ts));
+    if (!(date.getTime() > 0)) return null;
+    const pad = n => String(n).padStart(2, '0');
+    const time = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+    const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
+    const year = date.getFullYear() === today.getFullYear() ? '' : date.getFullYear() + '年';
+    const day = date.toDateString() === today.toDateString() ? '今天'
+        : date.toDateString() === yesterday.toDateString() ? '昨天'
+        : `${year}${date.getMonth() + 1}月${date.getDate()}日`;
+    return { day, time };
+}
+
+function lineReceipt(message, stamp, replied) {
+    const status = message.role !== 'user' ? '' : message.pending || !replied ? '已发送' : '已读';
+    return `<span class="pp-read-receipt">${status}${stamp ? `<time>${stamp.time}</time>` : ''}</span>`;
+}
+
+function wrapBubbleWithReceipt(role, bubbleHtml, receiptHtml) {
+    if (!receiptHtml) return bubbleHtml;
+    const side = role === 'user' ? 'user' : 'char';
+    return `<div class="pp-bubble-with-receipt ${side}">${bubbleHtml}${receiptHtml}</div>`;
+}
+
+let voicePlayback = null;
+const expandedMedia = new WeakSet();
+
+function renderMedia(message) {
+    const { original, translation } = splitTranslation(message.text);
+    const voice = message.role === 'voice';
+    const text = voice ? (plainSpeech(original) || original) : original;
+    const translated = voice ? (plainSpeech(translation) || translation) : translation;
+    const expanded = expandedMedia.has(message);
+    const details = expanded
+        ? `<div class="pp-media-text">${escapeHtml(text)}${translated ? `<div class="pp-media-translation">${escapeHtml(translated)}</div>` : ''}</div>`
+        : '';
+    if (!voice) {
+        return `<button type="button" class="pp-photo" data-media-act="expand" aria-expanded="${expanded}">
+            <span class="pp-photo-label"><i class="fa-solid fa-image"></i> 照片</span>
+            <span class="pp-photo-view">${expanded ? '收起描述' : '点击查看'}</span>
+        </button>${details}`;
+    }
+    const wave = [7,12,6,15,22,10,18,13,24,17,9,14,8,18,13,22,11,7,13,8,5]
+        .map(h => `<i style="height:${h}px"></i>`).join('');
+    return `<div class="pp-voice-line">
+        <button type="button" data-media-act="play" title="播放语音" aria-label="播放语音"><i class="fa-solid fa-play"></i><span class="pp-wave" aria-hidden="true">${wave}</span></button>
+        <button type="button" data-media-act="expand" aria-expanded="${expanded}">${expanded ? '收起' : '转文字'}</button>
+    </div>${details}`;
+}
+
+function syncVoiceControls() {
+    const current = voicePlayback;
+    for (const button of document.querySelectorAll('#pocket-phone-root [data-voice-preview]')) {
+        button.textContent = current?.preview === button ? '停止' : '试听';
+    }
+    for (const btn of document.querySelectorAll('#pocket-phone-messages [data-media-act="play"]')) {
+        const idx = Number(btn.closest('[data-idx]').dataset.idx);
+        const selected = current && current.message === activeThread[idx];
+        const loading = selected && current.loading;
+        const playing = selected && !current.paused && !loading;
+        btn.classList.toggle('is-playing', !!playing);
+        btn.title = loading ? '停止合成' : playing ? '暂停语音' : selected ? '继续播放' : '播放语音';
+        btn.setAttribute('aria-label', btn.title);
+        btn.querySelector('i').className = loading ? 'fa-solid fa-spinner fa-spin' : playing ? 'fa-solid fa-pause' : 'fa-solid fa-play';
+    }
+}
+
+function stopVoice() {
+    if (!voicePlayback) return;
+    const old = voicePlayback;
+    voicePlayback = null;
+    if (old.audio) {
+        old.controller.abort();
+        old.audio.onended = old.audio.onerror = null;
+        old.audio.pause();
+        old.audio.removeAttribute('src');
+        if (old.url) URL.revokeObjectURL(old.url);
+        if (old.preview) showVoiceStatus('', false, old.preview);
+    } else {
+        window.speechSynthesis?.cancel();
+        if (old.paused) window.speechSynthesis?.resume();
+    }
+    syncVoiceControls();
+}
+
+// Replaying the same bubble with the same voice reuses its audio in this tab.
+// Weak keys allow removed messages to release all their segments.
+let audioCache = new WeakMap();
+
+function playSelectedVoice(message) {
+    const s = getSettings();
+    if (!['gateway', 'custom'].includes(s.voiceConnection)) return playVoice(message);
+    const current = voicePlayback;
+    if (current?.message === message && current.audio) {
+        if (current.loading) return stopVoice();
+        current.paused = !current.paused;
+        if (current.paused) current.audio.pause();
+        else current.audio.play().catch(current.failed);
+        syncVoiceControls();
+        return;
+    }
+    playCloudVoice(message, voiceConfig(s.activeVoiceProviderId, s.voiceConnection), false);
+}
+
+function playCloudVoice(message, options, preview) {
+    stopVoice();
+    const { text, emotion } = voiceScript(message.text, options.family, options.model);
+    if (!text) {
+        if (preview) return showVoiceStatus('没有可试听的台词', true, preview);
+        expandedMedia.add(message);
+        refreshMedia(message);
+        return;
+    }
+    const signature = JSON.stringify([options.connection, options.id, options.url, options.model, options.voiceId, text, emotion]);
+    let cached = audioCache.get(message);
+    if (cached?.signature !== signature) {
+        cached = { signature, parts: [] };
+        audioCache.set(message, cached);
+    }
+    const controller = new AbortController();
+    const parts = voiceParts(text);
+    const audio = new Audio();
+    const playback = { message, audio, controller, preview, loading: true, paused: false, failed };
+    voicePlayback = playback;
+    let index = 0;
+    function failed(error) {
+        if (voicePlayback !== playback) return;
+        stopVoice();
+        const reason = error instanceof Error ? error.message : '无法播放返回的音频';
+        if (preview) showVoiceStatus(reason, true, preview);
+        else {
+            expandedMedia.add(message);
+            refreshMedia(message);
+            toastr?.warning?.(reason);
+        }
+    }
+    async function next() {
+        if (voicePlayback !== playback) return;
+        if (playback.url) URL.revokeObjectURL(playback.url);
+        playback.url = null;
+        let part = parts.next();
+        while (!part.done && !part.value.trim()) part = parts.next();
+        if (part.done) {
+            stopVoice();
+            if (preview) showVoiceStatus(options.name + ' 试听完成', false, preview);
+            return;
+        }
+        playback.loading = true;
+        syncVoiceControls();
+        if (preview) showVoiceStatus('正在合成试听…', false, preview);
+        try {
+            const blob = cached.parts[index] || await fetchVoiceAudio(options, part.value, emotion,
+                controller.signal, () => getContext().getRequestHeaders());
+            if (voicePlayback !== playback) return;
+            cached.parts[index++] = blob;
+            playback.url = URL.createObjectURL(blob);
+            audio.src = playback.url;
+            await audio.play();
+            if (voicePlayback !== playback) return;
+            playback.loading = false;
+            if (preview) showVoiceStatus('正在播放', false, preview);
+            syncVoiceControls();
+        } catch (error) { failed(error); }
+    }
+    audio.onended = next;
+    audio.onerror = failed;
+    void next();
+}
+
+function showVoiceFallback(message) {
+    expandedMedia.add(message);
+    refreshMedia(message);
+    toastr?.info?.('当前设备无法播放语音，已展开文字');
+}
+
+function playVoice(message) {
+    const synth = window.speechSynthesis;
+    if (!synth || !window.SpeechSynthesisUtterance) return showVoiceFallback(message);
+    if (voicePlayback?.message === message) {
+        const current = voicePlayback;
+        current.paused = !current.paused;
+        if (current.paused) synth.pause();
+        else {
+            synth.resume();
+            if (!current.speech) current.next();
+        }
+        syncVoiceControls();
+        return;
+    }
+    stopVoice();
+    const text = plainSpeech(splitTranslation(message.text).original);
+    if (!text) {
+        expandedMedia.add(message);
+        refreshMedia(message);
+        toastr?.info?.('这条语音只有音效说明，已展开原文');
+        return;
+    }
+    const lang = spokenLanguage(text, getCharPhoneLanguage());
+    const voices = synth.getVoices().filter(v => v.localService);
+    const local = voices.find(v => v.lang === lang)
+        || voices.find(v => v.lang.split(/[-_]/)[0] === lang.split('-')[0]);
+    const parts = speechSegments(text);
+    const playback = { message, speech:null, paused:false, next };
+    voicePlayback = playback;
+    function finish(error) {
+        if (voicePlayback !== playback) return;
+        voicePlayback = null;
+        syncVoiceControls();
+        if (error) showVoiceFallback(message);
+    }
+    function next() {
+        if (voicePlayback !== playback || playback.paused) return;
+        let part = parts.next();
+        while (!part.done && !part.value.trim()) part = parts.next();
+        if (part.done) return finish(false);
+        try {
+            const speech = new SpeechSynthesisUtterance(part.value);
+            speech.lang = lang;
+            if (local) speech.voice = local;
+            if (/\[(?:whisper[s]?|soft|sad|tired|calm)\]/i.test(message.text)) speech.rate = 0.9;
+            if (/\[(?:happy|excited)\]/i.test(message.text)) speech.pitch = 1.08;
+            playback.speech = speech;
+            speech.onend = () => {
+                if (playback.speech !== speech || voicePlayback !== playback) return;
+                playback.speech = null;
+                next();
+            };
+            speech.onerror = () => {
+                if (playback.speech === speech) finish(true);
+            };
+            synth.speak(speech);
+        } catch {
+            finish(true);
+        }
+    }
+    next();
+    syncVoiceControls();
+}
+
+// Keep the touched control anchored. Rebuilding the entire history used to
+// pin an expanded long transcript to its last line or jump to the last SMS.
+function refreshMedia(message) {
+    const idx = activeThread.indexOf(message);
+    const bubble = document.querySelector(`#pocket-phone-messages .pocket-phone-bubble[data-idx="${idx}"]`);
+    if (!bubble) return;
+    const box = document.getElementById('pocket-phone-messages');
+    const top = bubble.getBoundingClientRect().top;
+    bubble.innerHTML = renderBubbleInnerHtml(message);
+    syncVoiceControls();
+    box.scrollTop += bubble.getBoundingClientRect().top - top;
+    const rect = box.getBoundingClientRect();
+    const y = bubble.getBoundingClientRect().top;
+    if (expandedMedia.has(message) && (y < rect.top || y > rect.bottom - 220)) {
+        box.scrollTop += y - rect.top - 10;
+    }
+}
+
+function handleMediaAction(message, action) {
+    if (message?.role !== 'voice' && message?.role !== 'photo') return;
+    if (action === 'play') return playSelectedVoice(message);
+    if (expandedMedia.has(message)) expandedMedia.delete(message);
+    else expandedMedia.add(message);
+    refreshMedia(message);
+}
+
 function renderBubbleInnerHtml(m) {
     const thinkChrome = renderThinkChrome(m);
-    const multilang = !!getSettings().multilangEnabled;
     let bodyHtml = '';
-    if (m.role === 'voice') {
-        const body = multilang ? stripI18nForHistory(m.text) : String(m.text || '');
-        bodyHtml = `🎙 ${escapeHtml(body)}`;
-    } else if (!multilang || (m.role !== 'char' && m.role !== 'voice')) {
-        bodyHtml = escapeHtml(String(m.text || ''));
+    if (m.role === 'sticker') {
+        bodyHtml = stickerImageHtml(m.stickerUrl, messageContent(m));
+    } else if (m.role === 'voice' || m.role === 'photo') {
+        bodyHtml = renderMedia(m);
+    } else if (m.role !== 'char') {
+        bodyHtml = m.role === 'user' && m.stickerUrl
+            ? stickerImageHtml(m.stickerUrl, `[表情] ${m.text}`)
+            : escapeHtml(String(m.text || ''));
+        if (m.role === 'user' && m.quote) {
+            bodyHtml = `<div class="pp-sent-quote">${quoteHtml(m.quote)}</div>${bodyHtml}`;
+        }
     } else {
-        const { original, translation } = parseI18nParts(m.text);
+        const { original, translation } = splitTranslation(m.text);
         if (!translation) {
             bodyHtml = escapeHtml(original || String(m.text || ''));
         } else {
@@ -3068,7 +3260,7 @@ function getMessageAvatarUrl(role) {
     if (role === 'user') {
         return s.userAvatarDataUrl || getActiveUserInfo().avatarUrl || '';
     }
-    if (role === 'char' || role === 'voice') {
+    if (role === 'char' || role === 'voice' || role === 'photo') {
         const ch = getActiveCharacter();
         if (!ch) return '';
         const ov = getCharacterOverride(ch.key);
@@ -3078,7 +3270,7 @@ function getMessageAvatarUrl(role) {
 }
 
 function wrapMessageRow(role, bubbleHtml, extraRowClass = '') {
-    const showAvatars = getSettings().avatarDisplayMode === 'both' && (role === 'user' || role === 'char' || role === 'voice');
+    const showAvatars = getSettings().avatarDisplayMode === 'both' && (role === 'user' || role === 'char' || role === 'voice' || role === 'photo');
     const rowCls = ['pp-msg-row', role, extraRowClass].filter(Boolean).join(' ');
     if (!showAvatars) {
         return extraRowClass
@@ -3094,14 +3286,44 @@ function wrapMessageRow(role, bubbleHtml, extraRowClass = '') {
 
 function roleClass(role) {
     if (role === 'user') return 'pp-role-user';
+    if (role === 'sticker') return 'pp-role-char pp-role-sticker';
     if (role === 'voice') return 'pp-role-voice';
+    if (role === 'photo') return 'pp-role-photo';
     if (role === 'meta') return 'pp-role-meta';
     return 'pp-role-char';
 }
 
 function renderTypingBubbleHtml() {
-    const bubble = `<div class="pocket-phone-bubble pp-role-char pp-typing" aria-label="对方正在输入"><span></span><span></span><span></span></div>`;
+    const bubble = `<div class="pocket-phone-bubble pp-role-char pp-typing" role="status" aria-label="对方正在输入"><span></span><span></span><span></span></div>`;
     return wrapMessageRow('char', bubble);
+}
+
+// Keep decoded images in place across typing updates and successive bubbles.
+// A template lets us match existing nodes before any new image requests start.
+function replaceMessagesHtml(box, html) {
+    const images = box.querySelectorAll('img.pp-sticker-image');
+    if (!images.length) {
+        box.innerHTML = html;
+        return;
+    }
+    const previous = new Map();
+    for (const image of images) {
+        if (!previous.has(image.src)) previous.set(image.src, []);
+        previous.get(image.src).push(image);
+    }
+    const template = document.createElement('template');
+    template.innerHTML = html;
+    const retained = [];
+    for (const image of template.content.querySelectorAll('img.pp-sticker-image')) {
+        const existing = previous.get(image.getAttribute('src'))?.shift();
+        if (!existing) continue;
+        image.removeAttribute('src');
+        existing.alt = image.alt;
+        retained.push([image, existing]);
+    }
+    box.replaceChildren(template.content);
+    // Moving a loaded image into the template's inert document resets its src.
+    for (const [placeholder, existing] of retained) placeholder.replaceWith(existing);
 }
 
 /**
@@ -3114,7 +3336,15 @@ function renderMessages(opts = {}) {
     const forceBottom = !!opts.forceBottom;
     const stickBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
     hideBubbleMenu();
+    // 重 roll 先隐藏整组，收到第一条完整气泡才替换记录。后续气泡仍用原下标。
+    const writeAt = activeReply?.writeAt ?? activeThread.length;
+    const replaceEnd = writeAt + (activeReply?.replaceCount ?? 0);
+    const line = getSettings().phoneTheme === 'line';
+    const today = line ? new Date() : null;
+    const lastReply = line ? activeThread.findLastIndex(isReply) : -1;
+    let lastDay = '';
     const parts = activeThread.map((m, idx) => {
+        if (idx >= writeAt && idx < replaceEnd) return '';
         const enter = animateIdx === idx ? 'pp-bubble-enter' : '';
         if (m.role === 'meta') {
             return `<div class="pocket-phone-bubble pp-role-meta ${enter}" data-idx="${idx}">${escapeHtml(m.text)}</div>`;
@@ -3123,17 +3353,28 @@ function renderMessages(opts = {}) {
         const cls = [
             'pocket-phone-bubble',
             roleClass(m.role),
+            m.role === 'user' && m.stickerUrl ? 'pp-role-sticker' : '',
             m.pending ? 'pending' : '',
             enter,
             hasThink ? 'has-thinking' : '',
-            (getSettings().multilangEnabled && m.role === 'char' && parseI18nParts(m.text).translation) ? 'has-i18n' : '',
+            (m.role === 'char' && splitTranslation(m.text).translation) ? 'has-i18n' : '',
         ].filter(Boolean).join(' ');
         const bubble = `<div class="${cls}" data-idx="${idx}" data-role="${escapeHtml(m.role)}">${renderBubbleInnerHtml(m)}</div>`;
-        return wrapMessageRow(m.role === 'voice' ? 'char' : m.role, bubble, enter);
+        const stamp = line && lineStamp(m.ts, today);
+        const divider = stamp && stamp.day !== lastDay ? `<time class="pp-line-day">${stamp.day}</time>` : '';
+        if (stamp) lastDay = stamp.day;
+        const receipt = line ? lineReceipt(m, stamp, idx < lastReply) : renderReadReceipt(m);
+        const withReceipt = wrapBubbleWithReceipt(m.role, bubble, receipt);
+        return divider + wrapMessageRow(isReply(m) ? 'char' : m.role, withReceipt, enter);
     });
-    if (phoneTyping) parts.push(renderTypingBubbleHtml());
-    box.innerHTML = parts.join('');
-    if (forceBottom || stickBottom || phoneTyping || animateIdx != null) {
+    if (phoneTyping) parts.splice(writeAt, 0, renderTypingBubbleHtml());
+    replaceMessagesHtml(box, parts.join(''));
+    syncVoiceControls();
+    if (replaceEnd < activeThread.length) {
+        // 重试历史轮次时，输入动画和新气泡都留在原处，不跳到对话末尾。
+        const selector = phoneTyping ? '.pp-typing' : animateIdx != null ? `[data-idx="${animateIdx}"]` : null;
+        if (selector) box.querySelector(selector)?.scrollIntoView({ block: 'nearest' });
+    } else if (forceBottom || stickBottom || phoneTyping || animateIdx != null) {
         const pin = () => { box.scrollTop = box.scrollHeight; };
         pin();
         requestAnimationFrame(pin);
@@ -3159,39 +3400,50 @@ function refreshSmsUi() {
     renderMessages();
 }
 
-async function openPhone(tab = 'roster') {
+// A software keyboard can shrink or pan the visible area without changing
+// 100dvh. Use its real bounds while the phone is open, but leave zoom alone.
+function syncPhoneViewport() {
+    const phone = document.getElementById('pocket-phone-root');
+    const view = window.visualViewport;
+    if (!phone || !view) return;
+    if (view.scale === 1 && view.height > 0 && view.height < window.innerHeight - 1) {
+        phone.style.setProperty('--pp-visible-height', view.height + 'px');
+        phone.style.setProperty('--pp-pan', view.offsetTop + 'px');
+    } else {
+        phone.style.removeProperty('--pp-visible-height');
+        phone.style.removeProperty('--pp-pan');
+    }
+}
+
+async function openPhone(tab) {
     const settings = getSettings();
     if (!settings.enabled) {
         toastr?.warning?.('小手机已在扩展设置中关闭');
         return;
     }
     ensureUi();
-    await ensureDefaultPreset();
+    if (!await ensureDefaultPreset()) {
+        toastr?.warning?.('小手机内置预设或表情包未加载完成，下次打开时会重试。');
+    }
     // 关键：一打开就记下主聊预设 A 并切到小手机 B（在切角色/列表操作之前）
     // 最近列表曾把进入会话推迟到选角色之后，导致 A 被拍成切角后的错误预设、关闭后还原失败
     enterPhonePresetSession();
     document.getElementById('pocket-phone-root')?.classList.add('pocket-phone-open');
     document.body.classList.add('pocket-phone-open');
+    window.visualViewport?.addEventListener('resize', syncPhoneViewport);
+    window.visualViewport?.addEventListener('scroll', syncPhoneViewport);
+    syncPhoneViewport();
     startPhoneOverlayGuard();
     elevateToastsAbovePhone();
     refreshFab();
 
-    // 默认进最近角色列表；不要求酒馆已选中角色
-    const want = tab || 'roster';
-    if (want === 'roster' || (want === 'sms' && !getActiveCharacter())) {
+    // 从酒馆当前角色直达对话。没有角色时仍可在桌面打开最近对话或 API 设置。
+    const ch = getActiveCharacter();
+    const want = tab || (ch ? 'sms' : 'home');
+    if (want === 'roster' || (!ch && ['sms', 'preset', 'more', 'memory'].includes(want))) {
         unmountStPresetUi();
         showView('roster');
         renderCharacterRoster();
-        updateHeader();
-        return;
-    }
-
-    const ch = getActiveCharacter();
-    if (!ch && (want === 'sms' || want === 'preset' || want === 'more' || want === 'memory' || want === 'voice')) {
-        showView('roster');
-        renderCharacterRoster();
-        updateHeader();
-        toastr?.info?.('请先从最近列表选择角色');
         return;
     }
 
@@ -3200,20 +3452,58 @@ async function openPhone(tab = 'roster') {
         loadThread();
     }
     showView(want);
-    updateHeader();
     if (want === 'sms') {
-        renderMessages();
+        renderMessages({ forceBottom: true });
         applyChatBackground();
     }
-    if (want === 'api') syncInlineApiForm();
     if (want === 'preset') mountStPresetUi();
     else unmountStPresetUi();
     if (want === 'more') syncMultilangMoreLabel();
+    if (want === 'memory') void syncMemoryPage();
+}
+
+function requestClosePhone() {
+    const s = getSettings();
+    if (s.skipExitConfirm) return void closePhone();
+    const note = s.syncMainChat
+        ? '退出后，小手机记录会填回主对话的上下文。有压缩记忆时优先使用记忆，已同步的内容不会重复写入。'
+        : '已关闭自动导入。短信会保留在小手机里，不会自动填回主对话的上下文。';
+    openModal({
+        title: '确定离开小手机吗？',
+        bodyHtml: `<p class="pp-exit-note">${note}</p>
+            <label class="pp-exit-skip"><input type="checkbox" id="pp-skip-exit" />不再提示</label>`,
+        okLabel: '返回主对话',
+        onOk: () => {
+            if (document.getElementById('pp-skip-exit').checked) {
+                getSettings().skipExitConfirm = true;
+                updateExtSettingsForm();
+                persistSettingsNow();
+            }
+            void closePhone();
+        },
+    });
+    document.querySelector('#pp-modal .pp-modal-actions [data-modal-close]')?.focus();
 }
 
 async function closePhone() {
-    try { saveMemoryPageForm(); } catch (_) { /* ignore */ }
-    try { saveVoicePageForm({ quiet: true }); } catch (_) { /* ignore */ }
+    const root = document.getElementById('pocket-phone-root');
+    if (!root || root.inert) return;
+    root.inert = true;
+    try {
+        await finishClosingPhone();
+    } finally {
+        root.inert = false;
+    }
+}
+
+async function finishClosingPhone() {
+    expressionPicker?.close(false);
+    idleReply.cancel();
+    stopModelReply();
+    stopVoice();
+    if (document.querySelector('#pocket-phone-root [data-view="memory"].active')) saveMemoryPageForm();
+    voiceDraft = null;
+    voiceContacts.clear();
     hideBubbleMenu();
     closeModal();
     unmountStPresetUi();
@@ -3228,8 +3518,11 @@ async function closePhone() {
     }
 
     exitPhonePresetSession();
+    showHomeClock(null, false);
     document.getElementById('pocket-phone-root')?.classList.remove('pocket-phone-open');
     document.body.classList.remove('pocket-phone-open');
+    window.visualViewport?.removeEventListener('resize', syncPhoneViewport);
+    window.visualViewport?.removeEventListener('scroll', syncPhoneViewport);
     stopPhoneOverlayGuard();
 }
 
@@ -3363,28 +3656,238 @@ function refreshFab() {
     ensureUi();
     const fab = document.getElementById('pocket-phone-fab');
     const settings = getSettings();
-    // 不再要求必须先选中角色才能出现入口
-    const show = !!settings.enabled && !!settings.showFab;
-    fab?.classList.toggle('pocket-phone-fab-on', !!settings.showFab);
-    fab?.classList.toggle('pocket-phone-hidden', !show);
+    fab.hidden = !settings.enabled || !settings.showFab;
+    const { key, html } = floatingBubble(settings);
+    for (const host of [fab, document.getElementById('pocket_phone_fab_preview')]) {
+        if (!host || host.dataset.bubble === key) continue;
+        host.dataset.bubble = key;
+        host.innerHTML = html;
+    }
+}
+
+let currentQuote = null;
+let expressionPicker;
+let composing = false;
+let waitingThread = null;
+const drafts = new WeakMap();
+const composerInput = () => document.getElementById('pocket-phone-input');
+
+function sameChat() {
+    return composerChatId === getMainChatId() && boundCharacterKey === threadKey();
+}
+
+function idleSeconds() {
+    const seconds = Number(getSettings().autoReplySeconds);
+    return Number.isInteger(seconds) && seconds >= 1 && seconds <= 300 ? seconds : 5;
+}
+
+function syncIdleSettings() {
+    const enabled = document.getElementById('pp-auto-enabled');
+    const seconds = document.getElementById('pp-auto-seconds');
+    if (!enabled || !seconds) return;
+    enabled.checked = getSettings().autoReplyEnabled !== false;
+    seconds.value = String(idleSeconds());
+    seconds.disabled = !enabled.checked;
+}
+
+function canAutoReply() {
+    if (getSettings().autoReplyEnabled === false || document.hidden || composing || bubbleMenuIndex != null) return false;
+    if (!document.querySelector('#pocket-phone-root.pocket-phone-open [data-view="sms"].active')
+        || document.querySelector('#pp-modal.pp-modal-open')) return false;
+    if (composerInput()?.value.trim()) return true;
+    return !currentQuote && collectPendingUserTexts(true).length > 0;
+}
+
+const idleTimer = createIdleReply(thread => {
+    if (thread !== activeThread || !sameChat() || !canAutoReply()) return;
+    if (activeReply) {
+        waitingThread = thread;
+        return;
+    }
+    void requestModelReply(true);
+});
+const idleReply = {
+    cancel() {
+        waitingThread = null;
+        idleTimer.cancel();
+    },
+    restart() {
+        this.cancel();
+        if (canAutoReply()) idleTimer.start(idleSeconds(), activeThread);
+    },
+};
+
+function quoteHtml(quote) {
+    return `<strong>${escapeHtml(quote.name)}</strong><span>${escapeHtml(quote.text)}</span>`;
+}
+
+function setQuote(quote) {
+    currentQuote = quote;
+    const bar = document.getElementById('pp-quote-preview');
+    if (!bar) return;
+    bar.hidden = !quote;
+    bar.querySelector('.pp-quote-copy').innerHTML = quote ? quoteHtml(quote) : '';
+}
+
+function quoteMessage(m) {
+    if (!isReply(m)) return;
+    expressionPicker?.close(false);
+    idleReply.cancel();
+    const { original } = splitTranslation(messageContent(m));
+    setQuote({
+        name: document.getElementById('pocket-phone-title')?.textContent || getActiveCharacter()?.name || '角色',
+        text: original,
+        user: getActiveUserInfo().name,
+    });
+    composerInput()?.focus();
+    scrollMessagesToBottom();
+}
+
+function resetComposer() {
+    expressionPicker?.close(false);
+    idleReply.cancel();
+    stopModelReply();
+    stopVoice();
+    composing = false;
+    setQuote(null);
+    if (composerInput()) composerInput().value = '';
+    autoGrowComposerInput();
+}
+
+function useThread(messages) {
+    composerChatId = getMainChatId();
+    if (messages === activeThread) return;
+    const input = composerInput();
+    if (input && (input.value || currentQuote)) {
+        drafts.set(activeThread, { text: input.value, quote: currentQuote });
+    } else {
+        drafts.delete(activeThread);
+    }
+    resetComposer();
+    hideBubbleMenu();
+    closeModal();
+    phoneTyping = false;
+    activeThread = messages;
+    const saved = drafts.get(messages);
+    if (input && saved) {
+        input.value = saved.text;
+        setQuote(saved.quote);
+        autoGrowComposerInput();
+    }
+}
+
+function bindComposer(root) {
+    const input = root.querySelector('#pocket-phone-input');
+    root.querySelector('#pocket-phone-reply').addEventListener('click', () => {
+        if (activeReply) return stopModelReply();
+        if (composing) return;
+        const hasText = !!input.value.trim();
+        if (hasText && getSettings().autoReplyEnabled !== false) {
+            addUserBubble();
+            return;
+        }
+        // Ignore a second tap during the quiet period. After a stop or error
+        // an empty composer can retry the last unanswered turn.
+        if (!hasText && (idleTimer.running || currentQuote || !collectPendingUserTexts().length)) return;
+        void requestModelReply();
+    });
+    input.addEventListener('compositionstart', () => {
+        composing = true;
+        idleReply.cancel();
+    });
+    input.addEventListener('compositionend', () => {
+        composing = false;
+        idleReply.restart();
+    });
+    input.addEventListener('keydown', e => {
+        if (composing || e.isComposing || e.keyCode === 229) return;
+        if (e.key === 'Escape') {
+            if (activeReply && !currentQuote) {
+                e.preventDefault();
+                e.stopPropagation();
+                stopModelReply();
+                return;
+            }
+            idleReply.cancel();
+            setQuote(null);
+        }
+        if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault();
+            if (!activeReply) addUserBubble();
+        }
+    });
+    input.addEventListener('input', e => {
+        autoGrowComposerInput();
+        if (e.isComposing) idleReply.cancel();
+        else idleReply.restart();
+    });
+    root.querySelector('#pp-cancel-quote').addEventListener('click', () => {
+        idleReply.cancel();
+        setQuote(null);
+        input.focus();
+    });
+    root.querySelector('#pp-auto-enabled').addEventListener('change', e => {
+        idleReply.cancel();
+        getSettings().autoReplyEnabled = e.target.checked;
+        syncIdleSettings();
+        saveSettingsDebounced();
+    });
+    root.querySelector('#pp-auto-seconds').addEventListener('change', e => {
+        const n = e.target.valueAsNumber;
+        if (Number.isInteger(n) && n >= 1 && n <= 300) {
+            getSettings().autoReplySeconds = n;
+            saveSettingsDebounced();
+        } else {
+            toastr?.warning?.('请输入 1 到 300 之间的整数秒数');
+        }
+        syncIdleSettings();
+    });
+    syncIdleSettings();
+}
+
+document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+        idleReply.cancel();
+        stopVoice();
+    }
+});
+window.addEventListener('pagehide', () => {
+    idleReply.cancel();
+    stopVoice();
+});
+
+function queueUserMessage(content, useQuote = true) {
+    const message = { role: 'user', ...content, ts: Date.now(), pending: true };
+    if (useQuote && currentQuote) {
+        message.quote = currentQuote;
+        setQuote(null);
+    }
+    activeThread.push(message);
+    persistThread();
+    renderMessages({ forceBottom: true });
+}
+
+function commitDraft() {
+    const input = composerInput();
+    const text = input?.value.trim();
+    if (!text) return false;
+    input.value = '';
+    autoGrowComposerInput();
+    queueUserMessage({ text });
+    return true;
 }
 
 function addUserBubble() {
-    const input = /** @type {HTMLTextAreaElement|null} */ (document.getElementById('pocket-phone-input'));
-    const text = (input?.value || '').trim();
-    if (!text) return;
-    const ch = getActiveCharacter();
-    if (!ch) {
+    if (activeReply || composing) return;
+    if (!getActiveCharacter() || !sameChat()) {
         toastr?.warning?.('请先选择角色并进入对话');
         return;
     }
-    if (boundCharacterKey !== ch.key) loadThread();
-
-    activeThread.push({ role: 'user', text, ts: Date.now(), pending: true });
-    persistThread();
-    if (input) input.value = '';
-    autoGrowComposerInput();
-    renderMessages({ forceBottom: true });
+    if (commitDraft()) {
+        idleReply.restart();
+        composerInput()?.focus();
+        scrollMessagesToBottom();
+    }
 }
 
 function autoGrowComposerInput() {
@@ -3398,12 +3901,11 @@ function autoGrowComposerInput() {
 function syncMultilangMoreLabel() {
     const label = document.querySelector('#pp-more-multilang .pp-more-multilang-label');
     const item = document.getElementById('pp-more-multilang');
-    const on = !!getSettings().multilangEnabled;
+    syncPhonePresetEntries({ render: true });
+    const on = Boolean(getLanguageMacroValue());
     const lang = getLanguageOption();
     if (label) {
-        label.textContent = on
-            ? `多语言：${lang?.label || '未选语言'}`
-            : '多语言：关';
+        label.textContent = on ? (lang?.label || '未选语言') : '已关闭';
     }
     item?.classList.toggle('pp-more-item-on', on);
 }
@@ -3426,6 +3928,7 @@ function clearCurrentSmsThread() {
         return;
     }
     if (boundCharacterKey !== ch.key) loadThread();
+    resetComposer();
     activeThread.length = 0;
     persistThread();
     renderMessages();
@@ -3440,12 +3943,8 @@ function handleMoreAction(action) {
         case 'bubble-color':
             openBubbleColorEditor();
             break;
-        case 'upload-avatar':
-            openAvatarSettingsEditor();
-            break;
         case 'voice-id':
-            showView('voice');
-            syncVoicePage();
+            showView('character-voice');
             break;
         case 'toggle-multilang':
             toggleMultilang();
@@ -3465,14 +3964,340 @@ function handleMoreAction(action) {
     }
 }
 
+function stickerImageHtml(value, alt) {
+    const url = stickerUrl(value);
+    if (!url) return escapeHtml(alt);
+    return `<img class="pp-sticker-image" referrerpolicy="no-referrer" loading="lazy" draggable="false" src="${escapeHtml(url)}" alt="${escapeHtml(alt)}" />`;
+}
+
+function characterStickerCatalog(key = getActiveCharacter()?.key) {
+    const settings = getSettings();
+    return stickerCatalog(settings.stickerPacks, settings.characterOverrides?.[key]);
+}
+
+// Split on spaces, never on code points. Some buttons insert a whole sequence.
+const emojiGroups = [
+    ['笑脸', '😂 🤣 🥹 🥺 😭 😄 😅 😊 😍 🥰 😘 😳 😉 🤭 😏 🙃 😌 😎 😁 😆 🤪 😋 😜 😇 😚 😗 😝 😛 🥳 🤩 🥲 😃 😀 🙂 🫠 🥸 😮‍💨 🥱 😴 🤤 😶‍🌫️ 🤫 🫣 🫡 🤔 🧐 🙄 😑 😐 😒 😬 😔 😢 😫 😤 😡 🤬 🤯 😱 😨 🫢 😮 😵‍💫 🥵 🥶 🤢 🤧 🤒 🤕 🤡 💀 👻 😈 👀'],
+    ['手势', '👍 👎 👌 ✌️ 🤞 🫰 🤟 🤘 🤙 🫶 👏 🙌 🤝 🙏 💪 👋 ✋ 🖐️ 🫳 🤏 👊 ✊ 🫵 👆 👇 👈 👉 ☝️ ✍️ 💅 🤳 🫂 🙆 🙅 🤷 🤦 🙋 💁 💃 🕺 🏃 🧎 🧍 🧘'],
+    ['爱心', '❤️ 🧡 💛 💚 🩵 💙 💜 🩷 🤍 🤎 🖤 🩶 💔 ❤️‍🩹 ❤️‍🔥 ❣️ 💕 💞 💓 💗 💖 💘 💝 💟 💌 💋 🥀 🌹 💐 🫧 🎀 🎁 ✨ 💫 ⭐ 🌟 🌙 ☀️ 🌈 🔥 💥 💢 💦 💤 💯'],
+    ['动物', '🐶 🐱 🐰 🐻 🧸 🐼 🐨 🦊 🐷 🐸 🐵 🙈 🙉 🙊 🐭 🐹 🐯 🦁 🐮 🦄 🐧 🐦 🐤 🐥 🐣 🦆 🦉 🦋 🐝 🐢 🐳 🐬 🐟 🐙 🦀 🐾 😸 😹 😻 😼 😽 🙀 😿 😾'],
+    ['美食', '🍓 🍒 🍑 🍉 🍇 🍌 🍋 🍊 🍎 🥭 🍍 🥥 🥑 🥕 🍞 🥐 🥯 🥞 🧇 🥚 🍗 🍔 🍟 🍕 🌭 🥪 🌮 🍜 🍲 🥟 🍙 🍣 🍱 🍦 🍨 🍩 🍪 🎂 🍰 🧁 🍫 🍬 🍭 🍮 🍡 🧋 ☕ 🍵 🥤 🍺 🥂 🍷'],
+    ['日常', '🎉 🎊 🎈 🪄 🎶 🎵 🎧 🎤 🎮 🎬 🎨 📸 📱 💻 📚 📝 📩 💬 💭 💡 ⏰ ⌛ 🛏️ 🛁 🏠 🏖️ 🌅 🌃 🚗 🚲 🚀 ✈️ ☁️ ☔ ❄️ 🌊 🌸 🌷 🌻 🌿 🍀 🍁 🎄 ⚽ 🏀 🏆 ✅ ❌ ❓ ❗ ⁉️ 💯'],
+].map(([name, values]) => ({ name, items: values.split(' ') }));
+
+function insertEmoji(input, emoji) {
+    input.setRangeText(emoji, input.selectionStart, input.selectionEnd, 'end');
+    autoGrowComposerInput();
+    idleReply.restart();
+}
+
+function sendUserSticker(item) {
+    if (!getActiveCharacter() || !sameChat() || composing) return;
+    if (activeReply) return toastr?.info?.('请等对方回复结束或先停止回复');
+    const url = stickerUrl(item.url);
+    const text = stickerMeaning(item.meaning);
+    if (!url || !text) return;
+    // Keep an unfinished draft and its quote together when sending a sticker.
+    queueUserMessage({ text, stickerUrl: url }, !composerInput().value.trim());
+    if (getSettings().autoReplyEnabled === false) void requestModelReply(false, { includeDraft: false });
+    else idleReply.restart();
+}
+
+function bindExpressionPicker(root) {
+    const toggle = root.querySelector('.pp-expression-toggle');
+    const panel = root.querySelector('#pp-expressions');
+    const groups = panel.querySelector('.pp-expression-groups');
+    const grid = panel.querySelector('.pp-expression-grid');
+    const input = root.querySelector('#pocket-phone-input');
+    const messages = root.querySelector('#pocket-phone-messages');
+    let packs = [];
+    let selected = 0;
+    let resumeTimer = false;
+
+    function pauseTimer() {
+        resumeTimer ||= idleTimer.running || !!waitingThread;
+        idleReply.cancel();
+    }
+
+    function close(resume = true) {
+        if (panel.hidden) return;
+        panel.hidden = true;
+        toggle.setAttribute('aria-expanded', 'false');
+        grid.replaceChildren();
+        packs = [];
+        if (resume && resumeTimer) idleReply.restart();
+        resumeTimer = false;
+    }
+
+    function selectGroup(index) {
+        selected = index;
+        for (const btn of groups.children) btn.setAttribute('aria-pressed', String(Number(btn.dataset.group) === index));
+        const emoji = panel.dataset.kind === 'emoji';
+        const group = (emoji ? emojiGroups : packs)[index];
+        grid.scrollTop = 0;
+        if (!group) {
+            grid.innerHTML = getSettings().stickerPacks.length
+                ? '<p>当前角色没有启用表情包，可在「更多」中开启。</p>'
+                : '<p>还没有表情包，可在小手机桌面导入。</p>';
+            return;
+        }
+        grid.innerHTML = group.items.map((item, i) => emoji
+            ? `<button type="button" data-item="${i}">${item}</button>`
+            : `<button type="button" data-item="${i}" aria-label="发送表情包 ${escapeHtml(item.meaning)}" title="${escapeHtml(item.meaning)}">
+                ${stickerImageHtml(item.url, '')}<span>${escapeHtml(item.meaning)}</span></button>`
+        ).join('');
+    }
+
+    function showKind(kind) {
+        pauseTimer();
+        panel.dataset.kind = kind;
+        for (const btn of panel.querySelectorAll('[data-kind]')) btn.setAttribute('aria-pressed', String(btn.dataset.kind === kind));
+        const list = kind === 'emoji' ? emojiGroups : packs;
+        groups.hidden = !list.length;
+        groups.innerHTML = list.map(({ name }, i) =>
+            `<button type="button" data-group="${i}" title="${escapeHtml(name)}">${escapeHtml(name)}</button>`
+        ).join('');
+        groups.scrollLeft = 0;
+        selectGroup(0);
+    }
+
+    toggle.addEventListener('click', () => {
+        if (!panel.hidden) return close();
+        if (composing || !sameChat()) return;
+        const settings = getSettings();
+        packs = enabledStickerPacks(settings.stickerPacks, settings.characterOverrides?.[threadKey()]);
+        const pinned = messages.scrollHeight - messages.clientHeight - messages.scrollTop < 80;
+        hideBubbleMenu();
+        input.blur();
+        panel.hidden = false;
+        toggle.setAttribute('aria-expanded', 'true');
+        showKind(packs.length ? 'stickers' : 'emoji');
+        if (pinned) scrollMessagesToBottom();
+    });
+    // Trackpads and touch scroll horizontally already. Support mouse wheels too.
+    groups.addEventListener('wheel', event => {
+        if (event.ctrlKey || event.deltaX || !event.deltaY || groups.scrollWidth <= groups.clientWidth) return;
+        event.preventDefault();
+        groups.scrollLeft += event.deltaY * (event.deltaMode ? 24 : 1);
+    }, { passive: false });
+    panel.addEventListener('click', event => {
+        const btn = event.target.closest('button');
+        if (!btn) return;
+        const { kind, group, item } = btn.dataset;
+        if (kind) return showKind(kind);
+        if (group != null) {
+            pauseTimer();
+            selectGroup(Number(group));
+            btn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+            return;
+        }
+        if (item == null) return close();
+        if (panel.dataset.kind === 'emoji') {
+            resumeTimer = false;
+            insertEmoji(input, emojiGroups[selected].items[item]);
+        } else {
+            const sticker = packs[selected].items[item];
+            close();
+            sendUserSticker(sticker);
+        }
+    });
+    input.addEventListener('focus', () => close());
+    messages.addEventListener('click', () => close());
+    root.querySelector('#pocket-phone-reply').addEventListener('click', () => close(false));
+    root.addEventListener('keydown', event => {
+        if (!panel.hidden && event.key === 'Escape' && !event.isComposing) {
+            event.stopPropagation();
+            event.preventDefault();
+            close();
+            toggle.focus();
+        }
+    }, true);
+    return { close };
+}
+
+function renderCharacterStickerSwitches(view, key) {
+    const section = document.querySelector(`#pocket-phone-root [data-view="${view}"] .pp-character-stickers`);
+    const packs = getSettings().stickerPacks;
+    const disabled = disabledStickerPacks(getSettings().characterOverrides?.[key]);
+    section.innerHTML = `<h3>表情包 <small>仅对当前角色生效</small></h3>`;
+    if (!packs.length) {
+        section.insertAdjacentHTML('beforeend', '<p class="pp-voice-note">还没有表情包，可在小手机桌面添加。</p>');
+        return;
+    }
+    const group = document.createElement('div');
+    group.className = 'pp-settings-group';
+    for (const pack of packs) {
+        const row = document.createElement('label');
+        row.className = 'pp-settings-row';
+        row.innerHTML = `<i class="fa-solid fa-face-smile pp-tint-gold"></i>
+            <span>${escapeHtml(pack.name)}</span><small>${pack.items.length} 张</small>
+            <input type="checkbox" class="pp-sticker-enabled" />`;
+        const toggle = row.querySelector('input');
+        toggle.checked = !disabled.has(pack.name);
+        toggle.addEventListener('change', () => {
+            if (key !== getActiveCharacter()?.key) return;
+            setStickerPackEnabled(getCharacterOverride(key), pack.name, toggle.checked);
+            syncPhonePresetEntries({ render: true });
+            persistSettingsNow();
+        });
+        group.appendChild(row);
+    }
+    section.appendChild(group);
+}
+
+function refreshStickerCatalog() {
+    const ch = getActiveCharacter();
+    const names = [...characterStickerCatalog(ch?.key).keys()];
+    field('pp-sticker-scope').textContent = ch ? `当前预览「${ch.name}」可用的表情。` : '未选择角色，预览全部表情。';
+    field('pp-sticker-example').textContent = `<表情>${names[0] || '比心'}</表情>`;
+    field('pp-sticker-values').textContent = names.join('\n') || '当前没有可用表情，变量为空。';
+}
+
+function renderStickerPacks() {
+    const packs = getSettings().stickerPacks;
+    const list = field('pp-sticker-packs');
+    const total = packs.reduce((sum, pack) => sum + pack.items.length, 0);
+    field('pp-sticker-count').textContent = packs.length ? `· ${packs.length} 包，${total} 张` : '';
+    refreshStickerCatalog();
+    list.textContent = packs.length ? '' : '还没有表情包';
+    for (const pack of packs) {
+        const row = document.createElement('div');
+        row.className = 'pp-settings-group pp-sticker-pack';
+        row.innerHTML = `<div class="pp-sticker-heading">
+            <button class="pp-settings-row" type="button" aria-expanded="false">
+                <i class="fa-solid fa-chevron-right"></i>
+                <span>${escapeHtml(pack.name)}</span><small>${pack.items.length} 张</small>
+            </button>
+        </div>
+        <div class="pp-sticker-body" hidden>
+            <div class="pp-sticker-grid"></div>
+            <button type="button" class="pp-secondary-btn">删除表情包</button>
+        </div>`;
+        const toggle = row.querySelector('.pp-settings-row');
+        const body = row.querySelector('.pp-sticker-body');
+        toggle.addEventListener('click', () => {
+            body.hidden = !body.hidden;
+            toggle.setAttribute('aria-expanded', String(!body.hidden));
+            const grid = body.querySelector('.pp-sticker-grid');
+            if (!body.hidden && !grid.childElementCount) {
+                grid.innerHTML = pack.items.map(({ meaning, url }) =>
+                    `<div>${stickerImageHtml(url, '图片加载失败')}<span>${escapeHtml(meaning)}</span></div>`).join('');
+            }
+        });
+        body.querySelector('button').addEventListener('click', () => {
+            if (!window.confirm(`为所有角色删除「${pack.name}」？已发送的表情仍会保留。`)) return;
+            removeStickerPack(getSettings(), pack.name);
+            syncPhonePresetEntries({ render: true });
+            persistSettingsNow();
+            renderStickerPacks();
+        });
+        list.appendChild(row);
+    }
+}
+
+function bindStickerPage(root) {
+    root.addEventListener('error', event => {
+        const image = event.target;
+        if (image.matches?.('img.pp-sticker-image')) image.replaceWith(image.alt);
+    }, true);
+    const page = root.querySelector('[data-view="stickers"]');
+    const file = field('pp-sticker-file');
+    const paste = field('pp-sticker-paste');
+    const name = field('pp-sticker-name');
+    const status = field('pp-sticker-status');
+    const save = field('pp-sticker-import');
+    const choose = field('pp-sticker-choose');
+    let pending = [];
+    let revision = 0;
+    function resetPreview() {
+        revision++;
+        pending = [];
+        status.textContent = '';
+        status.classList.remove('pp-import-error');
+        field('pp-sticker-preview').hidden = save.hidden = true;
+    }
+    async function preview(selectedFile) {
+        resetPreview();
+        const current = revision;
+        if (!selectedFile && !paste.value.trim()) return;
+        try {
+            const text = selectedFile ? await selectedFile.text() : paste.value;
+            if (current !== revision) return;
+            pending = parseStickerImport(text, selectedFile?.name);
+            if (pending.length === 1) {
+                name.value = pending[0].name;
+                field('pp-sticker-preview').hidden = false;
+            }
+            const count = pending.reduce((sum, pack) => sum + pack.items.length, 0);
+            const sample = pending.length === 1 ? pending[0].items.map(item => item.meaning) : pending.map(pack => pack.name);
+            status.textContent = `识别到 ${pending.length} 包 ${count} 张 · ${sample.slice(0, 4).join('、')}${sample.length > 4 ? '…' : ''}`;
+            save.hidden = false;
+        } catch (error) {
+            if (current !== revision) return;
+            status.classList.add('pp-import-error');
+            status.textContent = error.message || '读取失败，请检查文件或粘贴内容。';
+        }
+    }
+    const tabs = page.querySelectorAll('[data-sticker-mode]');
+    for (const tab of tabs) {
+        tab.addEventListener('click', () => {
+            if (tab.getAttribute('aria-pressed') === 'true') return;
+            for (const button of tabs) button.setAttribute('aria-pressed', String(button === tab));
+            const pasting = tab.dataset.stickerMode === 'paste';
+            field('pp-sticker-file-panel').hidden = pasting;
+            field('pp-sticker-paste-panel').hidden = !pasting;
+            if (pasting) void preview();
+            else resetPreview();
+        });
+    }
+    choose.addEventListener('click', () => file.click());
+    file.addEventListener('change', () => {
+        const selected = file.files?.[0];
+        file.value = '';
+        if (selected) void preview(selected);
+    });
+    paste.addEventListener('input', () => void preview());
+    save.addEventListener('click', () => {
+        if (!pending.length) return;
+        if (pending.length === 1) pending[0].name = name.value.trim() || pending[0].name;
+        const settings = getSettings();
+        settings.stickerPacks = mergeStickerPacks(settings.stickerPacks, pending);
+        syncPhonePresetEntries({ render: true });
+        persistSettingsNow();
+        renderStickerPacks();
+        if (!field('pp-sticker-paste-panel').hidden) paste.value = '';
+        resetPreview();
+        status.textContent = '已导入，可展开下方表情包查看图片。';
+    });
+    field('pp-sticker-back').addEventListener('click', event => showView(event.currentTarget.dataset.returnTo || 'home'));
+}
+
 function getMemoryTokenLimit() {
     const n = Number(getSettings().memoryTokenLimit);
     return Number.isFinite(n) && n >= 500 ? Math.round(n) : DEFAULT_MEMORY_TOKEN_LIMIT;
 }
 
+function defaultMemoryPrompt() {
+    const selected = phoneSessionActive && isOnPhonePreset() ? getContext().chatCompletionSettings : null;
+    return String(selected?.extensions?.[MODULE_NAME]?.memoryPrompt
+        || bundledPhonePreset?.extensions?.[MODULE_NAME]?.memoryPrompt || '').trim();
+}
+
 function getMemorySummaryPrompt() {
-    const custom = String(getSettings().memorySummaryPrompt || '').trim();
-    return custom || DEFAULT_MEMORY_SUMMARY_PROMPT;
+    return String(getSettings().memorySummaryPrompt || '').trim() || defaultMemoryPrompt();
+}
+
+function getSmsHistoryCount(value = getSettings().smsHistoryCount) {
+    const count = Number(value);
+    return value != null && String(value).trim() && Number.isSafeInteger(count) && count >= 0
+        ? count : DEFAULT_HISTORY_COUNT;
+}
+
+function saveSmsHistoryCount(input) {
+    if (!input) return;
+    const count = getSmsHistoryCount(input.value);
+    input.value = String(count);
+    getSettings().smsHistoryCount = count;
 }
 
 function updateMemoryTokenLimitLabel(n = getMemoryTokenLimit()) {
@@ -3602,6 +4427,13 @@ async function refreshMemoryModelList({ silent = true } = {}) {
 }
 
 function bindMemoryPageEvents(root) {
+    const countInput = root.querySelector('#pp-history-count');
+    root.querySelector('#pp-history-save')?.addEventListener('click', () => {
+        if (!countInput.reportValidity()) return;
+        saveSmsHistoryCount(countInput);
+        persistSettingsNow();
+        toastr?.success?.(getSmsHistoryCount() ? `已保存最近 ${getSmsHistoryCount()} 条短信` : '已关闭近期短信');
+    });
     root.querySelector('#pp-memory-back')?.addEventListener('click', () => {
         saveMemoryPageForm();
         showView('more');
@@ -3609,7 +4441,7 @@ function bindMemoryPageEvents(root) {
     });
     root.querySelector('#pp-memory-prompt-reset')?.addEventListener('click', () => {
         const ta = /** @type {HTMLTextAreaElement|null} */ (document.getElementById('pp-memory-prompt'));
-        if (ta) ta.value = DEFAULT_MEMORY_SUMMARY_PROMPT;
+        if (ta) ta.value = defaultMemoryPrompt();
         getSettings().memorySummaryPrompt = '';
         persistSettingsNow();
         toastr?.success?.('已恢复默认压缩提示词');
@@ -3683,8 +4515,11 @@ async function syncMemoryPage() {
     const key = /** @type {HTMLInputElement|null} */ (document.getElementById('pp-memory-api-key'));
     const model = /** @type {HTMLInputElement|null} */ (document.getElementById('pp-memory-api-model'));
 
+    const countInput = document.getElementById('pp-history-count');
+    if (countInput) countInput.value = String(getSmsHistoryCount());
+    if (memEl) memEl.dataset.scope = JSON.stringify([ch?.key, getMainChatId()]);
     if (promptEl && document.activeElement !== promptEl) {
-        promptEl.value = s.memorySummaryPrompt || DEFAULT_MEMORY_SUMMARY_PROMPT;
+        promptEl.value = getMemorySummaryPrompt();
     }
     const limit = getMemoryTokenLimit();
     if (limitEl) limitEl.value = String(limit);
@@ -3730,8 +4565,12 @@ function saveMemoryPageForm() {
     const limitEl = /** @type {HTMLInputElement|null} */ (document.getElementById('pp-memory-token-limit'));
     const memEl = /** @type {HTMLTextAreaElement|null} */ (document.getElementById('pp-memory-text'));
     const modeEl = /** @type {HTMLInputElement|null} */ (document.querySelector('input[name="pp_memory_api_mode"]:checked'));
+    const ch = getActiveCharacter();
+    // An unopened or stale form must never erase saved memory during background imports.
+    if (!memEl || memEl.dataset.scope !== JSON.stringify([ch?.key, getMainChatId()])) return;
+    saveSmsHistoryCount(document.getElementById('pp-history-count'));
     const promptVal = (promptEl?.value || '').trim();
-    s.memorySummaryPrompt = (promptVal && promptVal !== DEFAULT_MEMORY_SUMMARY_PROMPT.trim())
+    s.memorySummaryPrompt = (promptVal && promptVal !== defaultMemoryPrompt())
         ? promptVal
         : '';
     const limit = Number(limitEl?.value);
@@ -3740,87 +4579,63 @@ function saveMemoryPageForm() {
     s.memoryApiUrl = /** @type {HTMLInputElement} */ (document.getElementById('pp-memory-api-url'))?.value?.trim() || '';
     s.memoryApiKey = /** @type {HTMLInputElement} */ (document.getElementById('pp-memory-api-key'))?.value?.trim() || '';
     s.memoryApiModel = /** @type {HTMLInputElement} */ (document.getElementById('pp-memory-api-model'))?.value?.trim() || '';
-    const ch = getActiveCharacter();
-    if (ch && memEl) setPhoneMemorySummary(memEl.value || '', ch.key);
+    if (ch) setPhoneMemorySummary(memEl.value || '', ch.key);
     persistSettingsNow();
-}
-
-function setPocketPhonePromptEnabled(identifier, enabled) {
-    const pm = getPromptManager();
-    if (!pm?.activeCharacter || typeof pm.getPromptOrderForCharacter !== 'function') return;
-    const order = pm.getPromptOrderForCharacter(pm.activeCharacter);
-    if (!Array.isArray(order)) return;
-    let entry = order.find(e => e?.identifier === identifier);
-    if (!entry) {
-        order.push({ identifier, enabled: !!enabled });
-    } else {
-        entry.enabled = !!enabled;
-    }
-    try { pm.saveServiceSettings?.(); } catch (_) { /* ignore */ }
-    try { pm.render?.(false); } catch (_) { /* ignore */ }
 }
 
 function openMultilangLanguagePicker() {
     const ch = getActiveCharacter();
-    if (!ch) {
-        toastr?.warning?.('请先选择角色');
-        return;
-    }
-    const cur = getCharPhoneLanguage(ch.key);
-    const enabled = !!getSettings().multilangEnabled;
+    if (!ch) return toastr?.warning?.('请先选择角色');
+    const cur = getLanguageOption()?.id || '';
+    const custom = getCharacterOverride(ch.key).customPhoneLanguage || '';
     openModal({
-        title: '多语言设置（按角色）',
+        title: '多语言 · ' + ch.name,
         bodyHtml: `
-            <p class="pp-help">语言跟随当前角色；换角色不会沿用上一个角色的语言。预设里可用 <code>{{Language}}</code> / <code>{{.Language}}</code>。</p>
+            <p class="pp-help">选择后自动开启预设里的「多语言与翻译」。每个角色单独保存。</p>
             <div class="pp-lang-grid" id="pp-lang-grid">
-                <button type="button" class="pp-lang-item ${!enabled ? 'is-active' : ''}" data-lang="">关闭多语言</button>
+                <button type="button" class="pp-lang-item" data-lang="">关闭多语言</button>
                 ${PHONE_LANGUAGE_OPTIONS.map(o => `
-                    <button type="button" class="pp-lang-item ${enabled && cur === o.id ? 'is-active' : ''}" data-lang="${escapeHtml(o.id)}">
+                    <button type="button" class="pp-lang-item" data-lang="${escapeHtml(o.id)}">
                         ${escapeHtml(o.label)}<small>${escapeHtml(o.native)}</small>
                     </button>
                 `).join('')}
+                <button type="button" class="pp-lang-item" data-lang="custom">自定义语言</button>
+            </div>
+            <div id="pp-lang-custom-wrap" hidden>
+                <label for="pp-lang-custom">语言名称或描述 · {{Language}}</label>
+                <input id="pp-lang-custom" class="text_pole" type="text" placeholder="例如，外星语" value="${escapeHtml(custom)}" />
             </div>
         `,
         onOk: () => {
-            const picked = /** @type {HTMLElement|null} */ (document.querySelector('#pp-lang-grid .pp-lang-item.is-active'));
-            const langId = picked?.getAttribute('data-lang') || '';
-            const s = getSettings();
-            if (!langId) {
-                s.multilangEnabled = false;
-                persistSettingsNow();
-            } else {
-                s.multilangEnabled = true;
-                setCharPhoneLanguage(langId, ch.key);
-                persistSettingsNow();
+            if (threadKey() !== ch.key) return;
+            const id = grid.querySelector('.is-active')?.dataset.lang || '';
+            if (id === 'custom' && !input.value.trim()) {
+                input.focus();
+                toastr?.warning?.('请填写自定义语言');
+                return false;
             }
+            setCharPhoneLanguage(id, ch.key, input.value);
             syncMultilangMoreLabel();
-            ensurePocketPhonePresetEntriesIfOnPhone({ render: true, save: true, forceContent: true });
-            setPocketPhonePromptEnabled(PP_PRESET_ENTRY.multilang, !!s.multilangEnabled);
-            // 把当前语言立刻写进预设条目里的 {{Language}} / {{.Language}} 可见文本（仍保留宏名供编辑）
-            try {
-                const pm = getPromptManager();
-                const entry = pm?.getPromptById?.(PP_PRESET_ENTRY.multilang);
-                if (entry && typeof entry.content === 'string') {
-                    // 内容保持带宏；生成时再 substitute / applyPhoneLanguageMacros
-                    entry.content = getPhoneMultilangPrompt();
-                    pm.saveServiceSettings?.();
-                }
-            } catch (_) { /* ignore */ }
             renderMessages();
-            elevateToastsAbovePhone();
-            toastr?.success?.(s.multilangEnabled
-                ? `已开启多语言：${getLanguageOption(langId)?.label || langId}`
-                : '已关闭多语言');
+            toastr?.success?.(id ? '已保存角色语言' : '已关闭多语言');
         },
     });
-    setTimeout(() => {
-        document.getElementById('pp-lang-grid')?.addEventListener('click', ev => {
-            const btn = /** @type {HTMLElement} */ (ev.target).closest('.pp-lang-item');
-            if (!btn) return;
-            document.querySelectorAll('#pp-lang-grid .pp-lang-item').forEach(el => el.classList.remove('is-active'));
-            btn.classList.add('is-active');
+    const grid = document.getElementById('pp-lang-grid');
+    const input = document.getElementById('pp-lang-custom');
+    const select = id => {
+        grid.querySelectorAll('[data-lang]').forEach(el => {
+            el.classList.toggle('is-active', el.dataset.lang === id);
+            el.setAttribute('aria-pressed', String(el.dataset.lang === id));
         });
-    }, 0);
+        document.getElementById('pp-lang-custom-wrap').hidden = id !== 'custom';
+    };
+    select(cur);
+    grid.addEventListener('click', ev => {
+        const btn = ev.target.closest('[data-lang]');
+        if (!btn) return;
+        select(btn.dataset.lang);
+        if (btn.dataset.lang === 'custom') input.focus();
+    });
 }
 
 function toggleMultilang() {
@@ -3888,13 +4703,15 @@ function startNewConversation() {
     openThreadSwitcher();
 }
 
-function openModal({ title, bodyHtml, onOk }) {
+function openModal({ title, bodyHtml, onOk, okLabel = '确定' }) {
+    idleReply.cancel();
     const modal = document.getElementById('pp-modal');
     const titleEl = document.getElementById('pp-modal-title');
     const bodyEl = document.getElementById('pp-modal-body');
     const okBtn = document.getElementById('pp-modal-ok');
     if (!modal || !titleEl || !bodyEl || !okBtn) return;
     titleEl.textContent = title || '';
+    okBtn.textContent = okLabel;
     bodyEl.innerHTML = bodyHtml || '';
     modal.classList.add('pp-modal-open');
     modal.setAttribute('aria-hidden', 'false');
@@ -3914,29 +4731,81 @@ function closeModal() {
     modal?.setAttribute('aria-hidden', 'true');
 }
 
+// Resolve the same CSS palette as the chat, even in an empty thread. The native
+// colour input needs opaque sRGB, so composite translucent ink on its paper.
+function themeBubbleColors() {
+    const canvas = document.createElement('canvas');
+    canvas.hidden = true;
+    canvas.width = canvas.height = 1;
+    document.getElementById('pocket-phone-messages').append(canvas);
+    const ctx = canvas.getContext('2d');
+    // Resolve color-mix() through CSS before painting, just like a message.
+    const paint = color => {
+        canvas.style.backgroundColor = color;
+        ctx.fillStyle = getComputedStyle(canvas).backgroundColor;
+        ctx.fillRect(0, 0, 1, 1);
+    };
+    const hex = role => {
+        paint('var(--pp-bubble-paper, white)');
+        paint(`var(--pp-${role}-bubble)`);
+        const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+        return '#' + [r, g, b].map(value => value.toString(16).padStart(2, '0')).join('');
+    };
+    try {
+        return { user: hex('user'), char: hex('char') };
+    } finally {
+        canvas.remove();
+    }
+}
+
 function openBubbleColorEditor() {
-    const colors = getSettings().bubbleColors || {};
+    const theme = themeBubbleColors();
+    const draft = bubbleColorOverrides(getSettings().bubbleColors);
+    const labels = { user: '我方气泡', char: '对方气泡' };
     openModal({
         title: '编辑气泡颜色',
-        bodyHtml: `
-            <label>我方气泡</label>
-            <input id="pp-color-user" type="color" value="${escapeHtml(colors.user || '#7ddec0')}" />
-            <label>对方气泡</label>
-            <input id="pp-color-char" type="color" value="${escapeHtml(colors.char || '#ffffff')}" />
-        `,
+        okLabel: '保存',
+        bodyHtml: Object.entries(labels).map(([role, label]) => `
+            <div class="pp-bubble-color">
+                <label for="pp-color-${role}">${label}</label>
+                <button type="button" data-color-reset="${role}" aria-label="${label}恢复主题色"></button>
+                <div class="pp-bubble-swatch">
+                    <span></span><i class="fa-solid fa-eye-dropper" aria-hidden="true"></i>
+                    <input id="pp-color-${role}" type="color" />
+                </div>
+            </div>`).join(''),
         onOk: () => {
-            const user = /** @type {HTMLInputElement|null} */ (document.getElementById('pp-color-user'))?.value;
-            const char = /** @type {HTMLInputElement|null} */ (document.getElementById('pp-color-char'))?.value;
-            const s = getSettings();
-            s.bubbleColors = {
-                user: user || '#7ddec0',
-                char: char || '#ffffff',
-            };
-            persistSettingsNow();
+            getSettings().bubbleColors = { ...draft };
             applyBubbleColorVars();
+            persistSettingsNow();
             toastr?.success?.('气泡颜色已保存');
         },
     });
+    for (const role of Object.keys(labels)) {
+        const input = document.getElementById(`pp-color-${role}`);
+        const swatch = input.closest('.pp-bubble-swatch');
+        const reset = document.querySelector(`[data-color-reset="${role}"]`);
+        const paint = () => {
+            const color = draft[role] || theme[role];
+            if (input.value !== color) input.value = color;
+            swatch.style.backgroundColor = color;
+            swatch.style.color = bubbleTextColor(color);
+            swatch.querySelector('span').textContent = color.toUpperCase();
+            reset.disabled = !draft[role];
+            reset.textContent = reset.disabled ? '跟随主题' : '恢复主题色';
+        };
+        const pick = () => {
+            draft[role] = input.value;
+            paint();
+        };
+        input.addEventListener('input', pick);
+        input.addEventListener('change', pick);
+        reset.addEventListener('click', () => {
+            delete draft[role];
+            paint();
+        });
+        paint();
+    }
 }
 
 function ensureVoiceSettingsShape() {
@@ -3959,6 +4828,7 @@ function ensureVoiceSettingsShape() {
     }
     if (!Array.isArray(s.voiceCustomProviders)) s.voiceCustomProviders = [];
     if (!s.voicePromptOverrides || typeof s.voicePromptOverrides !== 'object') s.voicePromptOverrides = {};
+    if (!['gateway', 'custom', 'device'].includes(s.voiceConnection)) s.voiceConnection = 'device';
     if (!s.activeVoiceProviderId) s.activeVoiceProviderId = 'minimax';
     return s;
 }
@@ -3968,7 +4838,7 @@ function listVoiceProviderOptions() {
     const s = getSettings();
     const builtins = Object.values(BUILTIN_VOICE_PROVIDERS).map(p => ({
         id: p.id,
-        name: `${p.name}（官方）`,
+        name: p.name,
         builtin: true,
     }));
     const customs = (s.voiceCustomProviders || []).map(p => ({
@@ -3979,12 +4849,19 @@ function listVoiceProviderOptions() {
     return [...builtins, ...customs];
 }
 
-function getActiveVoiceProviderMeta() {
+function getActiveVoiceProviderMeta(provider, connection) {
     ensureVoiceSettingsShape();
     const s = getSettings();
-    const id = String(s.activeVoiceProviderId || 'minimax');
-    if (BUILTIN_VOICE_PROVIDERS[id]) {
+    const id = String(provider || s.activeVoiceProviderId || 'minimax');
+    if (Object.hasOwn(BUILTIN_VOICE_PROVIDERS, id)) {
         const b = BUILTIN_VOICE_PROVIDERS[id];
+        if ((connection || s.voiceConnection) === 'gateway') {
+            const models = id === 'minimax' ? ['speech-2.8-hd', 'speech-2.8-turbo']
+                : [...new Set([b.defaultModel, ...b.models])];
+            const saved = s.voiceGatewayModels?.[id];
+            return { id, name: b.name, family: id, builtin: true, models,
+                model: models.includes(saved) ? saved : b.defaultModel };
+        }
         const cfg = s.voiceProviderConfigs[id] || {};
         const otherOfficial = Object.values(BUILTIN_VOICE_PROVIDERS)
             .filter(p => p.id !== id)
@@ -4016,325 +4893,402 @@ function getActiveVoiceProviderMeta() {
             builtin: false,
         };
     }
-    // 回退 MiniMax
-    s.activeVoiceProviderId = 'minimax';
-    return getActiveVoiceProviderMeta();
+    return getActiveVoiceProviderMeta('minimax', connection);
 }
 
-function resolveVoicePromptKey(family, model) {
-    const m = String(model || '').toLowerCase();
-    const f = String(family || 'custom');
-    if (f === 'minimax') {
-        if (/speech-2\.8|2\.8/.test(m)) return 'minimax:speech-2.8';
-        return 'minimax:default';
+// Voice IDs belong to character cards, independently of chats and API settings.
+const voiceContacts = new Map();
+
+function syncMoreVoiceSummary() {
+    const ch = getActiveCharacter();
+    const ids = characterVoiceIds(getSettings().characterOverrides?.[ch?.key] || {});
+    const count = Object.values(ids).filter(Boolean).length;
+    const summary = !ch ? '管理音色' : count ? '已设置 ' + count + ' 个' : '使用默认音色';
+    field('pp-more-voice-summary').textContent = summary;
+    document.querySelector('#pocket-phone-root .pp-mono-sound small').textContent = summary;
+}
+
+function voiceContactList() {
+    const s = getSettings();
+    const ctx = getContext();
+    const current = getActiveCharacter();
+    const roster = s.characterRoster || {};
+    const cards = new Map();
+    for (const [index, card] of (ctx.characters || []).entries()) {
+        if (card) cards.set('char:' + (card.avatar || index), card);
     }
-    if (f === 'elevenlabs') {
-        if (/eleven_v4|v4/.test(m)) return 'elevenlabs:v4';
-        if (/eleven_v3|[^a-z]v3$/.test(m) || m === 'eleven_v3') return 'elevenlabs:v3';
-        return 'elevenlabs:default';
+    for (const group of ctx.groups || []) cards.set('group:' + group.id, group);
+    const keys = new Set([current?.key, ...Object.keys(s.characterOverrides), ...Object.keys(roster), ...cards.keys()]);
+    const contacts = [];
+    const names = new Set();
+    const repeatedNames = new Set();
+    for (const key of keys) {
+        if (!key || key === 'char:unknown' || !/^(char|group):/.test(key)) continue;
+        const ov = s.characterOverrides[key] || {};
+        const meta = roster[key] || {};
+        const realName = cards.get(key)?.name || meta.name || (key === current?.key ? current.name : key.replace(/^(char|group):/, ''));
+        const name = meta.nickname || realName;
+        if (names.has(name)) repeatedNames.add(name);
+        names.add(name);
+        contacts.push({
+            key, name, realName, current: key === current?.key,
+            ids: characterVoiceIds(ov), lastAt: meta.lastAt || 0,
+        });
     }
-    return 'custom';
+    for (const contact of contacts) {
+        if (repeatedNames.has(contact.name)) contact.cardLabel = contact.key.replace(/^(char|group):/, '');
+    }
+    return contacts.sort((a, b) => b.lastAt - a.lastAt || a.name.localeCompare(b.name));
 }
 
-function getDefaultVoiceTagPrompt(promptKey) {
-    return DEFAULT_VOICE_TAG_PROMPTS[promptKey] || DEFAULT_VOICE_TAG_PROMPTS.custom;
+function voiceProviderName(provider) {
+    return BUILTIN_VOICE_PROVIDERS[provider]?.name
+        || getSettings().voiceCustomProviders.find(p => p.id === provider)?.name || provider;
 }
 
-function getActiveVoiceTagPrompt() {
+function voiceContactHeading(contact) {
+    const { name, key, current } = contact;
+    const s = getSettings();
+    const avatar = s.characterOverrides[key]?.avatarDataUrl || s.characterRoster?.[key]?.avatarUrl
+        || (current ? getActiveCharacter()?.avatarUrl : '');
+    const icon = avatar
+        ? '<img class="pp-voice-avatar" loading="lazy" alt="" src="' + escapeHtml(avatar) + '" />'
+        : '<span class="pp-voice-avatar" aria-hidden="true">' + escapeHtml([...name][0] || '♪') + '</span>';
+    const saved = Object.entries(contact.ids).filter(([, value]) => value);
+    const lines = saved.map(([provider, value]) =>
+        '<span class="pp-saved-id"><b>' + escapeHtml(voiceProviderName(provider)) + '</b> ' + escapeHtml(value) + '</span>').join('');
+    return icon + '<span class="pp-voice-person"><strong>' + escapeHtml(name) + '</strong>'
+        + (contact.cardLabel ? '<small>' + escapeHtml(contact.cardLabel) + '</small>' : '')
+        + (current ? '' : lines || '<small>尚未设置音色</small>') + '</span>'
+        + (current ? '<span class="pp-voice-badge">当前角色</span>'
+            : '<span class="pp-voice-edit">' + (saved.length ? '编辑' : '添加') + '</span>');
+}
+
+function voiceEditorHtml(contact) {
+    const s = getSettings();
+    const active = getActiveVoiceProviderMeta();
+    const activeId = (contact.ids[active.id] || active.builtin) ? active.id : active.family;
+    const fields = Object.entries(contact.ids).map(([id, value]) => {
+        const provider = escapeHtml(voiceProviderName(id));
+        const fallback = voiceDefaults[id]?.name;
+        const current = s.voiceConnection !== 'device' && id === activeId;
+        const canPreview = s.voiceConnection !== 'device' && (fallback ||
+            (s.voiceConnection === 'custom' && s.voiceCustomProviders.some(p => p.id === id)));
+        return `<div class="pp-voice-field">
+            <label><span>${provider} · Voice ID ${current ? '<small>当前使用</small>' : ''}</span>
+                <input type="text" data-voice-provider="${escapeHtml(id)}" aria-label="${provider} Voice ID"
+                    autocomplete="off" autocapitalize="off" spellcheck="false" value="${escapeHtml(value)}"
+                    placeholder="${fallback ? '留空使用 ' + escapeHtml(fallback) : '留空跟随服务商'}" />
+            </label>
+            ${canPreview ? '<button type="button" data-voice-preview title="试听 ' + provider + '">试听</button>' : ''}
+        </div>`;
+    }).join('');
+    return `<form class="pp-voice-editor" data-voice-key="${escapeHtml(contact.key)}" aria-label="${escapeHtml(contact.name)} 的音色">
+        ${fields}
+        <button type="submit" class="pp-primary-btn">保存音色</button>
+        <p class="pp-voice-result" role="status" hidden></p>
+    </form>`;
+}
+
+function otherVoiceRow(contact) {
+    // Reuse an expanded editor while filtering so an unfinished edit survives search.
+    if (!contact.row) {
+        const row = document.createElement('details');
+        row.className = 'pp-settings-group pp-other-voice';
+        const summary = document.createElement('summary');
+        summary.className = 'pp-voice-heading';
+        summary.innerHTML = voiceContactHeading(contact);
+        row.append(summary);
+        row.addEventListener('toggle', () => {
+            if (row.open && !row.querySelector('form')) row.insertAdjacentHTML('beforeend', voiceEditorHtml(contact));
+            if (!row.open && voicePlayback?.preview && row.contains(voicePlayback.preview)) stopVoice();
+        });
+        contact.row = row;
+    }
+    return contact.row;
+}
+
+function filterVoiceContacts() {
+    const query = field('pp-character-voice-search').value.trim().toLowerCase();
+    const list = field('pp-other-voices');
+    const matches = [];
+    let saved = 0;
+    for (const contact of voiceContacts.values()) {
+        if (contact.current) continue;
+        const ids = Object.values(contact.ids).filter(Boolean);
+        if (ids.length) saved++;
+        if (query ? ![contact.name, contact.realName, contact.cardLabel || '', ...ids].some(v => v.toLowerCase().includes(query)) : !ids.length) continue;
+        matches.push(otherVoiceRow(contact));
+    }
+    field('pp-other-voice-count').textContent = saved ? '· 已设置 ' + saved + ' 人' : '';
+    list.replaceChildren(...matches);
+    const empty = field('pp-other-voice-empty');
+    empty.hidden = !!matches.length;
+    empty.textContent = query ? '没有找到匹配的角色或音色。' : '还没有其他已保存的音色。搜索角色名即可添加。';
+}
+
+function renderCharacterVoices() {
     ensureVoiceSettingsShape();
-    const meta = getActiveVoiceProviderMeta();
-    const promptKey = resolveVoicePromptKey(meta.family, meta.model);
-    const override = String(getSettings().voicePromptOverrides?.[promptKey] || '').trim();
-    return {
-        promptKey,
-        prompt: override || getDefaultVoiceTagPrompt(promptKey),
-        isCustom: !!override,
-        meta,
-    };
+    voiceContacts.clear();
+    for (const contact of voiceContactList()) voiceContacts.set(contact.key, contact);
+    const current = voiceContacts.get(getActiveCharacter()?.key);
+    const container = field('pp-character-voice-current');
+    container.hidden = !current;
+    container.innerHTML = current ? '<div class="pp-voice-heading">' + voiceContactHeading(current) + '</div>' + voiceEditorHtml(current) : '';
+    field('pp-character-voice-note').textContent = getSettings().voiceConnection === 'device'
+        ? '当前使用设备朗读。保存 ID 后，在 API 的语音页选择连接即可使用。'
+        : '两家音色可分别填写。清空后保存即可恢复默认音色。试听可能产生费用。';
+    field('pp-character-voice-search').value = '';
+    filterVoiceContacts();
+    container.closest('.pocket-phone-view').scrollTop = 0;
 }
 
-/** 注入对话生成：按当前 TTS 模型给出语音条写法 */
-function getVoiceProtocolHintForGenerate() {
-    const { prompt } = getActiveVoiceTagPrompt();
-    return String(prompt || '').trim();
+function previewCharacterVoice(button) {
+    if (voicePlayback?.preview === button) return stopVoice();
+    const input = button.closest('.pp-voice-field').querySelector('input');
+    const s = getSettings();
+    const id = input.dataset.voiceProvider;
+    const active = getActiveVoiceProviderMeta();
+    const meta = !active.builtin && active.family === id ? active : getActiveVoiceProviderMeta(id, s.voiceConnection);
+    const options = { ...meta, connection: s.voiceConnection, voiceId: input.value.trim() };
+    playCloudVoice({ text: '你好，听得到我的声音吗？' }, options, button);
 }
 
-function bindVoicePageEvents(root) {
-    root.querySelector('#pp-voice-back')?.addEventListener('click', () => {
-        saveVoicePageForm({ quiet: true });
-        showView('more');
-        syncMultilangMoreLabel();
+function bindCharacterVoiceEvents(root) {
+    const page = root.querySelector('[data-view="character-voice"]');
+    field('pp-character-voice-back').addEventListener('click', () => showView('more'));
+    page.addEventListener('input', event => {
+        stopVoice();
+        if (event.target === field('pp-character-voice-search')) filterVoiceContacts();
+        else showVoiceStatus('', false, event.target);
     });
-    root.querySelector('#pp-voice-provider-select')?.addEventListener('change', e => {
-        const nextId = /** @type {HTMLSelectElement} */ (e.target).value || 'minimax';
-        const prevId = getSettings().activeVoiceProviderId || 'minimax';
-        // 先把「旧服务商」表单落盘，再切到新服务商读它自己的 URL/Key（避免把旧 URL 写进新服务商）
-        if (prevId !== nextId) {
-            saveVoicePageForm({ quiet: true, providerIdOverride: prevId });
+    page.addEventListener('click', event => {
+        const button = event.target.closest('[data-voice-preview]');
+        if (button) previewCharacterVoice(button);
+    });
+    page.addEventListener('submit', event => {
+        event.preventDefault();
+        const form = event.target;
+        const contact = voiceContacts.get(form.dataset.voiceKey);
+        if (!contact) return;
+        stopVoice();
+        const ids = Object.fromEntries(Array.from(form.querySelectorAll('[data-voice-provider]'), input => {
+            input.value = input.value.trim();
+            return [input.dataset.voiceProvider, input.value];
+        }));
+        const override = getCharacterOverride(contact.key);
+        saveCharacterVoiceIds(override, ids);
+        contact.ids = characterVoiceIds(override);
+        persistSettingsNow();
+        syncMoreVoiceSummary();
+        if (contact.row) {
+            contact.row.querySelector('summary').innerHTML = voiceContactHeading(contact);
+            filterVoiceContacts();
+            if (!form.isConnected) return toastr?.success?.('角色音色已更新');
         }
-        getSettings().activeVoiceProviderId = nextId;
-        persistSettingsNow();
-        syncVoicePage();
+        showVoiceStatus(contact.name + ' 的音色已保存', false, form);
     });
-    root.querySelector('#pp-voice-model-select')?.addEventListener('change', e => {
-        const v = /** @type {HTMLSelectElement} */ (e.target).value;
-        const modelInput = /** @type {HTMLInputElement|null} */ (document.getElementById('pp-voice-model'));
-        if (modelInput && v) modelInput.value = v;
-        refreshVoicePromptEditor({ keepUserEdits: false });
-        saveVoicePageForm({ quiet: true });
-        ensurePocketPhonePresetEntriesIfOnPhone({ render: true, save: true, forceContent: true });
-    });
-    root.querySelector('#pp-voice-model')?.addEventListener('change', () => {
-        refreshVoicePromptEditor({ keepUserEdits: false });
-        saveVoicePageForm({ quiet: true });
-        ensurePocketPhonePresetEntriesIfOnPhone({ render: true, save: true, forceContent: true });
-    });
-    root.querySelector('#pp-voice-prompt-reset')?.addEventListener('click', () => {
-        const meta = readVoiceFormMeta();
-        const promptKey = resolveVoicePromptKey(meta.family, meta.model);
-        delete getSettings().voicePromptOverrides[promptKey];
-        persistSettingsNow();
-        const ta = /** @type {HTMLTextAreaElement|null} */ (document.getElementById('pp-voice-prompt'));
-        if (ta) ta.value = getDefaultVoiceTagPrompt(promptKey);
-        const hint = document.getElementById('pp-voice-prompt-key-hint');
-        if (hint) hint.textContent = `当前规则：${promptKey}（默认）`;
-        ensurePocketPhonePresetEntriesIfOnPhone({ render: true, save: true, forceContent: true });
-        toastr?.success?.('已恢复该模型族的默认语音提示词');
-    });
-    root.querySelector('#pp-voice-save')?.addEventListener('click', () => {
-        saveVoicePageForm({ quiet: false });
-    });
-    root.querySelector('#pp-voice-custom-save')?.addEventListener('click', () => {
-        saveCurrentVoiceAsCustomProvider();
-    });
-    root.querySelector('#pp-voice-custom-delete')?.addEventListener('click', () => {
-        deleteActiveCustomVoiceProvider();
-    });
+}
+
+// The settings page is a draft. Previewing another provider must not change
+// the next chat reply, or write the current character's ID into another slot.
+let voiceDraft = null;
+function voiceConfig(provider, connection) {
+    const meta = getActiveVoiceProviderMeta(provider, connection);
+    const ch = getActiveCharacter();
+    const override = getSettings().characterOverrides?.[ch?.key] || {};
+    return { ...meta, connection, voiceId: resolveVoiceId(override, meta.id, meta.family) };
+}
+
+function showVoiceStatus(message = '', error = false, source = null) {
+    const status = source?.closest('.pp-voice-editor')?.querySelector('[role="status"]') || field('pp-voice-status');
+    status.hidden = !message;
+    status.textContent = message;
+    status.classList.toggle('pp-error', error);
 }
 
 function readVoiceFormMeta() {
-    ensureVoiceSettingsShape();
-    const s = getSettings();
-    const providerId = /** @type {HTMLSelectElement|null} */ (document.getElementById('pp-voice-provider-select'))?.value
-        || s.activeVoiceProviderId
-        || 'minimax';
-    let family = 'custom';
-    if (BUILTIN_VOICE_PROVIDERS[providerId]) family = BUILTIN_VOICE_PROVIDERS[providerId].family;
-    else {
-        const custom = (s.voiceCustomProviders || []).find(p => p.id === providerId);
-        family = custom?.family === 'minimax' || custom?.family === 'elevenlabs' ? custom.family : 'custom';
-    }
-    const model = /** @type {HTMLInputElement|null} */ (document.getElementById('pp-voice-model'))?.value?.trim()
-        || /** @type {HTMLSelectElement|null} */ (document.getElementById('pp-voice-model-select'))?.value
-        || '';
+    const meta = voiceDraft.meta;
     return {
-        providerId,
-        family,
-        model,
-        url: /** @type {HTMLInputElement|null} */ (document.getElementById('pp-voice-api-url'))?.value?.trim() || '',
-        key: /** @type {HTMLInputElement|null} */ (document.getElementById('pp-voice-api-key'))?.value?.trim() || '',
-        voiceId: /** @type {HTMLInputElement|null} */ (document.getElementById('pp-voice-id'))?.value?.trim() || '',
-        prompt: /** @type {HTMLTextAreaElement|null} */ (document.getElementById('pp-voice-prompt'))?.value || '',
+        ...meta,
+        model: field('pp-voice-model').value.trim(),
+        url: field('pp-voice-api-url').value.trim(),
+        key: field('pp-voice-api-key').value.trim(),
+        family: meta.builtin ? meta.family : field('pp-voice-custom-family').value,
     };
 }
 
-function fillVoiceModelOptions(models, selected = '') {
-    const uniq = [...new Set((models || []).map(m => String(m || '').trim()).filter(Boolean))];
-    const select = /** @type {HTMLSelectElement|null} */ (document.getElementById('pp-voice-model-select'));
-    const datalist = document.getElementById('pp-voice-model-list');
-    const cur = selected || '';
-    if (select) {
-        select.innerHTML = `<option value="">（选择模型，或下方手输）</option>${
-            uniq.map(id => `<option value="${escapeHtml(id)}"${id === cur ? ' selected' : ''}>${escapeHtml(id)}</option>`).join('')
-        }`;
-    }
-    if (datalist) {
-        datalist.innerHTML = uniq.map(id => `<option value="${escapeHtml(id)}"></option>`).join('');
-    }
-}
-
-function refreshVoicePromptEditor({ keepUserEdits = true } = {}) {
-    const meta = readVoiceFormMeta();
-    const promptKey = resolveVoicePromptKey(meta.family, meta.model);
-    const override = String(getSettings().voicePromptOverrides?.[promptKey] || '').trim();
-    const ta = /** @type {HTMLTextAreaElement|null} */ (document.getElementById('pp-voice-prompt'));
-    const hint = document.getElementById('pp-voice-prompt-key-hint');
-    if (hint) {
-        hint.textContent = override
-            ? `当前规则：${promptKey}（已自定义）`
-            : `当前规则：${promptKey}（默认，随模型切换）`;
-    }
-    if (!ta) return;
-    if (keepUserEdits && document.activeElement === ta) return;
-    ta.value = override || getDefaultVoiceTagPrompt(promptKey);
-}
-
 function syncVoicePage() {
-    ensureVoiceSettingsShape();
-    const s = getSettings();
-    const ch = getActiveCharacter();
-    const select = /** @type {HTMLSelectElement|null} */ (document.getElementById('pp-voice-provider-select'));
-    const options = listVoiceProviderOptions();
-    if (select) {
-        const cur = s.activeVoiceProviderId || 'minimax';
-        select.innerHTML = options.map(o => (
-            `<option value="${escapeHtml(o.id)}"${o.id === cur ? ' selected' : ''}>${escapeHtml(o.name)}</option>`
-        )).join('');
-        if (!options.some(o => o.id === cur) && options[0]) {
-            s.activeVoiceProviderId = options[0].id;
-            select.value = options[0].id;
-        }
-    }
-    const meta = getActiveVoiceProviderMeta();
-    const url = /** @type {HTMLInputElement|null} */ (document.getElementById('pp-voice-api-url'));
-    const key = /** @type {HTMLInputElement|null} */ (document.getElementById('pp-voice-api-key'));
-    const model = /** @type {HTMLInputElement|null} */ (document.getElementById('pp-voice-model'));
-    const voiceId = /** @type {HTMLInputElement|null} */ (document.getElementById('pp-voice-id'));
-    const customName = /** @type {HTMLInputElement|null} */ (document.getElementById('pp-voice-custom-name'));
-    const customFamily = /** @type {HTMLSelectElement|null} */ (document.getElementById('pp-voice-custom-family'));
-    if (url) url.value = meta.url || '';
-    if (key) key.value = meta.key || '';
-    if (model) model.value = meta.model || '';
-    fillVoiceModelOptions(meta.models.length ? meta.models : [meta.model].filter(Boolean), meta.model || '');
-    if (voiceId) {
-        const ov = ch ? getCharacterOverride(ch.key) : {};
-        if (meta.id === 'minimax') voiceId.value = ov.voiceMinimax || ov.voiceId || '';
-        else if (meta.id === 'elevenlabs') voiceId.value = ov.voiceElevenLabs || ov.voiceId || '';
-        else voiceId.value = (ov.voiceByProvider && ov.voiceByProvider[meta.id]) || ov.voiceId || '';
-    }
-    if (customName && !meta.builtin) customName.value = meta.name || '';
-    if (customFamily) {
-        customFamily.value = meta.family === 'minimax' || meta.family === 'elevenlabs' ? meta.family : 'custom';
-    }
-    refreshVoicePromptEditor({ keepUserEdits: false });
+    const s = ensureVoiceSettingsShape();
+    voiceDraft = { entries: new Map() };
+    renderVoiceForm(s.voiceConnection, s.activeVoiceProviderId);
 }
 
-function saveVoicePageForm({ quiet = false, providerIdOverride = '' } = {}) {
-    ensureVoiceSettingsShape();
-    const s = getSettings();
+function renderVoiceForm(connection, provider) {
+    stopVoice();
+    showVoiceStatus();
+    const gateway = connection === 'gateway';
+    const device = connection === 'device';
+    const custom = connection === 'custom';
+    const options = listVoiceProviderOptions().filter(p => !gateway || p.builtin);
+    const select = field('pp-voice-provider-select');
+    select.replaceChildren(...options.map(p => new Option(p.name, p.id)));
+    select.value = options.some(p => p.id === provider) ? provider : 'elevenlabs';
+    const meta = voiceDraft.entries.get(connection + '/' + select.value) || { ...getActiveVoiceProviderMeta(select.value, connection), connection };
+    voiceDraft.meta = meta;
+    field('pp-voice-connection').value = connection;
+    field('pp-voice-fields').hidden = !custom;
+    field('pp-voice-custom').hidden = !custom;
+    field('pp-voice-custom-delete').hidden = meta.builtin;
+    field('pp-voice-custom-name').value = meta.builtin ? '' : meta.name;
+    field('pp-voice-custom-family').value = meta.family;
+    field('pp-voice-api-url').value = custom ? meta.url : '';
+    field('pp-voice-api-key').value = custom ? meta.key : '';
+    field('pp-voice-network').hidden = device;
+    modelOptions('pp-voice-model', meta.models, meta.model, { manual: custom });
+    field('pp-voice-help').textContent = device
+        ? '使用设备自带的声音朗读，不调用语音 API。'
+        : '这里试听默认音色，可能产生费用。前往「更多 → 音色设置」为角色指定音色。';
+    field('pp-voice-preview').hidden = device;
+}
+
+function bindVoicePageEvents(root) {
+    const switchVoice = () => {
+        const previous = readVoiceFormMeta();
+        voiceDraft.entries.set(previous.connection + '/' + previous.id, previous);
+        renderVoiceForm(field('pp-voice-connection').value, field('pp-voice-provider-select').value);
+    };
+    field('pp-voice-provider-select').addEventListener('change', switchVoice);
+    field('pp-voice-connection').addEventListener('change', switchVoice);
+    bindModelPicker(root, 'pp-voice-model');
+    root.querySelector('[data-api-panel="voice"]').addEventListener('input', () => {
+        stopVoice();
+        showVoiceStatus();
+    });
+    field('pp-voice-preview').addEventListener('click', event => {
+        if (voicePlayback?.preview) {
+            stopVoice();
+            showVoiceStatus();
+            return;
+        }
+        playCloudVoice({ text: '你好，听得到我的声音吗？' }, readVoiceFormMeta(), event.currentTarget);
+    });
+    field('pp-voice-save').addEventListener('click', saveVoicePageForm);
+    field('pp-voice-custom-save').addEventListener('click', saveCurrentVoiceAsCustomProvider);
+    field('pp-voice-custom-delete').addEventListener('click', deleteActiveCustomVoiceProvider);
+}
+
+function saveVoicePageForm() {
+    const s = ensureVoiceSettingsShape();
     const form = readVoiceFormMeta();
-    const providerId = providerIdOverride || form.providerId || 'minimax';
-    if (!providerIdOverride) {
-        s.activeVoiceProviderId = providerId;
+    const { id, model, url, key, connection } = form;
+    if (connection === 'custom') {
+        if (!url || !model || !key) return showVoiceStatus('请填好地址、密钥和模型', true);
+        if (form.builtin) s.voiceProviderConfigs[id] = { url, key, model };
+        else Object.assign(s.voiceCustomProviders.find(p => p.id === id), { url, key, model, family: form.family });
     }
-
-    let family = form.family;
-    if (BUILTIN_VOICE_PROVIDERS[providerId]) {
-        const builtin = BUILTIN_VOICE_PROVIDERS[providerId];
-        family = builtin.family;
-        s.voiceProviderConfigs[providerId] = {
-            key: form.key,
-            model: form.model || builtin.defaultModel,
-            url: form.url || builtin.url,
-        };
-    } else {
-        const list = s.voiceCustomProviders || [];
-        const idx = list.findIndex(p => p.id === providerId);
-        if (idx >= 0) {
-            list[idx].url = form.url;
-            list[idx].key = form.key;
-            list[idx].model = form.model;
-            if (!providerIdOverride) {
-                const famSel = /** @type {HTMLSelectElement|null} */ (document.getElementById('pp-voice-custom-family'));
-                if (famSel?.value) list[idx].family = famSel.value;
-                const nameEl = /** @type {HTMLInputElement|null} */ (document.getElementById('pp-voice-custom-name'));
-                if (nameEl?.value?.trim()) list[idx].name = nameEl.value.trim();
-            }
-            family = list[idx].family === 'minimax' || list[idx].family === 'elevenlabs' ? list[idx].family : 'custom';
-        }
+    if (connection === 'gateway') {
+        s.voiceGatewayModels = { ...s.voiceGatewayModels, [id]: model };
     }
-
-    // 仅在真正保存当前激活服务商时更新提示词覆盖（切换服务商落盘旧配置时不要误写）
-    if (!providerIdOverride) {
-        const promptKey = resolveVoicePromptKey(family, form.model);
-        const defaultPrompt = getDefaultVoiceTagPrompt(promptKey);
-        const promptVal = String(form.prompt || '').trim();
-        if (!promptVal || promptVal === defaultPrompt.trim()) {
-            delete s.voicePromptOverrides[promptKey];
-        } else {
-            s.voicePromptOverrides[promptKey] = promptVal;
-        }
-    }
-
-    const ch = getActiveCharacter();
-    if (ch) {
-        const ov = getCharacterOverride(ch.key);
-        const voiceId = form.voiceId;
-        if (providerId === 'minimax') ov.voiceMinimax = voiceId;
-        else if (providerId === 'elevenlabs') ov.voiceElevenLabs = voiceId;
-        else {
-            if (!ov.voiceByProvider || typeof ov.voiceByProvider !== 'object') ov.voiceByProvider = {};
-            ov.voiceByProvider[providerId] = voiceId;
-        }
-        if (!providerIdOverride) {
-            ov.voiceId = voiceId;
-            ov.activeVoiceProviderId = providerId;
-        }
-    }
-
+    s.activeVoiceProviderId = id;
+    s.voiceConnection = connection;
+    audioCache = new WeakMap();
     persistSettingsNow();
-    if (!providerIdOverride) {
-        ensurePocketPhonePresetEntriesIfOnPhone({ render: true, save: true, forceContent: true });
-    }
-    if (!quiet) toastr?.success?.('音色设置已保存');
+    syncVoicePage();
+    showVoiceStatus('语音设置已保存');
 }
 
 function saveCurrentVoiceAsCustomProvider() {
-    ensureVoiceSettingsShape();
-    const s = getSettings();
-    const url = /** @type {HTMLInputElement|null} */ (document.getElementById('pp-voice-api-url'))?.value?.trim() || '';
-    const name = /** @type {HTMLInputElement|null} */ (document.getElementById('pp-voice-custom-name'))?.value?.trim() || '';
-    const key = /** @type {HTMLInputElement|null} */ (document.getElementById('pp-voice-api-key'))?.value?.trim() || '';
-    const model = /** @type {HTMLInputElement|null} */ (document.getElementById('pp-voice-model'))?.value?.trim() || '';
-    const family = /** @type {HTMLSelectElement|null} */ (document.getElementById('pp-voice-custom-family'))?.value || 'custom';
-    if (!url) {
-        toastr?.warning?.('请先填写自定义 API Base URL');
-        return;
-    }
-    if (!name) {
-        toastr?.warning?.('请填写自定义名称');
-        return;
-    }
-    const existing = (s.voiceCustomProviders || []).find(p => p.name === name);
-    if (existing) {
-        existing.url = url;
-        existing.key = key;
-        existing.model = model;
-        existing.family = family;
-        s.activeVoiceProviderId = existing.id;
-        persistSettingsNow();
-        syncVoicePage();
-        toastr?.success?.(`已更新自定义「${name}」`);
-        return;
-    }
-    const id = newLocalId('voice');
-    s.voiceCustomProviders.push({ id, name, url, key, model, family, updatedAt: Date.now() });
-    s.activeVoiceProviderId = id;
+    const s = ensureVoiceSettingsShape();
+    const { url, key, model } = readVoiceFormMeta();
+    const name = field('pp-voice-custom-name').value.trim();
+    const family = field('pp-voice-custom-family').value;
+    if (!name || !url || !model) return showVoiceStatus('请填写连接名称、地址和模型', true);
+    const existing = s.voiceCustomProviders.find(p => p.name === name);
+    if (existing && !window.confirm('覆盖同名语音收藏？')) return;
+    const id = existing?.id || newLocalId('voice');
+    const data = { id, name, url, key, model, family, updatedAt: Date.now() };
+    if (existing) Object.assign(existing, data);
+    else s.voiceCustomProviders.push(data);
     persistSettingsNow();
-    syncVoicePage();
-    toastr?.success?.(`已保存自定义「${name}」`);
+    voiceDraft.entries.delete('custom/' + id);
+    renderVoiceForm('custom', id);
+    showVoiceStatus('已收藏，保存语音设置后启用');
 }
 
 function deleteActiveCustomVoiceProvider() {
-    ensureVoiceSettingsShape();
-    const s = getSettings();
-    const id = s.activeVoiceProviderId;
-    if (BUILTIN_VOICE_PROVIDERS[id]) {
-        toastr?.info?.('官方服务商不能删除，可改 Key / 模型');
-        return;
-    }
-    const idx = (s.voiceCustomProviders || []).findIndex(p => p.id === id);
-    if (idx < 0) {
-        toastr?.info?.('当前不是自定义服务商');
-        return;
-    }
-    const name = s.voiceCustomProviders[idx].name || id;
-    if (!window.confirm(`删除自定义「${name}」？`)) return;
+    const s = ensureVoiceSettingsShape();
+    const id = voiceDraft.meta.id;
+    const idx = s.voiceCustomProviders.findIndex(p => p.id === id);
+    if (idx < 0 || !window.confirm('删除这个语音收藏？')) return;
     s.voiceCustomProviders.splice(idx, 1);
-    s.activeVoiceProviderId = 'minimax';
+    if (id === s.activeVoiceProviderId) {
+        s.activeVoiceProviderId = 'minimax';
+        s.voiceConnection = 'device';
+    }
     persistSettingsNow();
     syncVoicePage();
-    toastr?.success?.('已删除');
+}
+
+function renderContactPage(ch) {
+    const page = document.querySelector('#pocket-phone-root [data-view="contact"]');
+    const s = getSettings();
+    const user = getActiveUserInfo();
+    page.querySelector('#pp-contact-nickname').textContent = getRosterMeta(ch.key).nickname || '未设置';
+    page.querySelector('#pp-show-avatars').checked = s.avatarDisplayMode === 'both';
+    const showPhoto = (role, name, customSrc, defaultSrc) => {
+        const button = page.querySelector(`[data-pick-avatar="${role}"]`);
+        const img = button.querySelector('img');
+        const src = customSrc || defaultSrc;
+        if (src) img.src = src;
+        else img.removeAttribute('src');
+        button.querySelector('small').textContent = name;
+        page.querySelector(`[data-reset-avatar="${role}"]`).hidden = !customSrc;
+    };
+    showPhoto('char', ch.name, getCharacterOverride(ch.key).avatarDataUrl, ch.avatarUrl);
+    showPhoto('user', user.name, s.userAvatarDataUrl, user.avatarUrl);
+}
+
+function bindContactPage(root) {
+    root.querySelector('#pp-contact-open').addEventListener('click', () => {
+        if (root.dataset.screen === 'sms' && getActiveCharacter()) showView('contact');
+    });
+    root.querySelector('#pp-contact-back').addEventListener('click', e => showView(e.currentTarget.dataset.returnTo || 'sms'));
+    root.querySelector('#pp-edit-nickname').addEventListener('click', () => {
+        const ch = getActiveCharacter();
+        if (ch) editNickname(ch.key);
+    });
+    root.querySelector('#pp-show-avatars').addEventListener('change', event => {
+        getSettings().avatarDisplayMode = event.target.checked ? 'both' : 'none';
+        persistSettingsNow();
+        renderMessages();
+    });
+    root.querySelectorAll('[data-pick-avatar], [data-reset-avatar]').forEach(button => {
+        button.addEventListener('click', () => {
+            const ch = getActiveCharacter();
+            if (!ch) return;
+            const { pickAvatar, resetAvatar } = button.dataset;
+            if (resetAvatar) {
+                setPhoneAvatar(resetAvatar, ch.key, '');
+                return;
+            }
+            pendingAvatarTarget = { role: pickAvatar, key: ch.key };
+            root.querySelector('#pp-avatar-file').click();
+        });
+    });
+}
+
+function setPhoneAvatar(role, key, dataUrl) {
+    if (role === 'char') {
+        getCharacterOverride(key).avatarDataUrl = dataUrl;
+        // 清掉最近对话缓存的旧头像，列表会按角色重新解析。
+        getRosterMeta(key).avatarUrl = '';
+    } else {
+        getSettings().userAvatarDataUrl = dataUrl;
+    }
+    persistSettingsNow();
+    updateHeader();
+    renderMessages();
 }
 
 async function onAvatarFilePicked(e) {
@@ -4354,81 +5308,11 @@ async function onAvatarFilePicked(e) {
     }
     try {
         const dataUrl = await readFileAsDataUrl(file);
-        if (target === 'char') {
-            const ch = getActiveCharacter();
-            if (!ch) {
-                toastr?.warning?.('请先选择角色');
-                return;
-            }
-            getCharacterOverride(ch.key).avatarDataUrl = dataUrl;
-            toastr?.success?.('角色头像已更新');
-        } else {
-            getSettings().userAvatarDataUrl = dataUrl;
-            toastr?.success?.('用户头像已更新');
-        }
-        persistSettingsNow();
-        updateHeader();
-        renderMessages();
-        // 若设置弹窗还开着，刷新预览
-        if (document.getElementById('pp-modal')?.classList.contains('pp-modal-open')) {
-            openAvatarSettingsEditor();
-        }
+        setPhoneAvatar(target.role, target.key, dataUrl);
     } catch (err) {
         console.warn('[st-pocket-phone] avatar upload failed', err);
         toastr?.error?.('头像读取失败');
     }
-}
-
-function openAvatarSettingsEditor() {
-    const s = getSettings();
-    const ch = getActiveCharacter();
-    const user = getActiveUserInfo();
-    const mode = s.avatarDisplayMode === 'both' ? 'both' : 'none';
-    const charSrc = ch ? (getCharacterOverride(ch.key).avatarDataUrl || ch.avatarUrl || '') : '';
-    const userSrc = s.userAvatarDataUrl || user.avatarUrl || '';
-
-    openModal({
-        title: '头像设置',
-        bodyHtml: `
-            <p class="pp-help">选择气泡旁是否显示头像；可分别自定义角色与用户头像。</p>
-            <label>显示模式</label>
-            <div class="pp-mode-row">
-                <label><input type="radio" name="pp_avatar_mode" value="none" ${mode === 'none' ? 'checked' : ''}/> 双方都无头像</label>
-                <label><input type="radio" name="pp_avatar_mode" value="both" ${mode === 'both' ? 'checked' : ''}/> 双方都有头像</label>
-            </div>
-            <div class="pp-avatar-edit-row">
-                <div class="pp-avatar-edit-card">
-                    <div class="pp-avatar-edit-title">角色 ${escapeHtml(ch?.name || '')}</div>
-                    ${charSrc ? `<img class="pp-avatar-preview" src="${escapeHtml(charSrc)}" alt="" />` : '<div class="pp-avatar-preview pp-msg-avatar-empty"></div>'}
-                    <button type="button" class="pp-secondary-btn" id="pp-pick-char-avatar">上传角色头像</button>
-                </div>
-                <div class="pp-avatar-edit-card">
-                    <div class="pp-avatar-edit-title">用户 ${escapeHtml(user.name)}</div>
-                    ${userSrc ? `<img class="pp-avatar-preview" src="${escapeHtml(userSrc)}" alt="" />` : '<div class="pp-avatar-preview pp-msg-avatar-empty"></div>'}
-                    <button type="button" class="pp-secondary-btn" id="pp-pick-user-avatar">上传用户头像</button>
-                </div>
-            </div>
-        `,
-        onOk: () => {
-            const picked = /** @type {HTMLInputElement|null} */ (document.querySelector('input[name="pp_avatar_mode"]:checked'));
-            getSettings().avatarDisplayMode = picked?.value === 'both' ? 'both' : 'none';
-            persistSettingsNow();
-            updateHeader();
-            renderMessages();
-            toastr?.success?.('头像设置已保存');
-        },
-    });
-
-    setTimeout(() => {
-        document.getElementById('pp-pick-char-avatar')?.addEventListener('click', () => {
-            pendingAvatarTarget = 'char';
-            document.getElementById('pp-avatar-file')?.click();
-        });
-        document.getElementById('pp-pick-user-avatar')?.addEventListener('click', () => {
-            pendingAvatarTarget = 'user';
-            document.getElementById('pp-avatar-file')?.click();
-        });
-    }, 0);
 }
 
 function listTavernPersonas() {
@@ -4509,45 +5393,85 @@ function bindBubbleInteractions(root) {
     const menu = root.querySelector('#pp-bubble-menu');
     if (!box || !menu) return;
 
-    const clearTimer = () => {
-        if (bubbleLongPressTimer) {
-            clearTimeout(bubbleLongPressTimer);
-            bubbleLongPressTimer = null;
-        }
+    let gesture = null;
+    let suppressTap = false;
+    const release = () => {
+        const g = gesture;
+        if (!g) return;
+        gesture = null;
+        clearTimeout(g.timer);
+        g.bubble.classList.remove('pp-dragging', 'pp-quote-ready');
+        g.bubble.style.removeProperty('--pp-drag-x');
+        if (g.bubble.hasPointerCapture(g.id)) g.bubble.releasePointerCapture(g.id);
     };
-
-    const startPress = (bubble, clientX, clientY) => {
-        clearTimer();
-        const idx = Number(bubble.getAttribute('data-idx'));
-        if (!Number.isFinite(idx) || !activeThread[idx] || activeThread[idx].role === 'meta') return;
-        bubbleLongPressTimer = setTimeout(() => {
-            bubbleLongPressTimer = null;
-            showBubbleMenu(idx, clientX, clientY);
-        }, 480);
-    };
+    const valid = g => g.bubble.isConnected && box.contains(g.bubble)
+        && activeThread[g.idx] === g.message && box.getClientRects().length > 0;
 
     box.addEventListener('pointerdown', e => {
-        const t = /** @type {HTMLElement} */ (e.target);
-        if (t?.closest?.('[data-think-toggle], [data-think-panel], [data-i18n-toggle]')) return;
-        const bubble = t?.closest?.('.pocket-phone-bubble');
-        if (!bubble || bubble.classList.contains('meta')) return;
-        if (e.pointerType === 'mouse' && e.button !== 0) return;
-        startPress(bubble, e.clientX, e.clientY);
+        release();
+        suppressTap = false;
+        if (!e.isPrimary || e.button !== 0 || e.target.closest('[data-think-toggle], [data-think-panel], [data-i18n-toggle]')) return;
+        const bubble = e.target.closest('.pocket-phone-bubble[data-role]');
+        if (!bubble) return;
+        hideBubbleMenu();
+        const idx = Number(bubble.dataset.idx);
+        const message = activeThread[idx];
+        if (!message || message.role === 'meta') return;
+        const g = { bubble, idx, message, id:e.pointerId, x:e.clientX, y:e.clientY, dragging:false };
+        gesture = g;
+        g.timer = setTimeout(() => {
+            if (gesture !== g) return;
+            release();
+            if (!valid(g)) return;
+            suppressTap = true;
+            showBubbleMenu(idx, g.x, g.y);
+        }, 460);
     });
-    box.addEventListener('pointerup', clearTimer);
-    box.addEventListener('pointercancel', clearTimer);
+
     box.addEventListener('pointermove', e => {
-        if (!bubbleLongPressTimer) return;
-        // 轻微滑动就取消长按
-        if (Math.abs(e.movementX) + Math.abs(e.movementY) > 6) clearTimer();
+        const g = gesture;
+        if (!g || e.pointerId !== g.id) return;
+        const dx = e.clientX - g.x;
+        const dy = Math.abs(e.clientY - g.y);
+        if (!g.dragging) {
+            if (Math.hypot(dx, dy) < 9) return;
+            clearTimeout(g.timer);
+            // Keep vertical scrolling and ordinary taps on audio/photo controls native.
+            if (!isReply(g.message) || dx < 1.4 * dy || dx <= 0 || !valid(g)) return release();
+            idleReply.cancel();
+            g.dragging = true;
+            suppressTap = true;
+            g.bubble.setPointerCapture(g.id);
+            g.bubble.classList.add('pp-dragging');
+        }
+        const distance = Math.max(0, Math.min(dx, 76));
+        g.bubble.style.setProperty('--pp-drag-x', distance + 'px');
+        g.bubble.classList.toggle('pp-quote-ready', dx >= 48 && dx > 1.4 * dy);
+    });
+    box.addEventListener('pointerup', e => {
+        const g = gesture;
+        if (!g || e.pointerId !== g.id) return;
+        const dx = e.clientX - g.x;
+        release();
+        if (g.dragging && dx >= 48 && dx > 1.4 * Math.abs(e.clientY - g.y) && valid(g)) {
+            quoteMessage(g.message);
+        }
+    });
+    const cancelPointer = e => {
+        if (gesture?.id === e.pointerId) release();
+    };
+    box.addEventListener('pointercancel', cancelPointer);
+    box.addEventListener('lostpointercapture', cancelPointer);
+    box.addEventListener('pointerleave', e => {
+        if (!gesture?.dragging) cancelPointer(e);
     });
     box.addEventListener('contextmenu', e => {
-        const bubble = /** @type {HTMLElement} */ (e.target)?.closest?.('.pocket-phone-bubble');
-        if (!bubble || bubble.classList.contains('meta')) return;
+        const bubble = e.target.closest('.pocket-phone-bubble[data-role]');
+        if (!bubble) return;
         e.preventDefault();
-        const idx = Number(bubble.getAttribute('data-idx'));
-        if (!Number.isFinite(idx)) return;
-        showBubbleMenu(idx, e.clientX, e.clientY);
+        release();
+        if (suppressTap) return;
+        showBubbleMenu(Number(bubble.dataset.idx), e.clientX, e.clientY);
     });
 
     menu.addEventListener('click', e => {
@@ -4557,12 +5481,25 @@ function bindBubbleInteractions(root) {
         const idx = bubbleMenuIndex;
         hideBubbleMenu();
         if (idx == null) return;
-        if (act === 'edit') editBubbleAt(idx);
+        if (act === 'quote') quoteMessage(activeThread[idx]);
+        else if (act === 'edit') editBubbleAt(idx);
         else if (act === 'delete') deleteBubbleAt(idx);
         else if (act === 'reroll') void rerollBubbleAt(idx);
     });
 
     box.addEventListener('click', e => {
+        if (suppressTap && e.detail !== 0) {
+            suppressTap = false;
+            e.preventDefault();
+            e.stopPropagation();
+            return;
+        }
+        const target = e.target.closest('[data-media-act]');
+        if (target) {
+            const message = activeThread[Number(target.closest('[data-idx]')?.dataset.idx)];
+            handleMediaAction(message, target.dataset.mediaAct);
+            return;
+        }
         const thinkToggle = /** @type {HTMLElement} */ (e.target)?.closest?.('[data-think-toggle]');
         if (thinkToggle) {
             e.preventDefault();
@@ -4598,12 +5535,15 @@ function bindBubbleInteractions(root) {
 function showBubbleMenu(idx, clientX, clientY) {
     const menu = /** @type {HTMLElement|null} */ (document.getElementById('pp-bubble-menu'));
     const root = document.getElementById('pocket-phone-root');
-    if (!menu || !root) return;
+    if (!menu || !root || !activeThread[idx] || (activeReply && !isReply(activeThread[idx]))) return;
+    for (const btn of menu.querySelectorAll('[data-bubble-act]')) btn.disabled = !!activeReply && btn.dataset.bubbleAct !== 'quote';
+    idleReply.cancel();
+    menu.querySelector('[data-bubble-act="quote"]').style.display = isReply(activeThread[idx]) ? '' : 'none';
     bubbleMenuIndex = idx;
     const msg = activeThread[idx];
     const rerollBtn = /** @type {HTMLElement|null} */ (menu.querySelector('[data-bubble-act="reroll"]'));
     if (rerollBtn) {
-        rerollBtn.style.display = msg && (msg.role === 'char' || msg.role === 'voice' || msg.role === 'user')
+        rerollBtn.style.display = msg && (isReply(msg) || msg.role === 'user')
             ? ''
             : 'none';
     }
@@ -4611,8 +5551,8 @@ function showBubbleMenu(idx, clientX, clientY) {
     menu.classList.add('pp-bubble-menu-open');
     menu.setAttribute('aria-hidden', 'false');
     const rootRect = root.getBoundingClientRect();
-    const x = Math.min(Math.max(clientX - rootRect.left, 12), rootRect.width - 140);
-    const y = Math.min(Math.max(clientY - rootRect.top - 8, 56), rootRect.height - 140);
+    const x = Math.max(8, Math.min(clientX - rootRect.left, rootRect.width - menu.offsetWidth - 8));
+    const y = Math.max(8, Math.min(clientY - rootRect.top - 8, rootRect.height - menu.offsetHeight - 8));
     menu.style.left = `${x}px`;
     menu.style.top = `${y}px`;
 }
@@ -4627,8 +5567,9 @@ function hideBubbleMenu() {
 function editBubbleAt(idx) {
     const msg = activeThread[idx];
     if (!msg || msg.role === 'meta') return;
+    if (voicePlayback?.message === msg) stopVoice();
     openModal({
-        title: '编辑消息',
+        title: msg.role === 'sticker' || msg.stickerUrl ? '修改表情描述' : '编辑消息',
         bodyHtml: `<textarea id="pp-edit-bubble-text" rows="6">${escapeHtml(msg.text)}</textarea>`,
         onOk: () => {
             const next = /** @type {HTMLTextAreaElement|null} */ (document.getElementById('pp-edit-bubble-text'))?.value ?? '';
@@ -4637,7 +5578,19 @@ function editBubbleAt(idx) {
                 toastr?.warning?.('内容不能为空');
                 return false;
             }
-            msg.text = trimmed;
+            if ((msg.role === 'sticker' || msg.stickerUrl) && trimmed !== msg.text) {
+                const meaning = stickerMeaning(trimmed);
+                const url = characterStickerCatalog().get(meaning);
+                if (!url) {
+                    toastr?.warning?.('请填写已启用的表情描述');
+                    return false;
+                }
+                msg.text = meaning;
+                msg.stickerUrl = url;
+            } else {
+                msg.text = trimmed;
+            }
+            if (msg.pending) queueMicrotask(() => idleReply.restart());
             persistThread();
             renderMessages();
             toastr?.success?.('已更新');
@@ -4649,6 +5602,7 @@ function deleteBubbleAt(idx) {
     const msg = activeThread[idx];
     if (!msg || msg.role === 'meta') return;
     if (!window.confirm('删除这条消息？')) return;
+    if (voicePlayback?.message === msg) stopVoice();
     activeThread.splice(idx, 1);
     persistThread();
     renderMessages();
@@ -4656,35 +5610,20 @@ function deleteBubbleAt(idx) {
 
 /**
  * 一次模型回复可能拆成多条气泡，共用 replyGroupId。
- * 无 id 的旧数据：按连续 char/voice 当作一组。
+ * 无 id 的旧数据：按连续的无 id 角色气泡当作一组。
  * @param {number} idx
  * @returns {{ start: number, end: number } | null}
  */
 function findReplyGroupRange(idx) {
     const msg = activeThread[idx];
-    if (!msg || (msg.role !== 'char' && msg.role !== 'voice')) return null;
+    if (!isReply(msg)) return null;
 
-    if (msg.replyGroupId) {
-        const gid = msg.replyGroupId;
-        let start = idx;
-        let end = idx + 1;
-        while (start > 0 && activeThread[start - 1].replyGroupId === gid) start -= 1;
-        while (end < activeThread.length && activeThread[end].replyGroupId === gid) end += 1;
-        return { start, end };
-    }
-
+    const gid = msg.replyGroupId || null;
+    const sameGroup = m => isReply(m) && (m.replyGroupId || null) === gid;
     let start = idx;
     let end = idx + 1;
-    while (start > 0) {
-        const prev = activeThread[start - 1];
-        if (prev.role !== 'char' && prev.role !== 'voice') break;
-        start -= 1;
-    }
-    while (end < activeThread.length) {
-        const next = activeThread[end];
-        if (next.role !== 'char' && next.role !== 'voice') break;
-        end += 1;
-    }
+    while (start > 0 && sameGroup(activeThread[start - 1])) start -= 1;
+    while (end < activeThread.length && sameGroup(activeThread[end])) end += 1;
     return { start, end };
 }
 
@@ -4694,7 +5633,7 @@ function findUserBundleBefore(startIdx) {
     let i = startIdx - 1;
     while (i >= 0 && activeThread[i].role === 'meta') i -= 1;
     while (i >= 0 && activeThread[i].role === 'user') {
-        users.unshift(activeThread[i].text);
+        users.unshift(messageContent(activeThread[i]));
         i -= 1;
     }
     return users;
@@ -4708,20 +5647,25 @@ function findReplyGroupAfterUser(userIdx) {
     while (i < activeThread.length && activeThread[i].role === 'user') i += 1;
     while (i < activeThread.length && activeThread[i].role === 'meta') i += 1;
     if (i >= activeThread.length) return null;
-    if (activeThread[i].role !== 'char' && activeThread[i].role !== 'voice') return null;
+    if (!isReply(activeThread[i])) return null;
     return findReplyGroupRange(i);
 }
 
 async function rerollBubbleAt(idx) {
     const msg = activeThread[idx];
     if (!msg || msg.role === 'meta') return;
-    if (isGenerating) {
+    if (!sameChat()) {
+        toastr?.warning?.('请先选择角色并进入对话');
+        return;
+    }
+    if (activeReply) {
         toastr?.info?.('正在生成中，请稍候');
         return;
     }
 
+    idleReply.cancel();
+    stopVoice();
     if (msg.role === 'user') {
-        // 找到这轮用户消息对应的整组角色回复删掉，再按这些用户文案重生成
         let userStart = idx;
         while (userStart > 0 && activeThread[userStart - 1].role === 'user') userStart -= 1;
         let userEnd = idx;
@@ -4729,27 +5673,17 @@ async function rerollBubbleAt(idx) {
 
         const users = [];
         for (let i = userStart; i <= userEnd; i++) {
-            if (activeThread[i].role === 'user') users.push(activeThread[i].text);
+            if (activeThread[i].role === 'user') users.push(messageContent(activeThread[i]));
         }
         const replyRange = findReplyGroupAfterUser(userEnd);
         const insertAt = replyRange ? replyRange.start : userEnd + 1;
-        if (replyRange) {
-            activeThread.splice(replyRange.start, replyRange.end - replyRange.start);
-        }
-        // 清掉夹在中间的 meta 失败提示
-        while (insertAt < activeThread.length && activeThread[insertAt]?.role === 'meta') {
-            activeThread.splice(insertAt, 1);
-        }
-        for (let i = userStart; i <= Math.min(userEnd, activeThread.length - 1); i++) {
-            if (activeThread[i]?.role === 'user') activeThread[i].pending = true;
-        }
-        persistThread();
-        renderMessages();
-        await generateModelReply(users, { insertAt });
+        let end = replyRange?.end ?? insertAt;
+        while (activeThread[end]?.role === 'meta') end++;
+        await generateModelReply(users, { insertAt, replaceCount: end - insertAt });
         return;
     }
 
-    if (msg.role === 'char' || msg.role === 'voice') {
+    if (isReply(msg)) {
         const range = findReplyGroupRange(idx);
         if (!range) return;
         const users = findUserBundleBefore(range.start);
@@ -4758,357 +5692,46 @@ async function rerollBubbleAt(idx) {
             return;
         }
         const insertAt = range.start;
-        activeThread.splice(range.start, range.end - range.start);
-        for (let i = insertAt - 1; i >= 0; i--) {
-            if (activeThread[i].role === 'user') activeThread[i].pending = true;
-            else if (activeThread[i].role === 'char' || activeThread[i].role === 'voice') break;
-        }
-        persistThread();
-        renderMessages();
         // 必须走专用插入：不能依赖「末尾 pending」，否则中间轮次重 roll 会空跑
-        await generateModelReply(users, { insertAt });
+        await generateModelReply(users, { insertAt, replaceCount: range.end - range.start });
     }
 }
 
-function collectPendingUserTexts() {
+function collectPendingUserTexts(onlyPending = false) {
     const pending = [];
     for (let i = activeThread.length - 1; i >= 0; i--) {
         const m = activeThread[i];
-        if (m.role === 'char' || m.role === 'voice') break;
-        if (m.role === 'user' && m.pending) pending.unshift(m.text);
+        if (isReply(m)) break;
+        if (m.role === 'user' && m.pending) pending.unshift(messageContent(m));
     }
     // 兼容：末尾用户都没标 pending 时，仍收集末尾连续用户（点「请求回复」）
-    if (pending.length) return pending;
+    if (onlyPending || pending.length) return pending;
     for (let i = activeThread.length - 1; i >= 0; i--) {
         const m = activeThread[i];
-        if (m.role === 'char' || m.role === 'voice') break;
-        if (m.role === 'user') pending.unshift(m.text);
+        if (isReply(m)) break;
+        if (m.role === 'user') pending.unshift(messageContent(m));
     }
     return pending;
 }
 
-function clearPendingFlags() {
-    for (const m of activeThread) {
-        if (m.role === 'user') m.pending = false;
-    }
+function formatHistoryLine(message, userName, charName) {
+    const text = stripI18nForHistory(messageContent(message));
+    if (message.role === 'user' && message.quote?.text) return text;
+    return `${message.role === 'user' ? userName : charName}: ${text}`;
 }
 
-/** 思维块开/闭标签名（用于深度判断与剥离） */
-const PP_THINK_TAG_NAMES = [
-    'think', 'thinking', 'thought', 'reasoning', 'reason',
-    'redacted_reasoning', 'chain_of_thought', 'cot', 'analysis',
-    'scratchpad', 'inner_monologue', 'reflection',
-];
-
-/**
- * 统计一段文本里未闭合的思维开标签深度（>0 表示仍在思维块内）。
- * 思维里举例写的 <msg> 不应降低深度。
- */
-function unclosedThinkDepth(text) {
-    const re = new RegExp(`</?(?:${PP_THINK_TAG_NAMES.join('|')})\\b[^>]*>`, 'gi');
-    let depth = 0;
-    let m;
-    while ((m = re.exec(String(text || ''))) !== null) {
-        if (m[0].startsWith('</')) depth = Math.max(0, depth - 1);
-        else depth += 1;
-    }
-    return depth;
-}
-
-/**
- * 查找「独立成行」的尾部 <msg>/<voice> 气泡区起点。
- * 行内举例（如：请使用 <msg>…</msg>）不会算作气泡区。
- * @returns {number} 起点下标；没有则 -1
- */
-function findTrailingBubbleRegionStart(text) {
-    const s = String(text || '');
-    const re = /(?:^|\n)[ \t]*<(msg|voice)\b[^>]*>[\s\S]*?<\/\1>/gi;
-    /** @type {{ index: number, end: number }[]} */
-    const hits = [];
-    let m;
-    while ((m = re.exec(s)) !== null) {
-        const rawIdx = m.index;
-        const lead = m[0].match(/^\n/);
-        const index = lead ? rawIdx + 1 : rawIdx;
-        hits.push({ index, end: rawIdx + m[0].length });
-    }
-    if (!hits.length) return -1;
-
-    let endPos = s.length;
-    let i = hits.length - 1;
-    while (i >= 0) {
-        const after = s.slice(hits[i].end, endPos);
-        if (after.trim() !== '') break;
-        endPos = hits[i].index;
-        i -= 1;
-    }
-    const first = i + 1;
-    if (first >= hits.length) return -1;
-    return hits[first].index;
-}
-
-/**
- * 从模型原文里抽出「预设要求的」思维链标签，并返回洗净后的可见正文。
- * 注意：不要把 API 原生 reasoning_content 混进来（那是另一路）。
- * 未闭合思维块时，不会因为块内举例写的 <msg> 而被截断；只在「独立成行」的尾部气泡前结束。
- * @param {string} raw
- * @param {{ allowUnclosed?: boolean }} [opts]
- * @returns {{ clean: string, thinking: string }}
- */
-function extractThinkingFromText(raw, opts = {}) {
-    const allowUnclosed = opts.allowUnclosed !== false;
-    let text = String(raw || '');
-    /** @type {string[]} */
-    const parts = [];
-    const pushPart = (body) => {
-        const t = String(body || '')
-            .replace(/^[\s\u200b]+|[\s\u200b]+$/g, '')
-            .trim();
-        if (t) parts.push(t);
-    };
-
-    const closeAlt = PP_THINK_TAG_NAMES.join('|');
-    for (const name of PP_THINK_TAG_NAMES) {
-        const re = new RegExp(`<${name}\\b[^>]*>([\\s\\S]*?)<\\/(?:${closeAlt})>`, 'gi');
-        text = text.replace(re, (_, body) => {
-            pushPart(body);
-            return '\n';
-        });
-    }
-
-    // DeepSeek / 特殊分隔符（已闭合）
-    text = text.replace(/<\|begin_of_thought\|>([\s\S]*?)<\|end_of_thought\|>/gi, (_, body) => {
-        pushPart(body);
-        return '\n';
-    });
-    text = text.replace(/<\|thinking\|>([\s\S]*?)(?:<\/thinking>|<\|\/thinking\|>|<\|end_thinking\|>)/gi, (_, body) => {
-        pushPart(body);
-        return '\n';
-    });
-    text = text.replace(/◁think▷([\s\S]*?)◁\/think▷/gi, (_, body) => {
-        pushPart(body);
-        return '\n';
-    });
-    text = text.replace(/\[THINK\]([\s\S]*?)\[\/THINK\]/gi, (_, body) => {
-        pushPart(body);
-        return '\n';
-    });
-
-    // 方括号 / 中文包裹
-    text = text.replace(/\[(?:thinking|thought|reasoning|think|cot|分析|思考|推理|思维链)\]([\s\S]*?)\[\/(?:thinking|thought|reasoning|think|cot|分析|思考|推理|思维链)\]/gi, (_, body) => {
-        pushPart(body);
-        return '\n';
-    });
-    text = text.replace(/【(?:思考|思维链|推理|内心独白)】([\s\S]*?)【\/(?:思考|思维链|推理|内心独白)】/g, (_, body) => {
-        pushPart(body);
-        return '\n';
-    });
-
-    // markdown fence
-    text = text.replace(/```(?:thinking|thought|reasoning|reason|analysis|think|cot|scratchpad)[^\n]*\n([\s\S]*?)```/gi, (_, body) => {
-        pushPart(body);
-        return '\n';
-    });
-
-    if (allowUnclosed) {
-        // markdown 标题思维块：只在「独立成行」气泡前结束
-        text = text.replace(/(?:^|\n)#{1,3}\s*(?:thinking|thought|reasoning|analysis|思考|推理|思维链)\s*\n([\s\S]*?)(?=\n#{1,3}\s|(?:\r?\n)[ \t]*<(?:msg|voice)\b|$)/gi, (_, body) => {
-            pushPart(body);
-            return '\n';
-        });
-
-        // 未闭合 XML 思维块：行内举例 <msg> 不截断；只切在成行气泡前
-        const openThinkRe = new RegExp(`<(${closeAlt})\\b[^>]*>`, 'i');
-        const openHit = text.match(openThinkRe);
-        if (openHit && openHit.index != null) {
-            const openIdx = openHit.index;
-            const bodyStart = openIdx + openHit[0].length;
-            const after = text.slice(bodyStart);
-            const trailRel = findTrailingBubbleRegionStart(after);
-            if (trailRel >= 0) {
-                pushPart(after.slice(0, trailRel));
-                text = `${text.slice(0, openIdx)}\n${after.slice(trailRel)}`;
-            } else {
-                pushPart(after);
-                text = text.slice(0, openIdx);
-            }
-        }
-
-        text = text.replace(/<\|begin_of_thought\|>([\s\S]*?)(?=(?:\r?\n)[ \t]*<(?:msg|voice)\b|<\|end_of_thought\|>|$)/gi, (_, body) => {
-            pushPart(body);
-            return '\n';
-        });
-
-        // 终态再清残留标签
-        text = text.replace(new RegExp(`</?(?:${closeAlt})\\b[^>]*>`, 'gi'), '');
-        text = text.replace(/<\|(?:begin_of_thought|end_of_thought|thinking|\/thinking|end_thinking)\|>/gi, '');
-        text = text.replace(/◁\/?think▷/gi, '');
-        text = text.replace(/\[\/?(?:THINK|thinking|thought|reasoning|think|cot|分析|思考|推理|思维链)\]/gi, '');
-    }
-
-    return {
-        clean: text.replace(/\n{3,}/g, '\n\n').trim(),
-        thinking: parts.join('\n\n').trim(),
-    };
-}
-
-function mergeThinkingParts(...chunks) {
-    const seen = new Set();
-    const out = [];
-    for (const c of chunks) {
-        const t = String(c || '').trim();
-        if (!t || seen.has(t)) continue;
-        seen.add(t);
-        out.push(t);
-    }
-    return out.join('\n\n').trim();
-}
-
-/**
- * Parse Rich Message Protocol tags from model output.
- * @param {string} raw
- * @returns {{ role: 'char' | 'voice', text: string }[]}
- */
-function parsePhoneReply(raw) {
-    const { clean } = extractThinkingFromText(raw, { allowUnclosed: true });
-    const text = String(clean || '').trim();
-    const out = [];
-    // 只认独立成行的气泡，避免思维/说明里的行内 <msg> 举例被当成短信
-    const re = /(?:^|\n)[ \t]*<(msg|voice|sticker|ima)\b[^>]*>([\s\S]*?)<\/\1>/gi;
-    let match;
-    while ((match = re.exec(text)) !== null) {
-        const tag = match[1].toLowerCase();
-        const body = String(match[2] || '').trim();
-        if (!body) continue;
-        if (tag === 'msg') out.push({ role: 'char', text: body });
-        else if (tag === 'voice') out.push({ role: 'voice', text: body });
-        // sticker/ima ignored in MVP UI (protocol-compatible skip)
-    }
-    if (out.length) return out;
-
-    // Fallback: plain text → split short lines into bubbles
-    const lines = text
-        .split(/\n+/)
-        .map(x => x.trim())
-        .filter(Boolean)
-        .filter(x => !/^```/.test(x));
-    if (lines.length > 1) return lines.map(line => ({ role: 'char', text: line }));
-    if (text) return [{ role: 'char', text }];
-    return [];
-}
-
-/**
- * 流式增量解析：
- * - 中段只剥已闭合思维块
- * - 未闭合思维块内的行内 <msg> 举例不触发出泡、也不截断思维
- * - 仅「独立成行」的 <msg>/<voice> 在思维块之外（或终态尾部气泡区）才出泡
- * @param {(bubble: { role: 'char' | 'voice', text: string }) => (void|Promise<void>)} onBubble
- */
-function createTagStreamParser(onBubble) {
-    let buf = '';
-    let emitted = 0;
-    let thinking = '';
-    // 必须独立成行，避免「请使用 <msg>…</msg>」这类举例被当成气泡
-    const tagRe = /(?:^|\n)[ \t]*<(msg|voice)\b[^>]*>([\s\S]*?)<\/\1>/i;
-
-    const takeClosedThinking = () => {
-        const extracted = extractThinkingFromText(buf, { allowUnclosed: false });
-        if (extracted.thinking) thinking = mergeThinkingParts(thinking, extracted.thinking);
-        buf = extracted.clean;
-    };
-
-    /** 若已出现成行尾部气泡，且前面还有未闭合思维，则先收思维 */
-    const takeUnclosedThinkingBeforeTrailingBubbles = () => {
-        if (unclosedThinkDepth(buf) <= 0) return;
-        const trailAt = findTrailingBubbleRegionStart(buf);
-        if (trailAt < 0) return;
-        const head = buf.slice(0, trailAt);
-        const extracted = extractThinkingFromText(head, { allowUnclosed: true });
-        if (extracted.thinking) thinking = mergeThinkingParts(thinking, extracted.thinking);
-        // head 里不应再残留成行气泡；拼回尾部气泡区
-        buf = `${extracted.clean}\n${buf.slice(trailAt)}`.replace(/^\n+/, '');
-    };
-
-    const drain = async () => {
-        takeClosedThinking();
-        takeUnclosedThinkingBeforeTrailingBubbles();
-        while (true) {
-            const m = buf.match(tagRe);
-            if (!m || m.index == null) break;
-
-            // 仍在未闭合思维块内：哪怕匹配到成行 <msg>，也先等思维收束（或 end 时再拆尾部）
-            const before = buf.slice(0, m.index);
-            if (unclosedThinkDepth(before) > 0) break;
-
-            const full = m[0];
-            const tag = m[1].toLowerCase();
-            const body = String(m[2] || '').trim();
-            buf = buf.slice(m.index + full.length).replace(/^\n/, '');
-            if (!body) continue;
-            emitted += 1;
-            await onBubble({
-                role: tag === 'voice' ? 'voice' : 'char',
-                text: body,
-            });
-        }
-    };
-
-    return {
-        async push(chunk) {
-            if (!chunk) return;
-            buf += String(chunk);
-            await drain();
-        },
-        /** @returns {Promise<number>} */
-        async end() {
-            await drain();
-            const restExtract = extractThinkingFromText(buf, { allowUnclosed: true });
-            if (restExtract.thinking) thinking = mergeThinkingParts(thinking, restExtract.thinking);
-            const rest = restExtract.clean.trim();
-            buf = '';
-            if (!rest) return emitted;
-            const hasTagged = /(?:^|\n)[ \t]*<(?:msg|voice)\b/i.test(rest);
-            // 已出过泡时：只继续吐剩余标签泡，避免把说明残片按纯文本拆成假气泡
-            if (emitted > 0 && !hasTagged) return emitted;
-            for (const b of parsePhoneReply(rest)) {
-                emitted += 1;
-                await onBubble(b);
-            }
-            return emitted;
-        },
-        get emitted() { return emitted; },
-        getThinking() { return thinking; },
-    };
-}
-
-function fillPresetTemplate(tpl, vars) {
-    let out = String(tpl || '');
-    for (const [k, v] of Object.entries(vars)) {
-        out = out.split(`{{${k}}}`).join(String(v ?? ''));
-    }
-    return out;
-}
-
-/** 小手机线程里的最近短信（仅作 quiet 任务补充；人设/WI/开场白走酒馆预设链路） */
-function formatSmsHistoryForPrompt() {
+function formatSmsHistoryForPrompt(historyEnd = activeThread.length) {
     const ch = getActiveCharacter();
     const user = getActiveUserInfo();
-    return activeThread
-        .filter(m => m.role === 'user' || m.role === 'char' || m.role === 'voice')
-        .slice(-24)
-        .map(m => {
-            const text = stripI18nForHistory(m.text);
-            if (m.role === 'user') return `${user.name}: ${text}`;
-            if (m.role === 'voice') return `${ch?.name || '角色'} <voice>: ${text}`;
-            return `${ch?.name || '角色'}: ${text}`;
-        })
+    const count = getSmsHistoryCount();
+    if (!count) return '';
+    return activeThread.slice(0, historyEnd)
+        .filter(m => m.role === 'user' || isReply(m))
+        .slice(-count)
+        .map(m => formatHistoryLine(m, user.name, ch?.name || '角色'))
         .join('\n');
 }
 
-/**
- * 酒馆模式：只构造 quiet 任务说明。
- * 角色卡 / 开场白 / 世界书 / 维纳斯提示词条目 → 全部交给 Generate + PromptManager。
- */
 function getPhoneMemorySummary(key = boundCharacterKey || threadKey(), chatId = getMainChatId()) {
     const ov = getCharacterOverride(key);
     if (!ov.memoryByChat || typeof ov.memoryByChat !== 'object') ov.memoryByChat = {};
@@ -5130,83 +5753,50 @@ function setPhoneMemorySummary(text, key = boundCharacterKey || threadKey(), cha
     persistSettingsNow();
 }
 
-function buildPhoneTaskPrompt(userBundle) {
-    const user = getActiveUserInfo();
-    const history = formatSmsHistoryForPrompt();
-    const memory = getPhoneMemorySummary();
-    const lang = getLanguageMacroValue();
-    const langHint = getSettings().multilangEnabled && lang
-        ? `\n本轮目标语言 {{Language}} = ${lang}。请按预设中的多语言条目用该语言回复并附中文 <i18n>。`
-        : '';
-    // 格式 / 语音 / 多语言 已作为 PromptManager 强制条目注入，quiet 任务不再重复塞一遍
-    return applyPhoneLanguageMacros(`【小手机短信任务】
-这是手机短信私聊回合。请严格遵循「当前已启用的聊天补全预设」中的全部提示词、输出协议与格式（含多语言 / <msg> / <i18n> / 语音条 / 思维链规则等）。
-若预设要求输出思维链 / 思考过程（如 <think>、<thinking>、<analysis> 等），必须按预设规定的标签与结构完整输出，再输出短信标签。
-不要改用其它格式；不要输出旁白、系统说明或协议解释。${langHint}
-
-【小手机总结记忆｜长期】
-${memory || '（暂无总结记忆，仅依据主聊天与近期短信）'}
-
-【最近短信】
-${history || '（尚无短信历史）'}
-
-【${user.name} 本轮发出的短信】
-${userBundle}
-
-请立刻按当前预设协议发送回复。`);
+function phoneDataForTurn(userBundle, historyEnd, stickers = characterStickerCatalog()) {
+    return {
+        phoneInput: userBundle,
+        phoneHistory: formatSmsHistoryForPrompt(historyEnd),
+        phoneMemory: getPhoneMemorySummary(),
+        Language: getLanguageMacroValue(),
+        phoneVoice: phoneVoiceValue(),
+        phoneStickers: [...stickers.keys()].join('\n'),
+    };
 }
 
 async function generateViaMemoryModel(prompt) {
-    saveMemoryPageForm();
+    const messages = [{ role: 'user', content: prompt }];
     const s = getSettings();
     if (s.memoryApiMode === 'custom') {
-        const url = resolveCustomEndpoint(s.memoryApiUrl || s.apiUrl);
         const model = String(s.memoryApiModel || s.apiModel || '').trim();
         const key = String(s.memoryApiKey || s.apiKey || '').trim();
         if (!model) throw new Error('请填写压缩用 Model');
         if (!key) throw new Error('请填写压缩用 API Key');
-        const res = await fetch(url, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${key}`,
-            },
-            body: JSON.stringify({
-                model,
-                messages: [
-                    { role: 'system', content: 'You compress phone SMS roleplay memory. Output only the summary.' },
-                    { role: 'user', content: prompt },
-                ],
-                temperature: 0.4,
-                max_tokens: 1200,
-                stream: true,
-            }),
+        const res = await fetchCustomApi(s.memoryApiUrl || s.apiUrl, key, {
+            model, messages, temperature: 0.4, max_tokens: 1200, stream: true,
         });
         if (!res.ok) {
-            throw new Error(`压缩 API ${res.status}: ${truncate(await res.text().catch(() => ''), 160)}`);
+            throw await replyHttpError(res);
         }
         let out = '';
         await consumeOpenAICompatStream(res, d => { out += d; });
         return out.trim();
     }
-    // 跟随对话：自定义对话 API / 酒馆链路
-    if (s.apiMode === 'custom') {
-        let out = '';
-        await generateViaCustomApiStream(prompt, d => { out += d; });
-        return out.trim();
-    }
-    return String(await generateViaSt(prompt) || '').trim();
+    // Reuse the connection only. The chat preset would tell the summarizer to reply.
+    let out = '';
+    const send = s.apiMode === 'custom' ? generateViaCustomApiStream : sendStMessages;
+    await send(messages, delta => { out += delta; });
+    return out.trim();
 }
 
 function buildMemoryCompressAsk(transcript, prevSummary) {
-    return `${getMemorySummaryPrompt()}
-
-【已有摘要（可合并修订）】
-${prevSummary || '（无）'}
-
-【近期短信】
-${transcript}
-`;
+    const template = getMemorySummaryPrompt();
+    if (!template) throw new Error('未加载压缩模板，请在记忆管理中填写压缩提示词');
+    const vars = {
+        user: getActiveUserInfo().name, char: getActiveCharacter()?.name || '',
+        phoneHistory: transcript, phoneMemory: prevSummary || '',
+    };
+    return template.replace(/{{(user|char|phoneHistory|phoneMemory)}}/g, (_, key) => vars[key]);
 }
 
 async function autoSummarizePhoneMemory() {
@@ -5218,7 +5808,9 @@ async function autoSummarizePhoneMemory() {
     if (boundCharacterKey !== ch.key) loadThread();
     saveMemoryPageForm();
 
-    const history = formatSmsHistoryForPrompt();
+    const scope = getMainChatId();
+    const thread = activeThread;
+    const history = formatPhoneThreadPlainTranscript();
     if (!history.trim()) {
         toastr?.info?.('当前没有可总结的短信');
         return;
@@ -5238,11 +5830,18 @@ async function autoSummarizePhoneMemory() {
             );
             if (!go) return;
         }
-        const ask = buildMemoryCompressAsk(history, getPhoneMemorySummary(ch.key));
+        if (thread !== activeThread || getMainChatId() !== scope) return;
+        const before = getPhoneMemorySummary(ch.key, scope);
+        const ask = buildMemoryCompressAsk(history, before);
         const summary = await generateViaMemoryModel(ask);
         if (!summary) throw new Error('模型未返回摘要');
+        if (thread !== activeThread || scope !== getMainChatId() || ch.key !== threadKey()
+            || before !== getPhoneMemorySummary(ch.key, scope) || (ta && ta.value.trim() !== before)) {
+            toastr?.warning?.('对话或记忆已变化，未覆盖原记忆');
+            return;
+        }
         if (ta) ta.value = summary;
-        setPhoneMemorySummary(summary, ch.key);
+        setPhoneMemorySummary(summary, ch.key, scope);
         await syncMemoryPage();
         toastr?.success?.('已压缩并写入总结记忆');
     } catch (err) {
@@ -5256,99 +5855,90 @@ async function autoSummarizePhoneMemory() {
     }
 }
 
-/**
- * 自定义 API 模式兜底：仍用本地模板（自定义端不走酒馆 PromptManager）。
- * 酒馆模式请用 buildPhoneTaskPrompt + Generate 装配。
- */
-function buildGenerationPrompt(userBundle) {
-    const ch = getActiveCharacter();
-    const user = getActiveUserInfo();
-    const s = getSettings();
-    const history = formatSmsHistoryForPrompt();
-    const firstMes = String(ch?.firstMes || '').trim();
-    const mesExamples = String(ch?.mesExamples || '').trim();
-    const injectMain = s.injectMainChatContext !== false;
-    const mainLimit = Math.max(0, Number(s.mainChatInjectCount) || 12);
-    const mainChat = injectMain ? getMainChatHistorySnippet(mainLimit) : '';
+function customApiBase(baseUrl) {
+    const raw = String(baseUrl || '').trim().replace(/\/+$/, '');
+    if (!raw) throw new PhoneReplyError('请填写 API 地址');
+    if (/\/(?:chat\/completions|models)$/.test(raw)) return raw.replace(/\/(?:chat\/completions|models)$/, '');
+    return raw.endsWith('/v1') ? raw : raw + '/v1';
+}
 
-    const preset = s.presetPrompt || FALLBACK_PRESET;
-    let prompt = fillPresetTemplate(preset, {
-        char: ch?.name || '角色',
-        user: user.name,
-        char_description: truncate(ch?.description || '', 2500),
-        char_personality: truncate(ch?.personality || '', 1200),
-        char_scenario: truncate(ch?.scenario || '', 1200),
-        char_first_mes: truncate(firstMes, 1800),
-        first_mes: truncate(firstMes, 1800),
-        char_examples: truncate(mesExamples, 1600),
-        user_description: truncate(user.description || '', 1000),
-        sms_history: history || '（尚无历史）',
-        main_chat_history: mainChat || '（主聊天暂无可用上下文）',
-        user_input: userBundle,
-        phone_memory: getPhoneMemorySummary(),
+// 部分中转会拒绝浏览器不带鉴权的 OPTIONS。由本机酒馆转发一次，
+// 使用本次表单的凭据，不能借用或更改主聊天连接。生成请求不自动重试。
+function fetchCustomApi(baseUrl, key, payload = null, signal) {
+    const base = customApiBase(baseUrl);
+    const token = String(key || '').trim().replace(/^Bearer\s+/i, '');
+    const ctx = getContext();
+    const localTavern = ['localhost', '127.0.0.1', '[::1]'].includes(window.location?.hostname);
+    if (token && localTavern && typeof ctx.getRequestHeaders === 'function'
+        && /^https:\/\//i.test(base) && new URL(base).origin !== window.location.origin) {
+        const route = payload ? 'generate' : 'status';
+        return fetch('/api/backends/chat-completions/' + route, {
+            method: 'POST',
+            headers: ctx.getRequestHeaders(),
+            body: JSON.stringify({
+                ...payload, chat_completion_source: 'openai', reverse_proxy: base, proxy_password: token,
+            }),
+            signal,
+            cache: 'no-store',
+            redirect: 'error',
+        });
+    }
+    const headers = payload ? { 'Content-Type': 'application/json' } : { Accept: 'application/json' };
+    if (token) headers.Authorization = 'Bearer ' + token;
+    if (!payload) return fetch(base + '/models', { method: 'GET', headers, signal, cache: 'no-store' });
+    return fetch(base + '/chat/completions', {
+        method: 'POST', headers,
+        body: JSON.stringify(payload), signal,
     });
-
-    const memory = getPhoneMemorySummary();
-    if (memory) {
-        prompt = `${prompt.trim()}
-
-【小手机总结记忆】
-${memory}
-`;
-    }
-
-    // 自定义 API 不走 PromptManager：本地拼上强制规则
-    prompt = `${prompt.trim()}
-
-${getPhoneFormatPrompt()}
-
-${getPhoneStylePrompt()}
-
-${getVoiceProtocolHintForGenerate()}
-`;
-    if (s.multilangEnabled) {
-        prompt = `${prompt.trim()}\n\n${applyPhoneLanguageMacros(getPhoneMultilangPrompt())}\n`;
-    }
-    return applyPhoneLanguageMacros(prompt);
 }
 
-function resolveCustomEndpoint(baseUrl) {
-    const raw = String(baseUrl || '').trim().replace(/\/$/, '');
-    if (!raw) throw new Error('请填写 API Base URL');
-    if (/\/chat\/completions\/?$/.test(raw)) return raw;
-    if (/\/v1$/.test(raw)) return `${raw}/chat/completions`;
-    return `${raw}/v1/chat/completions`;
-}
-
-function buildPhoneSystemPrompt() {
-    // 仅自定义 API 兜底；酒馆模式以用户预设 PromptManager 为准，不再用这段顶替
-    return getSettings().multilangEnabled
-        ? '你是短信回复器。只输出 XML 消息标签。非中文母语时用 <msg>母语 <i18n>中文</i18n></msg>。'
-        : '你是短信回复器。只输出 XML 消息标签。';
+// Some host APIs don't accept a signal. Release the caller even if a host
+// promise never settles, and ignore results that arrive after cancellation.
+async function waitForReplyStep(promise, signal, onAbort) {
+    if (!signal) return promise;
+    let abort;
+    const cancelled = new Promise((_, reject) => {
+        abort = () => {
+            reject(signal.reason);
+            onAbort?.();
+        };
+        if (signal.aborted) abort();
+        else signal.addEventListener('abort', abort, { once: true });
+    });
+    try {
+        return await Promise.race([promise, cancelled]);
+    } finally {
+        signal.removeEventListener('abort', abort);
+    }
 }
 
 /**
  * dryRun 一次酒馆 Generate('quiet')，截获 PromptManager 装配好的完整 messages。
  * 这样会吃到：当前小手机选用的 CC 预设条目、角色卡、开场白、世界书、主聊天等。
- * @param {string} quietPrompt
+ * @param {AbortSignal} [signal]
  * @returns {Promise<object[]>}
  */
-async function assembleMessagesFromPhonePreset(quietPrompt) {
+async function assembleMessagesFromPhonePreset(signal) {
     ensurePhonePresetForGenerate();
     const ctx = getContext();
+    if (phoneSessionActive && !isOnPhonePreset()) {
+        throw new PhoneReplyError('请先在小手机预设页选择含 {{phoneInput}} 的短信预设');
+    }
     if (typeof ctx.generate !== 'function') {
-        throw new Error('当前酒馆未暴露 generate，无法装配预设提示词');
+        throw new PhoneReplyError('当前酒馆未提供生成接口，无法装配预设');
     }
 
     /** @type {any[]|null} */
     let captured = null;
 
     const onPromptReady = (data) => {
+        if (data?.dryRun === false) return;
         if (Array.isArray(data?.chat) && data.chat.length) {
             captured = data.chat;
         }
     };
-    const onAfterData = (generateData) => {
+    const onAfterData = (generateData, dryRun) => {
+        if (dryRun === false) return;
         if (Array.isArray(generateData?.prompt) && generateData.prompt.length) {
             captured = generateData.prompt;
         }
@@ -5357,61 +5947,94 @@ async function assembleMessagesFromPhonePreset(quietPrompt) {
     eventSource.on(event_types.CHAT_COMPLETION_PROMPT_READY, onPromptReady);
     eventSource.on(event_types.GENERATE_AFTER_DATA, onAfterData);
     try {
-        await ctx.generate('quiet', {
-            quiet_prompt: quietPrompt,
+        await waitForReplyStep(ctx.generate('quiet', {
             quietToLoud: false,
             skipWIAN: false,
             force_name2: true,
-        }, true);
+        }, true), signal);
     } finally {
         eventSource.removeListener(event_types.CHAT_COMPLETION_PROMPT_READY, onPromptReady);
         eventSource.removeListener(event_types.GENERATE_AFTER_DATA, onAfterData);
     }
 
     if (!Array.isArray(captured) || !captured.length) {
-        throw new Error('预设装配失败：未截获到消息列表（请确认主 API 为 Chat Completion，且已选择小手机预设）');
+        throw new PhoneReplyError('预设未生成消息列表，请检查酒馆主 API 和小手机预设');
     }
 
+    // Imported copies in the main chat must not defeat the recent SMS limit.
+    const imports = new Set((ctx.chat || []).filter(m => m.extra?.pocket_phone_import)
+        .map(m => String(m.mes || '').trim()).filter(Boolean));
     return captured
         .filter(m => m && typeof m === 'object' && m.role)
+        .filter(m => typeof m.content !== 'string' || !imports.has(m.content.trim().replace(/^Phone: */u, '')))
         .map(m => {
             /** @type {{ role: string, content: any, name?: string }} */
             const out = { role: m.role, content: m.content };
-            if (typeof out.content === 'string') {
-                out.content = applyPhoneLanguageMacros(out.content);
-            } else if (Array.isArray(out.content)) {
-                out.content = out.content.map(part => {
-                    if (part && typeof part === 'object' && typeof part.text === 'string') {
-                        return { ...part, text: applyPhoneLanguageMacros(part.text) };
-                    }
-                    return part;
-                });
-            }
             if (m.name) out.name = m.name;
             if (m.tool_calls) out.tool_calls = m.tool_calls;
             return out;
         });
 }
 
-/** 让出两帧 + 短延迟，确保浏览器先把当前气泡画出来 */
-function yieldToPaint() {
-    return new Promise(resolve => {
-        requestAnimationFrame(() => {
-            requestAnimationFrame(() => {
-                setTimeout(resolve, 80);
-            });
-        });
-    });
+// 只允许本地生成的诊断文案进入气泡、提示和日志。上游错误可能回显请求或密钥。
+class PhoneReplyError extends Error {}
+
+function replyApiError(error, status = 0) {
+    const code = Number(error?.code ?? error?.status);
+    const http = status || (Number.isInteger(code) && code >= 400 && code < 600 ? code : 0);
+    const hint = [error?.type, error?.code, error?.message, typeof error === 'string' ? error : ''].join(' ');
+    const prefix = http ? `接口返回 ${http}，` : '';
+    let reason = '模型接口报错，请检查连接和模型';
+    if (/context_length|context window|maximum context|too many tokens|上下文超/i.test(hint) || http === 413) {
+        reason = '上下文过长，请减少携带的聊天记录';
+    } else if (http === 401 || /invalid_api_key|unauthorized|authentication_error/i.test(hint)) {
+        reason = '鉴权失败，请检查当前连接的密钥';
+    } else if (http === 402 || /insufficient_quota|insufficient.*(balance|credit)|余额不足/i.test(hint)) {
+        reason = '当前连接额度不足';
+    } else if (http === 403) {
+        reason = '访问被拒绝，请检查当前连接的权限或酒馆登录状态';
+    } else if (http === 429 || /rate_limit|too many requests/i.test(hint)) {
+        reason = '请求受限，请稍后再试';
+    } else if ([408, 504, 524].includes(http) || /timed? ?out/i.test(hint)) {
+        reason = '请求超时，请稍后再试';
+    } else if (http === 404 || /model_not_found|no endpoints|no available channel/i.test(hint)) {
+        reason = '找不到可用接口或模型，请检查地址和模型名称';
+    } else if (http >= 500) {
+        reason = '服务暂时不可用，请稍后再试';
+    } else if (http === 400) {
+        reason = '请求参数被拒绝，请检查模型和预设';
+    }
+    return new PhoneReplyError(prefix + reason);
 }
 
-/** 连发气泡间隔：1.0～2.0 秒随机，模拟真人打完一条再发下一条的停顿 */
-function randomBubbleGapMs() {
-    return 1000 + Math.floor(Math.random() * 1000);
+async function replyHttpError(response) {
+    // 酒馆会把流式请求的 401 转成 400 Unauthorized。
+    const status = response.status === 400 && response.statusText === 'Unauthorized' ? 401 : response.status;
+    const body = await response.json().catch(() => null);
+    return replyApiError(body?.error || body, status);
 }
 
-function waitBubbleGap() {
-    const ms = randomBubbleGapMs();
-    return new Promise(resolve => setTimeout(resolve, ms));
+function checkReplyPayload(data) {
+    const choice = data?.choices?.[0];
+    const error = data?.error || choice?.error;
+    if (error || data?.type === 'error' || choice?.finish_reason === 'error') {
+        throw replyApiError(error || data);
+    }
+    return choice?.finish_reason || data?.candidates?.[0]?.finishReason;
+}
+
+function emptyReplyError(finishReason, thinking) {
+    if (/^(length|max_tokens)$/i.test(finishReason)) return new PhoneReplyError('已达到输出上限，未收到可展示的正文');
+    if (/^(content_filter|safety|blocked|prohibited_content)$/i.test(finishReason)) return new PhoneReplyError('模型服务过滤了这次回复');
+    if (thinking) return new PhoneReplyError('模型只返回了思考内容，没有短信正文');
+    return new PhoneReplyError('模型未返回可显示的文字、语音或照片');
+}
+
+function replyFailureReason(err, stage) {
+    if (err instanceof PhoneReplyError) return err.message;
+    if (err?.name === 'TimeoutError' || /timed? ?out/i.test(err?.message)) return '请求超时，请稍后再试';
+    if (/failed to fetch|load failed|network|offline|connection reset|aborted/i.test(err?.message)) return '连接失败或中断，请检查网络和服务状态';
+    return stage + '失败，请检查当前连接和预设';
 }
 
 /**
@@ -5419,159 +6042,153 @@ function waitBubbleGap() {
  * @param {Response} response
  * @param {(delta: string) => (void|Promise<void>)} onDelta
  * @param {(reasoningDelta: string) => (void|Promise<void>)} [onReasoning]
+ * @param {AbortSignal} [signal]
  */
-async function consumeOpenAICompatStream(response, onDelta, onReasoning) {
+async function consumeOpenAICompatStream(response, onDelta, onReasoning, signal) {
+    signal?.throwIfAborted();
     const streamState = { reasoning: '', images: [], signature: '', toolSignatures: {} };
 
     if (!response.body) {
         const raw = await response.text();
-        const { text, reasoning } = extractTextAndReasoningFromPayload(raw);
+        const { text, reasoning, finishReason } = extractTextAndReasoningFromPayload(raw);
         if (reasoning && onReasoning) await onReasoning(reasoning);
         if (text) await onDelta(text);
-        return { chunks: text ? 1 : 0, mode: 'text', reasoning: reasoning || '' };
+        return { chunks: text ? 1 : 0, mode: 'text', reasoning: reasoning || '', finishReason };
     }
 
     const reader = response.body.getReader();
+    const cancel = () => { void reader.cancel().catch(() => {}); };
+    signal?.addEventListener('abort', cancel, { once: true });
+    try {
+        return await readReplyStream(reader, streamState, onDelta, onReasoning, signal);
+    } catch (err) {
+        cancel();
+        throw err;
+    } finally {
+        signal?.removeEventListener('abort', cancel);
+        reader.releaseLock();
+    }
+}
+
+async function readReplyStream(reader, streamState, onDelta, onReasoning, signal) {
     const decoder = new TextDecoder();
     let lineBuf = '';
     let fullBuf = '';
     let chunks = 0;
     let sawSse = false;
+    let finishReason;
 
     while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
-        const piece = decoder.decode(value, { stream: true });
+        signal?.throwIfAborted();
+        // 也处理最后一行没有换行符的 SSE，避免漏掉最后的气泡或错误事件。
+        const piece = decoder.decode(value, { stream: !done });
         fullBuf += piece;
         lineBuf += piece;
 
         const lines = lineBuf.split(/\r?\n/);
-        lineBuf = lines.pop() || '';
+        lineBuf = done ? '' : lines.pop() || '';
         for (const line of lines) {
             const trimmed = line.trim();
             if (!trimmed) continue;
             if (!trimmed.startsWith('data:')) continue;
             sawSse = true;
             const data = trimmed.slice(5).trim();
-            if (!data || data === '[DONE]') continue;
+            if (!data) continue;
+            if (data === '[DONE]') {
+                // Some gateways leave the socket open after the completion marker.
+                void reader.cancel().catch(() => {});
+                return { chunks, mode: 'sse', reasoning: streamState.reasoning, finishReason };
+            }
+            let json;
+            try { json = JSON.parse(data); } catch { continue; }
+            finishReason = checkReplyPayload(json) || finishReason;
+            const beforeReason = streamState.reasoning.length;
+            let delta = '';
             try {
-                const json = JSON.parse(data);
-                const beforeReason = streamState.reasoning.length;
-                let delta = '';
-                try {
-                    delta = getStreamingReply(json, streamState) || '';
-                } catch {
-                    delta = json?.choices?.[0]?.delta?.content
-                        ?? json?.choices?.[0]?.text
-                        ?? json?.choices?.[0]?.message?.content
-                        ?? '';
-                    const rd = json?.choices?.[0]?.delta?.reasoning_content
-                        ?? json?.choices?.[0]?.delta?.reasoning
-                        ?? json?.choices?.[0]?.message?.reasoning_content
-                        ?? '';
-                    if (rd) streamState.reasoning += String(rd);
-                }
-                if (onReasoning && streamState.reasoning.length > beforeReason) {
-                    await onReasoning(streamState.reasoning.slice(beforeReason));
-                }
-                if (delta) {
-                    chunks += 1;
-                    await onDelta(String(delta));
-                }
+                delta = getStreamingReply(json, streamState) || '';
             } catch {
-                // ignore
+                delta = json?.choices?.[0]?.delta?.content
+                    ?? json?.choices?.[0]?.text
+                    ?? json?.choices?.[0]?.message?.content
+                    ?? '';
+                const rd = json?.choices?.[0]?.delta?.reasoning_content
+                    ?? json?.choices?.[0]?.delta?.reasoning
+                    ?? json?.choices?.[0]?.message?.reasoning_content
+                    ?? '';
+                if (rd) streamState.reasoning += String(rd);
+            }
+            if (onReasoning && streamState.reasoning.length > beforeReason) {
+                await onReasoning(streamState.reasoning.slice(beforeReason));
+            }
+            if (delta) {
+                chunks += 1;
+                await onDelta(String(delta));
             }
         }
+        if (done) break;
     }
 
     if (!sawSse && !chunks) {
-        const { text, reasoning } = extractTextAndReasoningFromPayload(fullBuf);
+        const payload = extractTextAndReasoningFromPayload(fullBuf);
+        const { text, reasoning } = payload;
+        finishReason = payload.finishReason;
         if (reasoning) {
             streamState.reasoning = mergeThinkingParts(streamState.reasoning, reasoning);
             if (onReasoning) await onReasoning(reasoning);
         }
         if (text) {
             await onDelta(text);
-            return { chunks: 1, mode: 'json', reasoning: streamState.reasoning };
+            return { chunks: 1, mode: 'json', reasoning: streamState.reasoning, finishReason };
         }
     }
-    return { chunks, mode: sawSse ? 'sse' : 'unknown', reasoning: streamState.reasoning };
+    return { chunks, mode: sawSse ? 'sse' : 'unknown', reasoning: streamState.reasoning, finishReason };
 }
 
 function extractTextAndReasoningFromPayload(raw) {
     const s = String(raw || '').trim();
     if (!s) return { text: '', reasoning: '' };
+    let data;
     try {
-        const data = JSON.parse(s);
-        const choice = data?.choices?.[0] || {};
-        const msg = choice.message || {};
-        const delta = choice.delta || {};
-        const text = String(
-            msg.content
-            || choice.text
-            || data?.content
-            || '',
-        ).trim();
-        const reasoning = String(
-            msg.reasoning_content
-            || msg.reasoning
-            || msg.thinking
-            || delta.reasoning_content
-            || delta.reasoning
-            || delta.thinking
-            || choice.reasoning_content
-            || '',
-        ).trim();
-        return { text, reasoning };
+        data = JSON.parse(s);
     } catch {
         return { text: s, reasoning: '' };
     }
+    const finishReason = checkReplyPayload(data);
+    const choice = data?.choices?.[0] || {};
+    const msg = choice.message || {};
+    const delta = choice.delta || {};
+    const text = String(msg.content || delta.content || choice.text || data?.content || '').trim();
+    const reasoning = String(
+        msg.reasoning_content
+        || msg.reasoning
+        || msg.thinking
+        || delta.reasoning_content
+        || delta.reasoning
+        || delta.thinking
+        || choice.reasoning_content
+        || '',
+    ).trim();
+    return { text, reasoning, finishReason };
 }
 
 function extractTextFromCompletionPayload(raw) {
     return extractTextAndReasoningFromPayload(raw).text;
 }
 
-/**
- * 自定义 API 流式：token 到达即回调；完整 </msg> 由上层 parser 拆气泡。
- * @param {string} prompt
- * @param {(delta: string) => void} onDelta
- */
-/**
- * @param {string} prompt
- * @param {(delta: string) => (void|Promise<void>)} onDelta
- * @param {(reasoningDelta: string) => (void|Promise<void>)} [onReasoning]
- */
-async function generateViaCustomApiStream(prompt, onDelta, onReasoning) {
+async function generateViaCustomApiStream(messages, onDelta, onReasoning, signal) {
     const s = getSettings();
-    const url = resolveCustomEndpoint(s.apiUrl);
     const model = String(s.apiModel || '').trim();
-    if (!model) throw new Error('请填写 Model');
-    if (!String(s.apiKey || '').trim()) throw new Error('请填写 API Key');
+    if (!model) throw new PhoneReplyError('请先在 API 设置里选择聊天模型');
+    if (!String(s.apiKey || '').trim()) throw new PhoneReplyError('请先填写自定义连接的 API Key');
 
-    const res = await fetch(url, {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${s.apiKey}`,
-        },
-        body: JSON.stringify({
-            model,
-            messages: [
-                { role: 'system', content: buildPhoneSystemPrompt() },
-                { role: 'user', content: prompt },
-            ],
-            temperature: 0.9,
-            max_tokens: 900,
-            stream: true,
-        }),
-    });
-    if (!res.ok) {
-        throw new Error(`自定义 API ${res.status}: ${truncate(await res.text().catch(() => ''), 160)}`);
-    }
+    const res = await fetchCustomApi(s.apiUrl, s.apiKey, {
+        model, messages, temperature: 0.9, max_tokens: 900, stream: true,
+    }, signal);
+    if (!res.ok) throw await replyHttpError(res);
 
-    const info = await consumeOpenAICompatStream(res, onDelta, onReasoning);
-    console.info('[st-pocket-phone] custom stream', info);
+    const info = await consumeOpenAICompatStream(res, onDelta, onReasoning, signal);
+    console.info('[st-pocket-phone] custom stream', info.chunks);
     return info;
 }
 
@@ -5580,57 +6197,27 @@ function ensurePhonePresetForGenerate() {
     const s = getSettings();
     if (s.phonePresetName) {
         const cur = getCurrentPresetSnapshot()?.name;
-        if (cur !== s.phonePresetName) selectPresetByName(s.phonePresetName);
+        if (cur !== s.phonePresetName && !selectPresetByName(s.phonePresetName)) {
+            throw new PhoneReplyError('找不到选中的小手机预设，请在预设页重新选择');
+        }
     }
     if (outsideConnectionSnapshot) restoreConnectionSettings(outsideConnectionSnapshot);
-    // 仅当已在小手机预设 B 上才写入强制条目
-    ensurePocketPhonePresetEntriesIfOnPhone({ render: false, save: true, forceContent: true });
+    syncPhonePresetEntries({ stickerList: phoneTurnData?.phoneStickers });
 }
 
-async function generateViaSt(quietPrompt) {
+async function retryViaSt(signal) {
     ensurePhonePresetForGenerate();
     const ctx = getContext();
-    if (typeof ctx.generateQuietPrompt === 'function') {
-        // 完整酒馆链路：当前预设 PromptManager + 角色卡 + WI + 主聊天 + quiet 任务
-        return await ctx.generateQuietPrompt({
-            quietPrompt,
-            quietToLoud: false,
-            skipWIAN: false,
-        });
-    }
-    if (typeof ctx.generateRaw === 'function') {
-        return await ctx.generateRaw({ prompt: quietPrompt, instructOverride: true });
-    }
-    throw new Error('当前酒馆未提供生成接口');
+    if (typeof ctx.generateQuietPrompt !== 'function') throw new Error('当前酒馆未提供生成接口');
+    return waitForReplyStep(ctx.generateQuietPrompt({ quietToLoud: false, skipWIAN: false }),
+        signal, () => ctx.stopGeneration?.());
 }
 
-/**
- * 酒馆真流式：先 dryRun Generate('quiet') 用你选中的预设装配 messages，再 stream 请求。
- * 不再用「system 短句 + 本地拼 prompt」顶替维纳斯/用户预设。
- * @param {string} quietPrompt
- * @param {(delta: string) => (void|Promise<void>)} onDelta
- * @param {(reasoningDelta: string) => (void|Promise<void>)} [onReasoning]
- */
-async function generateViaStStream(quietPrompt, onDelta, onReasoning) {
-    ensurePhonePresetForGenerate();
+async function sendStMessages(messages, onDelta, onReasoning, signal) {
     const ctx = getContext();
     const settings = ctx.chatCompletionSettings;
-    if (!settings || typeof createGenerationParameters !== 'function' || typeof ctx.generate !== 'function') {
-        const raw = String(await generateViaSt(quietPrompt) || '');
-        if (raw) await onDelta(raw);
-        return;
-    }
-
-    let messages;
-    try {
-        messages = await assembleMessagesFromPhonePreset(quietPrompt);
-        console.info('[st-pocket-phone] preset-assembled messages', messages.length);
-    } catch (assembleErr) {
-        console.warn('[st-pocket-phone] preset assemble failed, fallback generateQuietPrompt', assembleErr);
-        const raw = String(await generateViaSt(quietPrompt) || '');
-        if (raw) await onDelta(raw);
-        return;
-    }
+    if (!settings || typeof createGenerationParameters !== 'function') throw new Error('当前酒馆不支持预设流式生成');
+    signal?.throwIfAborted();
 
     const phoneModel = String(getSettings().apiModel || '').trim();
     const model = phoneModel
@@ -5639,7 +6226,8 @@ async function generateViaStStream(quietPrompt, onDelta, onReasoning) {
             : getChatCompletionModel(settings))
         || '';
 
-    const { generate_data } = await createGenerationParameters(settings, model, 'quiet', messages);
+    const { generate_data } = await waitForReplyStep(createGenerationParameters(settings, model, 'quiet', messages), signal);
+    signal?.throwIfAborted();
     generate_data.stream = true;
     if (phoneModel) generate_data.model = phoneModel;
 
@@ -5664,17 +6252,15 @@ async function generateViaStStream(quietPrompt, onDelta, onReasoning) {
 
     const response = await fetch('/api/backends/chat-completions/generate', {
         method: 'POST',
+        signal,
         headers,
         body: JSON.stringify(generate_data),
     });
 
-    if (!response.ok) {
-        const errText = await response.text().catch(() => '');
-        throw new Error(`酒馆流式 ${response.status}: ${truncate(errText, 160)}`);
-    }
+    if (!response.ok) throw await replyHttpError(response);
 
-    const info = await consumeOpenAICompatStream(response, onDelta, onReasoning);
-    console.info('[st-pocket-phone] ST stream', info);
+    const info = await consumeOpenAICompatStream(response, onDelta, onReasoning, signal);
+    console.info('[st-pocket-phone] ST stream', info?.chunks);
     return info;
 }
 
@@ -5761,32 +6347,21 @@ function formatPhoneTranscriptSince(lastMsgTs = 0) {
     const ch = getActiveCharacter();
     const user = getActiveUserInfo();
     const msgs = activeThread.filter(m => (
-        (m.role === 'user' || m.role === 'char' || m.role === 'voice')
+        (m.role === 'user' || isReply(m))
         && Number(m.ts || 0) > Number(lastMsgTs || 0)
     ));
     if (!msgs.length && !lastMsgTs) {
         return formatPhoneThreadPlainTranscript();
     }
-    return msgs.map(m => {
-        const text = stripI18nForHistory(m.text);
-        if (m.role === 'user') return `${user.name}: ${text}`;
-        if (m.role === 'voice') return `${ch?.name || 'Char'} (voice): ${text}`;
-        return `${ch?.name || 'Char'}: ${text}`;
-    }).join('\n');
+    return msgs.map(m => formatHistoryLine(m, user.name, ch?.name || '角色')).join('\n');
 }
 
-/** 将当前角色短信线程格式化为纯文本记录 */
 function formatPhoneThreadPlainTranscript() {
     const ch = getActiveCharacter();
     const user = getActiveUserInfo();
     return activeThread
-        .filter(m => m.role === 'user' || m.role === 'char' || m.role === 'voice')
-        .map(m => {
-            const text = stripI18nForHistory(m.text);
-            if (m.role === 'user') return `${user.name}: ${text}`;
-            if (m.role === 'voice') return `${ch?.name || 'Char'} (voice): ${text}`;
-            return `${ch?.name || 'Char'}: ${text}`;
-        })
+        .filter(m => m.role === 'user' || isReply(m))
+        .map(m => formatHistoryLine(m, user.name, ch?.name || '角色'))
         .join('\n');
 }
 
@@ -5810,19 +6385,8 @@ async function countPromptTokens(text) {
     return Math.ceil(s.length / 3.5);
 }
 
-/**
- * 包裹效果：
- * 顶部英文注释 → <phone>…</phone> → 底部英文注释（切回线下）
- */
 function wrapPhoneBlockForMainChat(innerBody) {
-    const ch = getActiveCharacter();
-    const user = getActiveUserInfo();
-    const charName = ch?.name || 'Char';
-    const userName = user.name || 'User';
-    const head = `[Note: The following dialogue occurred as an online phone conversation between ${charName} and ${userName}.]`;
-    const foot = `[Note: The following new dialogue takes place offline in real life between ${charName} and ${userName}.]`;
-    const body = String(innerBody || '').trim() || '(empty)';
-    return `${head}\n<phone>\n${body}\n</phone>\n${foot}`;
+    return `<phone>\n${String(innerBody || '').trim()}\n</phone>`;
 }
 
 async function compressPhoneTranscript(transcript) {
@@ -5845,15 +6409,13 @@ async function importPhoneThreadToMainChat({ auto = false, silent = false, force
         return { ok: false, reason: 'no_char' };
     }
     if (boundCharacterKey !== ch.key) loadThread();
-    try { saveMemoryPageForm(); } catch (_) { /* ignore */ }
-
     const btn = /** @type {HTMLButtonElement|null} */ (document.getElementById('pp-memory-import-main'));
     if (btn && !auto) btn.disabled = true;
 
     try {
         const state = getPhoneImportState(ch.key);
         let memory = getPhoneMemorySummary(ch.key);
-        const allMsgs = activeThread.filter(m => m.role === 'user' || m.role === 'char' || m.role === 'voice');
+        const allMsgs = activeThread.filter(m => m.role === 'user' || isReply(m));
         const transcriptAll = formatPhoneThreadPlainTranscript();
         const transcriptNew = formatPhoneTranscriptSince(state.lastMsgTs).trim();
         const hasNewSms = !!transcriptNew;
@@ -5909,7 +6471,7 @@ async function importPhoneThreadToMainChat({ auto = false, silent = false, force
                     return { ok: true, skipped: true, reason: 'same_memory' };
                 }
             }
-            inner = `【Compressed phone memory】\n${memory}`;
+            inner = memory;
             mode = 'memory';
         } else {
             const piece = transcriptNew || (!state.lastMsgTs ? transcriptAll.trim() : '');
@@ -5976,19 +6538,55 @@ async function importPhoneThreadToMainChat({ auto = false, silent = false, force
     }
 }
 
+function syncReplyControls() {
+    const sending = !!activeReply;
+    const button = document.getElementById('pocket-phone-reply');
+    if (!button) return;
+    button.classList.toggle('pp-stop-reply', sending);
+    button.title = sending ? '停止回复' : '发送消息';
+    button.setAttribute('aria-label', button.title);
+    button.querySelector('i').className = sending ? 'fa-solid fa-stop' : 'fa-solid fa-paper-plane';
+}
+
+function finishModelReply(turn) {
+    // A stopped request can finish after its replacement has started.
+    if (activeReply !== turn) return;
+    activeReply = null;
+    syncReplyControls();
+    if (phoneTyping) setTypingIndicator(false);
+    const queued = waitingThread;
+    waitingThread = null;
+    if (queued && queued === activeThread && sameChat() && canAutoReply()) void requestModelReply(true);
+}
+
+function restorePendingUsers(turn) {
+    if (turn.delivered || !turn.pending.length) return;
+    for (const message of turn.pending) message.pending = true;
+    saveSettingsDebounced();
+}
+
+function stopModelReply() {
+    const turn = activeReply;
+    if (!turn) return;
+    idleReply.cancel();
+    turn.controller.abort();
+    restorePendingUsers(turn);
+    finishModelReply(turn);
+}
+
 /**
  * 真正发请求生成一次回复；同一次回复的多条气泡共享 replyGroupId。
  * 流式：第一个完整 </msg> 出现就立刻插入气泡，不等全部写完。
  * @param {string[]} userTexts
- * @param {{ insertAt?: number|null }} [opts]
+ * @param {{ insertAt?: number|null, replaceCount?: number }} [opts]
  */
 async function generateModelReply(userTexts, opts = {}) {
     const users = (userTexts || []).map(t => String(t || '').trim()).filter(Boolean);
     if (!users.length) {
-        toastr?.info?.('请先用「发送气泡」加入至少一条用户消息');
+        toastr?.info?.('请先输入消息');
         return;
     }
-    if (isGenerating) {
+    if (activeReply) {
         toastr?.info?.('正在生成中，请稍候');
         return;
     }
@@ -6000,47 +6598,68 @@ async function generateModelReply(userTexts, opts = {}) {
     }
     if (boundCharacterKey !== ch.key) loadThread();
 
-    let insertAt = Number.isFinite(opts.insertAt) ? Number(opts.insertAt) : null;
-    const addBtn = /** @type {HTMLButtonElement|null} */ (document.getElementById('pocket-phone-add'));
-    const replyBtn = /** @type {HTMLButtonElement|null} */ (document.getElementById('pocket-phone-reply'));
-    isGenerating = true;
-    if (addBtn) addBtn.disabled = true;
-    if (replyBtn) replyBtn.disabled = true;
+    const insertAt = Number.isFinite(opts.insertAt) ? Number(opts.insertAt) : null;
+    const turn = {
+        controller: new AbortController(), pending: [], delivered: false,
+        writeAt: insertAt ?? activeThread.length,
+        replaceCount: opts.replaceCount ?? 0,
+    };
+    const { signal } = turn.controller;
+    activeReply = turn;
+    syncReplyControls();
 
-    clearPendingFlags();
+    const target = activeThread;
+    const isCurrent = () => activeReply === turn && !signal.aborted && target === activeThread && sameChat();
+    let historyEnd = insertAt ?? target.length;
+    for (let left = users.length; historyEnd && left > 0;) {
+        const m = target[--historyEnd];
+        if (m.role === 'user') {
+            if (m.pending) {
+                turn.pending.push(m);
+                m.pending = false;
+            }
+            left--;
+        }
+    }
     const replyGroupId = newReplyGroupId();
-    let writeAt = insertAt == null ? activeThread.length : Math.max(0, insertAt);
-    let firstBubbleShown = false;
-
+    // Freeze the same mapping used by this request, even if packs change mid-stream.
+    const stickers = characterStickerCatalog(ch.key);
     const pushBubbleLive = async (b) => {
         // 第二条起先停顿再出泡，更像真人连发短信
-        if (firstBubbleShown) {
-            // 间隔期间重新亮起「正在输入」，下一条弹出时再关掉
+        if (!isCurrent()) return;
+        if (turn.delivered) {
             setTypingIndicator(true);
-            await waitBubbleGap();
+            let timer;
+            const gap = new Promise(resolve => { timer = setTimeout(resolve, randomBubbleGapMs()); });
+            await waitForReplyStep(gap, signal, () => clearTimeout(timer));
+            if (!isCurrent()) return;
         }
-        firstBubbleShown = true;
-        setTypingIndicator(false);
+        phoneTyping = false;
         const msg = /** @type {PhoneMessage} */ ({
             role: b.role,
             text: b.text,
             ts: Date.now(),
             replyGroupId,
         });
-        const at = writeAt;
-        activeThread.splice(writeAt, 0, msg);
-        writeAt += 1;
+        if (b.role === 'sticker') {
+            msg.text = stickerMeaning(b.text) || '未知表情';
+            msg.stickerUrl = stickers.get(b.text) || '';
+        }
+        const at = turn.writeAt;
+        activeThread.splice(at, turn.replaceCount, msg);
+        turn.replaceCount = 0;
+        turn.delivered = true;
+        turn.writeAt += 1;
         persistThread();
         renderMessages({ animateIdx: at, forceBottom: true });
-        await yieldToPaint();
-        // 不再逐条同步主聊天；离开小手机时整段一轮注入
     };
 
+    let stage = '组装小手机预设';
+    const custom = getSettings().apiMode === 'custom';
+    const source = custom ? '自定义连接' : '酒馆连接';
     try {
-        scrollMessagesToBottom();
         setTypingIndicator(true);
         const userBundle = users.map((t, i) => `${i + 1}. ${t}`).join('\n');
-        const settings = getSettings();
         // 串行出泡：每个完整 </msg> 先画出来再读后续 token（整包到达也会逐条露出）
         const parserSerial = createTagStreamParser(bubble => pushBubbleLive(bubble));
         // API 原生 reasoning_content（DeepSeek/Claude thoughts 等）与预设要求的 <think> 不是一路；
@@ -6050,28 +6669,37 @@ async function generateModelReply(userTexts, opts = {}) {
             apiNativeReasoning = mergeThinkingParts(apiNativeReasoning, delta);
         };
 
-        if (settings.apiMode === 'custom') {
-            // 自定义 API：不经酒馆 PromptManager，仍用本地模板
-            const prompt = buildGenerationPrompt(userBundle);
-            await generateViaCustomApiStream(prompt, delta => parserSerial.push(delta), onReasoning);
+        // Both transports use the same user-editable Chat Completion prompt order.
+        const data = phoneDataForTurn(userBundle, historyEnd, stickers);
+        const messages = await withPhoneTurnData(data, () => assembleMessagesFromPhonePreset(signal));
+        if (!isCurrent()) return;
+        stage = '请求模型回复';
+        let info;
+        const onDelta = delta => parserSerial.push(delta);
+        if (custom) {
+            info = await generateViaCustomApiStream(messages, onDelta, onReasoning, signal);
         } else {
-            // 酒馆模式：quiet 任务 + 当前选用预设的完整提示词链路（含预设里的思维链条目）
-            const quietPrompt = buildPhoneTaskPrompt(userBundle);
             try {
-                await generateViaStStream(quietPrompt, delta => parserSerial.push(delta), onReasoning);
+                info = await sendStMessages(messages, onDelta, onReasoning, signal);
             } catch (streamErr) {
-                console.warn('[st-pocket-phone] ST stream failed, fallback quiet', streamErr);
-                const raw = String(await generateViaSt(quietPrompt) || '');
-                if (raw) await parserSerial.push(raw);
+                // 明确的接口拒绝不再用另一条路径重复提交。仍兼容不支持流式生成的酒馆。
+                if (!isCurrent() || parserSerial.emitted || streamErr instanceof PhoneReplyError) throw streamErr;
+                console.warn('[st-pocket-phone] ST stream failed, fallback quiet', replyFailureReason(streamErr, stage));
+                const raw = await withPhoneTurnData(data, () => retryViaSt(signal));
+                if (!raw) throw streamErr;
+                await parserSerial.push(String(raw));
             }
         }
+        if (!isCurrent()) return;
+        stage = '解析回复';
         await parserSerial.end();
 
+        if (!isCurrent()) return;
         const presetThinking = String(parserSerial.getThinking() || '').trim();
         const thinking = presetThinking || String(apiNativeReasoning || '').trim();
         if (thinking) {
             const first = activeThread.find(m =>
-                m.replyGroupId === replyGroupId && (m.role === 'char' || m.role === 'voice'));
+                m.replyGroupId === replyGroupId && (isReply(m)));
             if (first) {
                 first.thinking = thinking;
                 persistThread();
@@ -6081,51 +6709,46 @@ async function generateModelReply(userTexts, opts = {}) {
             console.info('[st-pocket-phone] ignored native reasoning (no preset think tags in content)');
         }
 
-        if (!activeThread.some(m => m.replyGroupId === replyGroupId && (m.role === 'char' || m.role === 'voice'))) {
-            throw new Error('模型未返回可解析的 <msg> 内容');
+        if (!activeThread.some(m => m.replyGroupId === replyGroupId && (isReply(m)))) {
+            throw emptyReplyError(info?.finishReason, thinking);
         }
         if (insertAt != null) toastr?.success?.('已重 roll 整组回复');
     } catch (err) {
-        console.error('[st-pocket-phone] reply failed', err);
+        if (!isCurrent()) return;
+        const reason = replyFailureReason(err, stage);
+        console.error('[st-pocket-phone] reply failed', source, stage, reason);
+        if (turn.replaceCount) {
+            restorePendingUsers(turn);
+            toastr?.error?.(`${reason}。已保留原回复`, `重 roll 失败 · ${source}`, { timeOut: 8000, escapeHtml: true });
+            return;
+        }
         const failMsg = /** @type {PhoneMessage} */ ({
             role: 'meta',
-            text: `请求回复失败：${err?.message || err}`,
+            text: `请求回复失败（${source}）：${reason}`,
             ts: Date.now(),
         });
-        activeThread.splice(writeAt, 0, failMsg);
+        activeThread.splice(turn.writeAt, 0, failMsg);
         persistThread();
         renderMessages();
         toastr?.error?.('小手机请求回复失败');
     } finally {
-        setTypingIndicator(false);
-        isGenerating = false;
-        if (addBtn) addBtn.disabled = false;
-        if (replyBtn) replyBtn.disabled = false;
+        finishModelReply(turn);
     }
 }
 
-async function requestModelReply() {
-    if (isGenerating) return;
-    const ch = getActiveCharacter();
-    if (!ch) {
-        toastr?.warning?.('请先选择角色并进入对话');
+async function requestModelReply(automatic = false, { includeDraft = true } = {}) {
+    if (activeReply || composing) return;
+    expressionPicker?.close(false);
+    idleReply.cancel();
+    if (!getActiveCharacter() || !sameChat()) {
+        if (!automatic) toastr?.warning?.('请先选择角色并进入对话');
         return;
     }
-    if (boundCharacterKey !== ch.key) loadThread();
-
-    // If textarea has text, treat it as one more pending bubble first
-    const input = /** @type {HTMLTextAreaElement|null} */ (document.getElementById('pocket-phone-input'));
-    const draft = (input?.value || '').trim();
-    if (draft) {
-        activeThread.push({ role: 'user', text: draft, ts: Date.now(), pending: true });
-        if (input) input.value = '';
-        persistThread();
-        renderMessages({ forceBottom: true });
-    }
-
-    const pending = collectPendingUserTexts();
+    if (includeDraft) commitDraft();
+    const pending = collectPendingUserTexts(automatic);
+    if (automatic && !pending.length) return;
     if (!pending.length) {
-        toastr?.info?.('请先用「发送气泡」加入至少一条用户消息');
+        toastr?.info?.('请先输入消息');
         return;
     }
 
@@ -6143,10 +6766,6 @@ function readOutsideApiConnection() {
     const snap = (phoneSessionActive && outsideConnectionSnapshot)
         ? outsideConnectionSnapshot
         : snapshotConnectionSettings();
-
-    if (phoneSessionActive && outsideConnectionSnapshot) {
-        restoreConnectionSettings(outsideConnectionSnapshot);
-    }
 
     const source = String(snap.chat_completion_source || '');
     /** @type {string} */
@@ -6176,79 +6795,129 @@ function readOutsideApiConnection() {
     return { source, url, model, mainApi: ctx.mainApi || '' };
 }
 
-function importCurrentTavernApi({ preferStMode = true } = {}) {
-    const settings = getSettings();
-    // 一键接入 = 跟随外面酒馆连接，不改酒馆任何连接字段
-    if (preferStMode) settings.apiMode = 'st';
+const field = id => document.getElementById(id);
 
-    const { source, url, model, mainApi } = readOutsideApiConnection();
+function showApiTab(tab) {
+    stopVoice();
+    const panel = document.querySelector('#pocket-phone-root [data-view="api"]');
+    for (const btn of panel.querySelectorAll('[data-api-tab]')) {
+        btn.setAttribute('aria-pressed', String(btn.dataset.apiTab === tab));
+    }
+    for (const section of panel.querySelectorAll('[data-api-panel]')) {
+        section.hidden = section.dataset.apiPanel !== tab;
+    }
+    if (tab === 'voice' && !voiceDraft) syncVoicePage();
+    panel.scrollTop = 0;
+}
 
-    // 仅写入小手机扩展设置（自定义模式备用）；ST 模式实际请求仍走酒馆 live 连接
-    settings.apiUrl = url ? String(url) : '';
-    settings.apiModel = model ? String(model) : '';
-    const modeLabel = settings.apiMode === 'st' ? '酒馆当前连接' : '已复制为自定义';
-    const endpointLabel = source === 'custom'
-        ? (url || '（无 URL）')
-        : (url || '官方端点');
-    settings.apiHint = `${modeLabel}：${source || mainApi || 'current'} / ${model || 'default'} @ ${endpointLabel}`;
-    persistSettingsNow();
-    updateExtSettingsHint();
-    updateHeader();
-    syncInlineApiForm();
+// Each model has one visible control. The text field also holds the selection
+// so the same code reads presets, list choices and manually entered IDs.
+function modelOptions(id, models, selected, { empty, manual = true } = {}) {
+    const select = field(id + '-select');
+    const input = field(id);
+    if (!select || !input) return;
+    const options = [...new Set([...models, selected].filter(Boolean))];
+    select.replaceChildren();
+    if (empty !== undefined) select.add(new Option(empty, ''));
+    for (const model of options) select.add(new Option(model, model));
+    if (manual) select.add(new Option('手动填写…', '__manual__'));
+    input.value = selected || '';
+    select.value = input.value;
+    input.parentElement.hidden = true;
+    select.hidden = false;
+}
+
+function bindModelPicker(root, id, onChange) {
+    const select = field(id + '-select');
+    const input = field(id);
+    select.addEventListener('change', () => {
+        if (select.value === '__manual__') {
+            select.hidden = true;
+            input.parentElement.hidden = false;
+            input.focus();
+            input.select();
+            return;
+        }
+        input.value = select.value;
+        onChange?.();
+    });
+    input.addEventListener('change', () => onChange?.());
+    root.querySelector('[data-list="' + id + '"]').addEventListener('click', () => {
+        const value = input.value.trim();
+        if (![...select.options].some(o => o.value === value)) {
+            select.add(new Option(value || '选择模型', value), select.options.length - 1);
+        }
+        select.value = value;
+        input.parentElement.hidden = true;
+        select.hidden = false;
+        select.focus();
+    });
 }
 
 function readApiFormValues() {
-    const modeEl = /** @type {HTMLInputElement|null} */ (document.querySelector('input[name="pp_inline_api_mode"]:checked'));
+    const custom = field('pp-chat-source').value === 'custom';
     return {
-        apiMode: modeEl?.value === 'custom' ? 'custom' : 'st',
-        apiUrl: /** @type {HTMLInputElement} */ (document.getElementById('pp-inline-api-url'))?.value?.trim() || '',
-        apiKey: /** @type {HTMLInputElement} */ (document.getElementById('pp-inline-api-key'))?.value?.trim() || '',
-        apiModel: /** @type {HTMLInputElement} */ (document.getElementById('pp-inline-api-model'))?.value?.trim() || '',
+        apiMode: custom ? 'custom' : 'st',
+        apiUrl: custom ? field('pp-inline-api-url').value.trim() : '',
+        apiKey: custom ? field('pp-inline-api-key').value.trim() : '',
+        apiModel: field('pp-inline-api-model').value.trim(),
     };
 }
 
 function fillModelOptions(models, selected = '') {
-    const uniq = [...new Set((models || []).map(m => String(m || '').trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b));
-    cachedModelOptions = uniq;
-    const select = /** @type {HTMLSelectElement|null} */ (document.getElementById('pp-inline-api-model-select'));
-    const datalist = document.getElementById('pp-inline-api-model-list');
-    if (select) {
-        const cur = selected || select.value || '';
-        select.innerHTML = `<option value="">（从列表选择，或下方手输）</option>${
-            uniq.map(id => `<option value="${escapeHtml(id)}"${id === cur ? ' selected' : ''}>${escapeHtml(id)}</option>`).join('')
-        }`;
-        if (cur && !uniq.includes(cur)) {
-            const opt = document.createElement('option');
-            opt.value = cur;
-            opt.textContent = cur;
-            opt.selected = true;
-            select.appendChild(opt);
-        }
+    const custom = field('pp-chat-source')?.value === 'custom';
+    const current = custom ? '' : readOutsideApiConnection().model;
+    cachedModelOptions = [...new Set(models.filter(Boolean))].sort((a, b) => a.localeCompare(b));
+    modelOptions('pp-inline-api-model', cachedModelOptions.filter(m => m !== current), selected,
+        { empty: custom ? '选择模型' : '跟随酒馆' + (current ? ' · ' + current : '') });
+}
+
+function showChatSource(mode) {
+    const custom = mode === 'custom';
+    const s = getSettings();
+    field('pp-chat-source').value = mode;
+    field('pp-custom-chat').hidden = !custom;
+    const hint = field('pp-inline-hint');
+    hint.hidden = custom;
+    const outside = custom ? null : readOutsideApiConnection();
+    let host = '';
+    try { host = new URL(outside?.url).hostname; } catch { /* official connection */ }
+    hint.textContent = host || outside?.source || outside?.mainApi || '';
+    const model = mode === s.apiMode ? s.apiModel : custom ? s.lastCustomModel : s.lastTavernModel;
+    const models = custom ? [] : (stModelList || []).map(m => m.id);
+    fillModelOptions(models, !custom && model === outside.model ? '' : model || '');
+}
+
+function setChatConnection(s, form) {
+    if (s.apiMode !== form.apiMode) {
+        if (s.apiMode === 'custom') s.lastCustomModel = s.apiModel;
+        else s.lastTavernModel = s.apiModel;
     }
-    if (datalist) {
-        datalist.innerHTML = uniq.map(id => `<option value="${escapeHtml(id)}"></option>`).join('');
+    s.apiMode = form.apiMode;
+    s.apiModel = form.apiModel;
+    if (s.apiMode === 'custom') {
+        s.apiUrl = form.apiUrl;
+        s.apiKey = form.apiKey;
     }
 }
 
-function resolveModelsEndpoint(baseUrl) {
-    const raw = String(baseUrl || '').trim().replace(/\/$/, '');
-    if (!raw) return '';
-    if (/\/models\/?$/.test(raw)) return raw;
-    if (/\/chat\/completions\/?$/.test(raw)) return raw.replace(/\/chat\/completions\/?$/, '/models');
-    if (/\/v1$/.test(raw)) return `${raw}/models`;
-    return `${raw}/v1/models`;
-}
+class ModelListError extends Error {}
 
 async function fetchModelsFromCustomEndpoint(url, key) {
-    const endpoint = resolveModelsEndpoint(url);
-    if (!endpoint) return [];
-    const headers = { Accept: 'application/json' };
-    if (key) headers.Authorization = `Bearer ${key}`;
-    const res = await fetch(endpoint, { method: 'GET', headers });
-    if (!res.ok) throw new Error(`models ${res.status}`);
-    const data = await res.json();
-    const list = Array.isArray(data?.data) ? data.data : (Array.isArray(data) ? data : []);
-    return list.map(m => String(m?.id || m?.name || m || '').trim()).filter(Boolean);
+    if (!url?.trim()) throw new ModelListError('请先填写 API 地址');
+    const res = await fetchCustomApi(url, key, null, AbortSignal.timeout(20000));
+    if (!res.ok) {
+        if (res.status === 401 || res.status === 403) throw new ModelListError(`访问被拒绝（${res.status}），请检查密钥、权限或酒馆登录状态`);
+        if (res.status === 404) throw new ModelListError('找不到模型列表接口（404），请检查 API 地址');
+        throw new ModelListError(`模型列表请求失败（HTTP ${res.status}）`);
+    }
+    const data = await res.json().catch(() => null);
+    // 酒馆 status 在中转报错时也可能返回 HTTP 200 和 error: true。
+    if (data?.error) throw new ModelListError('未取得模型列表，请检查中转地址、密钥和服务状态');
+    const list = Array.isArray(data) ? data : data?.data ?? data?.models;
+    if (!Array.isArray(list)) throw new ModelListError('接口未返回可识别的模型列表，可手动填写模型 ID');
+    return [...new Set(list.map(m => typeof m === 'string' ? m : m?.id || m?.name)
+        .filter(m => typeof m === 'string').map(m => m.trim()).filter(Boolean))];
 }
 
 async function fetchModelsFromTavernStatus() {
@@ -6282,39 +6951,36 @@ async function fetchModelsFromTavernStatus() {
 
 async function refreshPocketModelList({ silent = true } = {}) {
     const form = readApiFormValues();
-    const s = getSettings();
-    const url = form.apiUrl || s.apiUrl || '';
-    const key = form.apiKey || s.apiKey || '';
-    const selected = form.apiModel || s.apiModel || '';
-    /** @type {string[]} */
-    const models = [];
-
-    for (const m of (stModelList || [])) {
-        if (m?.id) models.push(String(m.id));
-    }
-
+    const button = field('pp-refresh-models');
+    const id = ++modelRefreshId;
+    const stillCurrent = () => {
+        const current = readApiFormValues();
+        return id === modelRefreshId && current.apiMode === form.apiMode
+            && current.apiUrl === form.apiUrl && current.apiKey === form.apiKey;
+    };
+    button.disabled = true;
+    button.setAttribute('aria-busy', 'true');
+    button.querySelector('i')?.classList.add('fa-spin');
     try {
-        const fromStatus = await fetchModelsFromTavernStatus();
-        models.push(...fromStatus);
-    } catch (err) {
-        console.warn('[st-pocket-phone] status models failed', err);
-    }
-
-    if (url) {
-        try {
-            const fromCustom = await fetchModelsFromCustomEndpoint(url, key);
-            models.push(...fromCustom);
-        } catch (err) {
-            console.warn('[st-pocket-phone] custom models failed', err);
-            if (!silent) toastr?.warning?.('自定义端点模型列表拉取失败，已尽量用酒馆已有列表');
+        const models = form.apiMode === 'custom'
+            ? await fetchModelsFromCustomEndpoint(form.apiUrl, form.apiKey)
+            : [...(stModelList || []).map(m => m.id), ...await fetchModelsFromTavernStatus()];
+        if (!stillCurrent()) return;
+        if (!models.length) throw new ModelListError('没有可用模型，可手动填写模型 ID');
+        fillModelOptions(models, readApiFormValues().apiModel);
+        if (!silent) toastr?.success?.(`已刷新 ${cachedModelOptions.length} 个模型`);
+    } catch (error) {
+        if (silent || !stillCurrent()) return;
+        const tip = error instanceof ModelListError ? error.message
+            : error?.name === 'TimeoutError' ? '刷新模型列表超时，请稍后重试'
+                : '无法连接模型列表接口，请检查 API 地址和网络';
+        toastr?.warning?.(tip);
+    } finally {
+        if (id === modelRefreshId) {
+            button.disabled = false;
+            button.removeAttribute('aria-busy');
+            button.querySelector('i')?.classList.remove('fa-spin');
         }
-    }
-
-    if (selected) models.push(selected);
-    fillModelOptions(models, selected);
-    if (!silent) {
-        const n = new Set(models.filter(Boolean)).size;
-        toastr?.success?.(n ? `已同步 ${n} 个模型` : '暂无可用模型，可手动输入');
     }
 }
 
@@ -6352,25 +7018,6 @@ function renderProxyPresetSelect(selectedName = '') {
     }`;
 }
 
-/**
- * 拉取外面那串反向代理（ek/小鸡/跑路…）进下拉框，并可直接选用
- */
-async function pullTavernProxyPresets() {
-    const presets = listTavernProxyPresets();
-    if (!presets.length) {
-        toastr?.info?.('酒馆 API 页还没有保存反向代理预设');
-        renderProxyPresetSelect();
-        return;
-    }
-    renderProxyPresetSelect(getSettings().activeProxyPresetName || '');
-    const names = presets.map(p => p.name).join('、');
-    toastr?.success?.(`已拉取 ${presets.length} 个代理：${truncate(names, 80)}`);
-
-    // 若当前有选中项，顺手套用并刷模型
-    const select = /** @type {HTMLSelectElement|null} */ (document.getElementById('pp-proxy-preset-select'));
-    if (select?.value) await applySelectedProxyPreset();
-}
-
 async function applySelectedProxyPreset() {
     const select = /** @type {HTMLSelectElement|null} */ (document.getElementById('pp-proxy-preset-select'));
     const name = String(select?.value || '').trim();
@@ -6383,9 +7030,8 @@ async function applySelectedProxyPreset() {
     }
 
     const s = getSettings();
-    s.apiMode = 'custom';
-    s.apiUrl = preset.url || '';
-    s.apiKey = preset.password || '';
+    setChatConnection(s, { apiMode: 'custom', apiUrl: preset.url || '', apiKey: preset.password || '',
+        apiModel: s.apiMode === 'custom' ? s.apiModel : s.lastCustomModel || '' });
     s.activeProxyPresetName = preset.name;
     s.apiHint = `反向代理「${preset.name}」@ ${preset.url || '（无 URL）'}`;
     // 清掉收藏选中，避免两套选择打架
@@ -6404,7 +7050,7 @@ function renderApiProfileSelect() {
     const s = getSettings();
     const profiles = getApiProfiles();
     const active = String(s.activeApiProfileId || '');
-    select.innerHTML = `<option value="">（无收藏）</option>${
+    select.innerHTML = `<option value="">选择已收藏的连接</option>${
         profiles.map(p => {
             const tip = [p.apiModel, p.apiUrl].filter(Boolean).join(' · ');
             const label = tip ? `${p.name} — ${truncate(tip, 36)}` : p.name;
@@ -6418,42 +7064,26 @@ function renderApiProfileSelect() {
 }
 
 function syncInlineApiForm() {
+    if (!field('pp-chat-source')) return;
     const s = getSettings();
-    const st = /** @type {HTMLInputElement|null} */ (document.querySelector('input[name="pp_inline_api_mode"][value="st"]'));
-    const custom = /** @type {HTMLInputElement|null} */ (document.querySelector('input[name="pp_inline_api_mode"][value="custom"]'));
-    if (st) st.checked = s.apiMode !== 'custom';
-    if (custom) custom.checked = s.apiMode === 'custom';
-    const url = /** @type {HTMLInputElement|null} */ (document.getElementById('pp-inline-api-url'));
-    const key = /** @type {HTMLInputElement|null} */ (document.getElementById('pp-inline-api-key'));
-    const model = /** @type {HTMLInputElement|null} */ (document.getElementById('pp-inline-api-model'));
-    const hint = document.getElementById('pp-inline-hint');
-    if (url) url.value = s.apiUrl || '';
-    if (key) key.value = s.apiKey || '';
-    if (model) model.value = s.apiModel || '';
-    fillModelOptions(
-        [...cachedModelOptions, s.apiModel].filter(Boolean),
-        s.apiModel || '',
-    );
+    field('pp-inline-api-url').value = s.apiUrl || '';
+    field('pp-inline-api-key').value = s.apiKey || '';
+    showChatSource(s.apiMode);
     renderProxyPresetSelect(s.activeProxyPresetName || '');
     renderApiProfileSelect();
-    if (hint) {
-        hint.textContent = s.apiMode === 'st'
-            ? `当前：酒馆聊天 API。${s.apiHint || '一键接入后可直接请求回复。'}`
-            : `当前：自定义 API${s.activeProxyPresetName ? `（代理：${s.activeProxyPresetName}）` : ''}。可改 URL / Key / Model。`;
-    }
 }
 
 function saveInlineApiForm() {
     const s = getSettings();
     const form = readApiFormValues();
-    s.apiMode = form.apiMode;
-    s.apiUrl = form.apiUrl;
-    s.apiKey = form.apiKey;
-    s.apiModel = form.apiModel;
+    if (form.apiMode === 'custom' && (!form.apiUrl || !form.apiModel)) {
+        toastr?.warning?.('请填写聊天地址并选择模型');
+        return false;
+    }
+    if (form.apiMode === 'custom' && form.apiUrl !== s.apiUrl) s.activeProxyPresetName = '';
+    setChatConnection(s, form);
     persistSettingsNow();
-    syncInlineApiForm();
-    updateHeader();
-    updateExtSettingsForm();
+    return true;
 }
 
 function applySelectedApiProfile({ fromSelect = false, quiet = false } = {}) {
@@ -6472,18 +7102,16 @@ function applySelectedApiProfile({ fromSelect = false, quiet = false } = {}) {
         return;
     }
     const s = getSettings();
-    s.apiMode = profile.apiMode === 'custom' ? 'custom' : 'st';
-    s.apiUrl = profile.apiUrl || '';
-    s.apiKey = profile.apiKey || '';
-    s.apiModel = profile.apiModel || '';
+    setChatConnection(s, { apiMode: profile.apiMode === 'custom' ? 'custom' : 'st',
+        apiUrl: profile.apiUrl || '', apiKey: profile.apiKey || '', apiModel: profile.apiModel || '' });
     s.activeApiProfileId = profile.id;
     s.activeProxyPresetName = '';
     s.apiHint = `收藏「${profile.name}」`;
+    persistSettingsNow();
+    syncInlineApiForm();
     if (Array.isArray(profile.models) && profile.models.length) {
         fillModelOptions(profile.models, profile.apiModel || '');
     }
-    persistSettingsNow();
-    syncInlineApiForm();
     updateHeader();
     void refreshPocketModelList({ silent: true });
     if (!quiet) toastr?.success?.(`已切换到收藏「${profile.name}」`);
@@ -6506,7 +7134,7 @@ function saveApiProfileAsNew() {
     const existing = getApiProfiles().find(p => p.name === name);
     if (existing && !window.confirm(`已有同名收藏「${name}」，要覆盖吗？`)) return;
 
-    saveInlineApiForm();
+    if (!saveInlineApiForm()) return;
     const form = readApiFormValues();
     if (existing) {
         existing.apiMode = form.apiMode;
@@ -6592,6 +7220,8 @@ function collectExportPayload() {
             apiUrl: s.apiUrl,
             apiKey: s.apiKey,
             apiModel: s.apiModel,
+            lastCustomModel: s.lastCustomModel,
+            lastTavernModel: s.lastTavernModel,
             apiHint: s.apiHint,
             apiProfiles: s.apiProfiles || [],
             activeApiProfileId: s.activeApiProfileId || '',
@@ -6608,18 +7238,25 @@ function collectExportPayload() {
             avatarDisplayMode: s.avatarDisplayMode || 'none',
             userAvatarDataUrl: s.userAvatarDataUrl || '',
             backgroundLibrary: s.backgroundLibrary || [],
+            stickerPacks: s.stickerPacks,
             activeBackgroundId: s.activeBackgroundId || '',
             threads: s.threads || {},
             threadStore: s.threadStore || {},
             syncMainChat: !!s.syncMainChat,
+            skipExitConfirm: !!s.skipExitConfirm,
+            autoReplyEnabled: s.autoReplyEnabled !== false,
+            autoReplySeconds: idleSeconds(),
             injectMainChatContext: s.injectMainChatContext !== false,
             mainChatInjectCount: s.mainChatInjectCount || 12,
             memorySummaryPrompt: s.memorySummaryPrompt || '',
+            smsHistoryCount: getSmsHistoryCount(),
             memoryTokenLimit: getMemoryTokenLimit(),
             memoryApiMode: s.memoryApiMode === 'custom' ? 'custom' : 'chat',
             memoryApiUrl: s.memoryApiUrl || '',
             memoryApiKey: s.memoryApiKey || '',
             memoryApiModel: s.memoryApiModel || '',
+            voiceConnection: s.voiceConnection,
+            voiceGatewayModels: s.voiceGatewayModels || {},
             activeVoiceProviderId: s.activeVoiceProviderId || 'minimax',
             voiceProviderConfigs: s.voiceProviderConfigs || {},
             voiceCustomProviders: s.voiceCustomProviders || [],
@@ -6663,38 +7300,44 @@ async function onImportFilePicked(e) {
         const parsed = JSON.parse(text);
         const data = parsed?.data && typeof parsed.data === 'object' ? parsed.data : parsed;
         if (!data || typeof data !== 'object') throw new Error('无效备份文件');
-        if (!window.confirm('导入将覆盖当前小手机里的对话、API、头像、背景等用户数据，确定继续？')) return;
+        if (Object.hasOwn(data, 'stickerPacks')) data.stickerPacks = restoreStickerPacks(data.stickerPacks);
+        if (!window.confirm('导入将覆盖当前小手机里的对话、API、头像、背景、表情包等用户数据，确定继续？')) return;
         const s = getSettings();
         const keys = [
-            'apiMode', 'apiUrl', 'apiKey', 'apiModel', 'apiHint',
+            'apiMode', 'apiUrl', 'apiKey', 'apiModel', 'apiHint', 'lastCustomModel', 'lastTavernModel',
             'apiProfiles', 'activeApiProfileId', 'activeProxyPresetName',
             'presetPrompt', 'phonePresetName', 'outsidePresetName', 'phoneSessionBorrowed', 'phonePresets',
             'bubbleColors', 'characterOverrides', 'characterRoster',
             'multilangEnabled', 'avatarDisplayMode', 'userAvatarDataUrl',
-            'backgroundLibrary', 'activeBackgroundId',
-            'threads', 'threadStore', 'syncMainChat', 'injectMainChatContext', 'mainChatInjectCount',
-            'memorySummaryPrompt', 'memoryTokenLimit',
+            'backgroundLibrary', 'activeBackgroundId', 'stickerPacks',
+            'threads', 'threadStore', 'syncMainChat', 'skipExitConfirm', 'autoReplyEnabled', 'autoReplySeconds', 'injectMainChatContext', 'mainChatInjectCount',
+            'memorySummaryPrompt', 'smsHistoryCount', 'memoryTokenLimit',
             'memoryApiMode', 'memoryApiUrl', 'memoryApiKey', 'memoryApiModel',
-            'activeVoiceProviderId', 'voiceProviderConfigs', 'voiceCustomProviders', 'voicePromptOverrides',
+            'voiceConnection', 'voiceGatewayModels', 'activeVoiceProviderId', 'voiceProviderConfigs', 'voiceCustomProviders', 'voicePromptOverrides',
             'phoneFormatPrompt', 'phoneMultilangPrompt', 'phoneStylePrompt',
             'showFab', 'enabled',
         ];
         for (const k of keys) {
             if (Object.prototype.hasOwnProperty.call(data, k)) s[k] = data[k];
         }
+        s.smsHistoryCount = getSmsHistoryCount();
         if (s.memoryApiMode !== 'custom') s.memoryApiMode = 'chat';
         {
             const lim = Number(s.memoryTokenLimit);
             s.memoryTokenLimit = Number.isFinite(lim) && lim >= 500 ? Math.round(lim) : DEFAULT_MEMORY_TOKEN_LIMIT;
         }
+        voiceDraft = null;
+        audioCache = new WeakMap();
         ensureVoiceSettingsShape();
         if (!Array.isArray(s.apiProfiles)) s.apiProfiles = [];
         if (!Array.isArray(s.backgroundLibrary)) s.backgroundLibrary = [];
         if (!s.threads || typeof s.threads !== 'object') s.threads = {};
+        syncPhonePresetEntries({ render: true });
         persistSettingsNow();
         loadThread();
         syncInlineApiForm();
         updateExtSettingsForm();
+        refreshFab();
         applyBubbleColorVars();
         applyChatBackground();
         updateHeader();
@@ -6803,37 +7446,16 @@ async function onBackgroundFilePicked(e) {
 }
 
 
-function updateExtSettingsHint() {
-    const hint = document.getElementById('pocket_phone_api_hint');
-    const s = getSettings();
-    if (hint) {
-        hint.textContent = s.apiMode === 'st'
-            ? `模式：酒馆当前 API。${s.apiHint || ''}`
-            : `模式：自定义 API（${s.apiModel || '未填模型'}）。`;
-    }
-}
-
 function updateExtSettingsForm() {
     const s = getSettings();
     const enabled = /** @type {HTMLInputElement|null} */ (document.getElementById('pocket_phone_enabled'));
     const sync = /** @type {HTMLInputElement|null} */ (document.getElementById('pocket_phone_sync_main'));
-    const injectMain = /** @type {HTMLInputElement|null} */ (document.getElementById('pocket_phone_inject_main'));
     const showFab = /** @type {HTMLInputElement|null} */ (document.getElementById('pocket_phone_show_fab'));
-    const modeSt = /** @type {HTMLInputElement|null} */ (document.getElementById('pocket_phone_api_mode_st'));
-    const modeCustom = /** @type {HTMLInputElement|null} */ (document.getElementById('pocket_phone_api_mode_custom'));
-    const url = /** @type {HTMLInputElement|null} */ (document.getElementById('pocket_phone_api_url'));
-    const key = /** @type {HTMLInputElement|null} */ (document.getElementById('pocket_phone_api_key'));
-    const model = /** @type {HTMLInputElement|null} */ (document.getElementById('pocket_phone_api_model'));
     if (enabled) enabled.checked = !!s.enabled;
     if (sync) sync.checked = !!s.syncMainChat;
-    if (injectMain) injectMain.checked = s.injectMainChatContext !== false;
+    const confirmExit = document.getElementById('pocket_phone_confirm_exit');
+    if (confirmExit) confirmExit.checked = !s.skipExitConfirm;
     if (showFab) showFab.checked = !!s.showFab;
-    if (modeSt) modeSt.checked = s.apiMode !== 'custom';
-    if (modeCustom) modeCustom.checked = s.apiMode === 'custom';
-    if (url) url.value = s.apiUrl || '';
-    if (key) key.value = s.apiKey || '';
-    if (model) model.value = s.apiModel || '';
-    updateExtSettingsHint();
 }
 
 function bindSettingsUi() {
@@ -6847,8 +7469,8 @@ function bindSettingsUi() {
         getSettings().syncMainChat = Boolean(/** @type {HTMLInputElement} */ (e.target).checked);
         saveSettingsDebounced();
     });
-    document.getElementById('pocket_phone_inject_main')?.addEventListener('input', e => {
-        getSettings().injectMainChatContext = Boolean(/** @type {HTMLInputElement} */ (e.target).checked);
+    document.getElementById('pocket_phone_confirm_exit')?.addEventListener('input', e => {
+        getSettings().skipExitConfirm = !e.target.checked;
         persistSettingsNow();
     });
     document.getElementById('pocket_phone_show_fab')?.addEventListener('input', e => {
@@ -6856,29 +7478,8 @@ function bindSettingsUi() {
         saveSettingsDebounced();
         refreshFab();
     });
-    document.querySelectorAll('input[name="pocket_phone_api_mode"]').forEach(el => {
-        el.addEventListener('change', () => {
-            getSettings().apiMode = /** @type {HTMLInputElement} */ (el).value === 'custom' ? 'custom' : 'st';
-            persistSettingsNow();
-            updateExtSettingsHint();
-            updateHeader();
-        });
-    });
-    const bindField = (id, key) => {
-        document.getElementById(id)?.addEventListener('change', e => {
-            getSettings()[key] = /** @type {HTMLInputElement} */ (e.target).value.trim();
-            persistSettingsNow();
-        });
-    };
-    bindField('pocket_phone_api_url', 'apiUrl');
-    bindField('pocket_phone_api_key', 'apiKey');
-    bindField('pocket_phone_api_model', 'apiModel');
-    document.getElementById('pocket_phone_import_st_api')?.addEventListener('click', () => {
-        importCurrentTavernApi({ preferStMode: true });
-        updateExtSettingsForm();
-        toastr?.success?.('已一键接入酒馆正在使用的 API');
-    });
-    document.getElementById('pocket_phone_open_from_settings')?.addEventListener('click', () => openPhone('roster'));
+    document.getElementById('pocket_phone_model_settings')?.addEventListener('click', () => openPhone('api'));
+    document.getElementById('pocket_phone_open_from_settings')?.addEventListener('click', () => openPhone());
 }
 
 /**
@@ -6889,6 +7490,10 @@ function bindSettingsUi() {
 function onChatContextChanged() {
     refreshFab();
     const ch = getActiveCharacter();
+    if (!ch || boundCharacterKey !== ch.key || composerChatId !== getMainChatId()) {
+        idleReply.cancel();
+        stopModelReply();
+    }
     // 切角色过程中 characterId 会短暂清空，不要因此把全屏关掉
     if (!ch) return;
 
@@ -7134,7 +7739,7 @@ jQuery(async () => {
     setTimeout(() => healBgTabsDomCorruption(), 2500);
 
     getSettings();
-    registerPhoneLanguageMacros();
+    registerPhoneMacros();
     await ensureDefaultPreset();
     try {
         const settingsHtml = await $.get(`${EXTENSION_FOLDER}/settings.html`);

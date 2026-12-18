@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="132" height="80" viewBox="0 0 132 80" fill="none" stroke="#1c1d20" stroke-linecap="round" stroke-linejoin="round">
+  <filter id="pencil" color-interpolation-filters="sRGB">
+    <feTurbulence type="fractalNoise" baseFrequency=".23" numOctaves="3" seed="4" result="grain"/>
+    <feDisplacementMap in="SourceGraphic" in2="grain" scale="1.95" xChannelSelector="R" yChannelSelector="G"/>
+  </filter>
+  <!-- The four corners stay at pen scale while CSS stretches the sides. -->
+  <g filter="url(#pencil)">
+    <path stroke-width="1.85" d="M18 1.7Q68 .7 113 1.8C124 1.9 130.4 7.4 130.4 18Q131 40 130.2 62C129.9 72 124 78.4 113 78.3Q67 79 18 78.3C14 78.1 12.4 77.5 10 76.6Q6.7 78.4 1.2 78.4Q5 74.6 4.4 71.6C2.7 69 1.7 66.6 1.6 62Q.8 41 1.7 18C1.8 8.2 7.3 1.8 18 1.7Z"/>
+    <path stroke-width=".9" d="M5.1 12.7Q6.5 6.7 13.7 4.6M127.1 67.5Q125.4 73.4 119.4 75"/>
+    <path stroke-width=".75" opacity=".48" d="M3 36Q.5 2 20 3L53 2M130 29L129 61Q129 78 110 77L90 76.5"/>
+  </g>
+</svg>

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="78" viewBox="0 0 96 78" fill="none" stroke="#513d30" stroke-linecap="round" stroke-linejoin="round">
+  <filter id="dry">
+    <feTurbulence type="fractalNoise" baseFrequency=".28 .21" numOctaves="3" seed="16" result="tooth"/>
+    <feDisplacementMap in="SourceGraphic" in2="tooth" scale="1.8" xChannelSelector="R" yChannelSelector="G"/>
+  </filter>
+  <!-- Sixteen-pixel corners with repeating middle sections that meet at the slice lines. -->
+  <path filter="url(#dry)" stroke-width="1.7" stroke-dasharray="13 4.4 8 3 24 3.5 2 3 19 4.2 3 2.7 8 3.8 16 4.2 32 3.5" d="M16 2Q32 1.5 49 2Q68 2.5 80 2Q94 2 94 16Q94.6 34 94 43T94 62Q94 76 80 76Q66 75.3 52 76T16 76Q12 76 9 74.7L2 76Q4 71 3.5 69Q2 66 2 62Q1.6 51 2 39T2 16Q2 2 16 2Z"/>
+</svg>

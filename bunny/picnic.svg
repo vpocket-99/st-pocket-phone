@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="300" height="302" viewBox="0 0 300 302" stroke-linecap="round">
+  <defs>
+    <g id="cherries">
+      <path d="M-6 6Q0 1 2-9Q6-5 7 5" stroke="#9c9563" stroke-width="1.7" fill="none"/>
+      <path d="M2-9Q-4-14-10-9Q-7-4 2-9Z" fill="#aeba76"/>
+      <path d="M-7 2C-14 1-14 14-7 13C0 12 0 1-7 2ZM7 0C-1 0 0 12 7 11C14 11 14 0 7 0Z" fill="#fc9980" stroke="#c27959" stroke-width="1.25" stroke-dasharray="9 2 11 2.3 7"/>
+    </g>
+    <path id="star" d="M0-9Q3-3 8-3L5 2 6 7 0 5-6 8-5 2-8-3Q-2-3 0-9Z" stroke="#b99a60" stroke-dasharray="12 2 16" stroke-width="1.4" stroke-linejoin="round" fill="#ffda82"/>
+  </defs>
+  <use href="#cherries" transform="translate(42 52) rotate(-18)"/>
+  <use href="#cherries" transform="translate(198 204) rotate(18) scale(.88)"/>
+  <use href="#star" transform="translate(236 68) rotate(12)"/>
+  <use href="#star" transform="translate(84 218) rotate(-18) scale(.87)"/>
+  <path d="M147 63h1M28 179h1M267 234h1M178 291h1" stroke="#aeba76" stroke-width="5"/>
+  <path d="M103 130h1M29 271h1M259 142h1M184 91h1" stroke="#f5ac8c" stroke-width="4"/>
+</svg>

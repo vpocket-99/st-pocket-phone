@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 390 710" preserveAspectRatio="none">
+  <defs>
+    <linearGradient id="haze" x2="0" y2="1">
+      <stop stop-color="#fff" stop-opacity=".16"/>
+      <stop offset="1" stop-color="white" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="mist" x="-20%" y="-25%" width="140%" height="150%">
+      <feGaussianBlur stdDeviation="3"/>
+    </filter>
+    <path id="bank" fill="url(#haze)" d="M-50 111V51Q-36 23-11 32Q8 6 34 15Q63 19 67 45Q86 39 93 59Q116 54 121 75Q149 74 152 111Z"/>
+  </defs>
+  <g filter="url(#mist)">
+    <use href="#bank" transform="translate(396 62) scale(-.6 .72)" opacity=".62"/>
+    <use href="#bank" transform="translate(-10 195) scale(.94 .89)" opacity=".83"/>
+    <use href="#bank" transform="translate(402 437) scale(-1.13 1.24)"/>
+    <use href="#bank" transform="translate(0 560) scale(1.33 1.25)"/>
+    <use href="#bank" transform="translate(387 620) scale(-.82 .94)" opacity=".63"/>
+  </g>
+</svg>

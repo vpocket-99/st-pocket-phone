@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192" width="192" height="192">
+  <!-- Uneven, translucent ribbons. Both edges of each stripe meet in the next repeat. -->
+  <!-- Soften across each stripe only, so the repeating ends stay seamless. -->
+  <filter id="feather"><feGaussianBlur stdDeviation="1.12 0"/></filter>
+  <g id="ribbons" filter="url(#feather)">
+    <path opacity=".86" d="M10 0C11 36 8 67 9 87S11 156 10 192H34C36 146 31 95 33 68S34 17 34 0Z"/>
+    <path opacity=".51" d="M58 0C56 27 59 40 58 60S59 155 58 192H81Q82 149 81 136T82 58L81 0Z"/>
+    <path opacity=".82" d="M106 0Q105 47 107 87T106 192H131C128 153 132 96 130 63S131 22 131 0Z"/>
+    <path opacity=".46" d="M154 0C156 35 153 78 155 110S154 176 154 192H177C175 168 180 140 178 91S177 34 177 0Z"/>
+  </g>
+  <use href="#ribbons" transform="rotate(90 96 96)"/>
+</svg>

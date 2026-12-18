@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <filter id="wash"><feGaussianBlur stdDeviation=".65"/></filter>
+  <g filter="url(#wash)">
+    <path fill="#b3b491" d="M12 19Q22 18 28 11Q31 22 16 22Q25 21 29 29Q20 32 12 19"/>
+    <path fill="#f6d9a3" stroke="#dfb786" stroke-width=".9" d="M8 8C6-1 21-1 19 8C28 5 30 18 21 18C27 26 14 31 12 22C6 29-3 19 5 16C-3 11 3 5 8 8Z"/>
+    <circle cx="13" cy="14" r="4" fill="#fff8e7"/>
+  </g>
+</svg>

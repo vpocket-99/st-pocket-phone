@@ -28,3 +28,6 @@ Thumbs.db
 
 # 依赖（本扩展无打包构建）
 node_modules/
+
+.local-backup/
+.dev/

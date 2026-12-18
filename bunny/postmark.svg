@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 124 72" stroke="#995e38" fill="none" stroke-linejoin="round" stroke-linecap="round">
+  <filter id="worn" color-interpolation-filters="sRGB">
+    <feTurbulence baseFrequency=".27" numOctaves="3" seed="42" result="grain"/>
+    <feDisplacementMap in="SourceGraphic" in2="grain" scale="2.3" xChannelSelector="R" yChannelSelector="G"/>
+  </filter>
+  <g filter="url(#worn)">
+    <g stroke-dasharray="14 2 23 4 6 3 42 3 4 2" stroke-width="2.4">
+      <path d="M58 18C79 29 96 4 120 17M57 27C84 38 97 14 121 26M58 35C80 48 98 22 121 35M60 44C83 56 98 31 120 43"/>
+      <circle cx="36" cy="36" r="32"/>
+      <circle cx="36" cy="36" r="27" stroke-width="1.7"/>
+    </g>
+    <g stroke-width="2">
+      <path d="m18 29-3-6 3-2m-1 5 2-2m3-6c-3 1 0 8 3 6s0-8-3-6zm8 4-2-7q5-2 3 2l-2 2 5 2m5-7 1 4 3-3m-3 3-1 3m9-3c-3-2-7 4-4 6s7-4 4-6zm4 3-3 3q-2 4 2 4l4-3"/>
+      <path fill="#a66c42" fill-rule="evenodd" d="M32 31C32 24 42 24 41 32C48 30 50 39 44 40C48 47 39 50 36 44C32 50 24 45 28 40C20 37 25 28 32 31ZM33 37a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0-7 0Z"/>
+      <path d="M16 36q-1 11 11 16m18 0q10-6 11-15m-33 16q13 10 27-1" stroke-dasharray="9 3 22 3 4 3"/>
+    </g>
+  </g>
+</svg>
