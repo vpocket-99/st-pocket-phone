@@ -79,8 +79,10 @@
 
 #pocket-phone-fab {
     --pp-fab-size: 52px;
-    --pp-x-range: max(0px, 100% - var(--pp-fab-size));
-    --pp-y-range: max(0px, 100% - var(--pp-fab-size));
+    /* Tavern fixes body on phones. Its transformed html can be zero pixels high,
+       so percentage-based top offsets collapse even while the viewport is full. */
+    --pp-x-range: max(0px, 100vw - var(--pp-fab-size));
+    --pp-y-range: max(0px, 100vh - var(--pp-fab-size));
     position: fixed;
     /* Only the initial position leaves room for the composer. */
     left: max(0px, var(--pp-x-range) - max(12px, env(safe-area-inset-right)));
@@ -104,6 +106,12 @@
     transition: none;
 }
 
+@supports (height: 100dvh) {
+    #pocket-phone-fab {
+        --pp-x-range: max(0px, 100dvw - var(--pp-fab-size));
+        --pp-y-range: max(0px, 100dvh - var(--pp-fab-size));
+    }
+}
 #pocket-phone-fab.pp-positioned {
     left: calc(var(--pp-x-range) * var(--pp-fab-x));
     top: calc(var(--pp-y-range) * var(--pp-fab-y));
@@ -327,6 +335,14 @@ body.pocket-phone-open #pocket-phone-fab { display: none !important; }
     background: linear-gradient(90deg, #fff5f9 0%, #f3fffb 100%);
     border-bottom: 1px solid var(--pp-border);
     flex-shrink: 0;
+}
+#pocket-phone-root[data-screen="sms"] .pocket-phone-topbar {
+    grid-template-columns: 44px minmax(0, 1fr) repeat(2, 44px);
+    gap: clamp(4px, 1.7cqw, 10px);
+}
+@container pp-viewport (max-width: 380px) {
+    #pocket-phone-root[data-screen="sms"] .pocket-phone-top-meta { gap: 6px; }
+    #pocket-phone-root.pp-stationery[data-screen="sms"] .pocket-phone-top-meta::after { display: none; }
 }
 #pocket-phone-root .pp-toolbar-btn, #pocket-phone-root .pp-app {
     display: grid;
@@ -753,6 +769,23 @@ body.pocket-phone-open #pocket-phone-fab { display: none !important; }
     max-width: 92%;
 }
 
+#pocket-phone-root .pp-role-meta [data-dismiss-error] {
+    display: inline-grid;
+    place-items: center;
+    vertical-align: middle;
+    color: inherit;
+    background: transparent;
+    font: inherit;
+    font-size: 20px;
+    line-height: 1;
+    padding: 0;
+    margin-left: 4px;
+    width: 34px;
+    height: 34px;
+    border: 0;
+    cursor: pointer;
+}
+
 /* —— LINE / 微信风格底栏 —— */
 .pocket-phone-composer {
     display: flex;
@@ -976,7 +1009,20 @@ body.pocket-phone-open #pocket-phone-fab { display: none !important; }
 #pp-sticker-packs:empty { display: none; }
 #pp-sticker-packs { display: grid; gap: 10px; font-size: var(--pp-fs-sm); color: var(--pp-muted); }
 .pp-character-stickers { margin-block: 18px; }
-.pp-character-stickers h3 small { font-size: inherit; font-weight: 400; margin-left: 6px; color: inherit; }
+#pocket-phone-root .pp-character-stickers .pp-settings-row { cursor: default; padding-block: 8px; }
+.pp-character-stickers .pp-settings-row small { display: block; margin-top: 3px; }
+.pp-sticker-heading { display: flex; align-items: center; padding-right: 14px; }
+#pocket-phone-root .pp-sticker-heading .pp-settings-row { flex: 1; flex-wrap: wrap; gap: 6px; }
+.pp-sticker-switches { display: flex; flex: none; gap: 16px; padding-block: 4px; }
+#pocket-phone-root .pp-sticker-switches label {
+    display: grid;
+    justify-items: center;
+    gap: 4px;
+    font-size: var(--pp-fs-sm);
+    color: var(--pp-text);
+    margin: 0;
+    cursor: pointer;
+}
 :is(.pp-sticker-heading,.pp-character-stickers) .pp-settings-row > span { overflow-wrap: anywhere; flex-shrink: 1; }
 :is(.pp-sticker-heading,.pp-character-stickers) .pp-settings-row small { flex-shrink: 0; color: var(--pp-muted); }
 .pp-sticker-heading [aria-expanded="true"] i { transform: rotate(90deg); }
@@ -2646,6 +2692,7 @@ body.pocket-phone-open .select2-dropdown,
     display: flex;
     align-items: stretch;
     gap: 4px;
+    padding-inline-start: 12px;
     border: 1px solid #ececf0;
     border-radius: 14px;
     background: #fafafa;
@@ -2663,7 +2710,7 @@ body.pocket-phone-open .select2-dropdown,
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 10px 12px;
+    padding: 12px 6px;
     border: none;
     background: transparent;
     text-align: left;
@@ -2672,9 +2719,24 @@ body.pocket-phone-open .select2-dropdown,
     font: inherit;
 }
 
+.pp-roster-portrait, .pp-roster-item > .pp-roster-avatar-empty {
+    align-self: flex-start;
+    margin-top: 13px;
+    flex: none;
+}
+#pocket-phone-root .pp-roster-portrait {
+    display: block;
+    border: 0;
+    padding: 0;
+    background: none;
+    border-radius: 50%;
+    box-shadow: none;
+    cursor: zoom-in;
+}
 .pp-roster-avatar {
-    width: 44px;
-    height: 44px;
+    display: block;
+    width: clamp(44px, 13cqw, 58px);
+    height: clamp(44px, 13cqw, 58px);
     border-radius: 50%;
     object-fit: cover;
     flex-shrink: 0;
@@ -2687,6 +2749,7 @@ body.pocket-phone-open .select2-dropdown,
 }
 
 .pp-roster-meta {
+    display: block;
     min-width: 0;
     flex: 1;
 }
@@ -2695,9 +2758,22 @@ body.pocket-phone-open .select2-dropdown,
     font-weight: 600;
     font-size: var(--pp-fs-base);
     color: #222;
+}
+.pp-roster-name, .pp-line-recents .pp-roster-meta strong {
+    display: flex;
+    align-items: baseline;
+    white-space: nowrap;
+}
+.pp-roster-title, .pp-roster-remark > span {
     overflow: hidden;
     text-overflow: ellipsis;
-    white-space: nowrap;
+}
+.pp-roster-remark {
+    display: flex;
+    flex: none;
+    max-width: 55%;
+    font-size: .92em;
+    font-weight: 500;
 }
 
 .pp-roster-pin-icon {
@@ -2706,13 +2782,8 @@ body.pocket-phone-open .select2-dropdown,
     margin-right: 4px;
 }
 
-.pp-roster-sub {
-    font-size: var(--pp-fs-sm);
-    color: #999;
-    margin-top: 1px;
-}
-
 .pp-roster-preview {
+    display: block;
     font-size: var(--pp-fs-sm);
     color: #777;
     margin-top: 3px;
@@ -2720,6 +2791,60 @@ body.pocket-phone-open .select2-dropdown,
     text-overflow: ellipsis;
     white-space: nowrap;
 }
+
+.pp-roster-notes {
+    margin-top: 5px;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    white-space: normal;
+    font-size: var(--pp-fs-sm);
+    line-height: 1.45;
+    color: var(--pp-muted);
+}
+.pp-roster-notes i { font-size: .78em; margin-inline-end: 5px; opacity: .78; }
+.pp-roster-tags {
+    display: flex;
+    gap: 4px;
+    margin-top: 6px;
+    overflow: hidden;
+    font-size: clamp(10px, calc(var(--pp-fs-base) * .72), 13px);
+    line-height: 1.45;
+    color: var(--pp-muted);
+}
+.pp-roster-tags > span {
+    flex: none;
+    max-width: 100%;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    padding: 1px 7px;
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--pp-muted) 9%, transparent);
+}
+.pp-roster-meta .pp-roster-tags { flex-wrap: wrap; max-height: calc(1.45em + 2px); }
+#pocket-phone-root .pp-modal-panel:has(.pp-roster-detail) {
+    width: min(92%, 520px);
+    overflow-wrap: anywhere;
+    display: flex;
+    flex-direction: column;
+}
+.pp-modal-body:has(.pp-roster-detail) { overflow-y: auto; }
+.pp-modal-body:has(.pp-roster-detail) + .pp-modal-actions { grid-template-columns: 1fr; }
+.pp-modal-body:has(.pp-roster-detail) + .pp-modal-actions [data-modal-close] { display: none; }
+.pp-roster-detail img {
+    display: block;
+    cursor: zoom-out;
+    width: 100%;
+    max-height: 57cqh;
+    object-fit: contain;
+    border-radius: 10px;
+}
+.pp-roster-detail .pp-roster-notes { display: block; white-space: pre-line; margin-top: 12px; }
+.pp-roster-detail .pp-roster-tags { flex-wrap: wrap; }
+.pp-roster-detail .pp-roster-tags > span { white-space: normal; overflow-wrap: anywhere; }
 
 .pp-roster-actions {
     display: flex;
@@ -2923,11 +3048,12 @@ body.pocket-phone-open #completion_prompt_manager_popup.openDrawer:not(.pp-st-pr
 }
 .pp-sent-quote span { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .pocket-phone-messages { overflow-x: hidden; }
-.pocket-phone-bubble[data-role]:not([data-role="user"]) {
+.pocket-phone-bubble[data-role] {
     touch-action: pan-y pinch-zoom;
     -webkit-touch-callout: none;
     transition: translate .16s ease-out, box-shadow .15s;
 }
+.pocket-phone-bubble[data-role].pp-holding { opacity: .78; }
 .pocket-phone-bubble[data-role].pp-dragging {
     translate: var(--pp-drag-x) 0;
     transition: none;
@@ -2938,7 +3064,7 @@ body.pocket-phone-open #completion_prompt_manager_popup.openDrawer:not(.pp-st-pr
 }
 .pp-bubble-menu button:disabled { opacity: .45; cursor: default; }
 @media (prefers-reduced-motion: reduce) {
-    .pocket-phone-bubble[data-role]:not([data-role="user"]) { transition: none; }
+    .pocket-phone-bubble[data-role] { transition: none; }
 }
 .pp-idle-settings { padding: 12px 15px; }
 #pocket-phone-root .pp-idle-settings label {
@@ -3134,6 +3260,22 @@ body.pocket-phone-open #completion_prompt_manager_popup.openDrawer:not(.pp-st-pr
 }
 #pocket-phone-root .pp-api-card :is(input,select,textarea):focus { outline: 2px solid #b3e3d1; }
 #pocket-phone-root .pp-api-card input::placeholder { color: #7c8984; }
+#pocket-phone-root .pp-api-card .pp-backup-option {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-height: 42px;
+    cursor: pointer;
+}
+#pocket-phone-root .pp-api-card #pp-backup-keys {
+    appearance: auto;
+    width: 19px;
+    height: 19px;
+    min-height: 0;
+    margin: 0;
+    padding: 0;
+    accent-color: var(--pp-accent, #129364);
+}
 #pocket-phone-root .pp-api-card .pp-help { color: #61736c; font-size: var(--pp-fs-sm); overflow-wrap: anywhere; }
 #pocket-phone-root .pp-api-card .pp-primary-btn { color: white; background: #129364; }
 #pocket-phone-root .pp-api-card :is(.pp-primary-btn,.pp-secondary-btn) { min-height: 42px; padding: 10px 7px; margin: 14px 0 0; }
@@ -3170,7 +3312,7 @@ body.pocket-phone-open #completion_prompt_manager_popup.openDrawer:not(.pp-st-pr
     transform: rotate(45deg);
 }
 .pp-api-card[open] summary { margin-bottom: 10px; }
-.pp-api-card[open] summary::after { transform: rotate(225deg); }
+.pp-api-card[open] summary::after, #pp-voice-advanced[open] summary::after { transform: rotate(225deg); }
 .pp-image-soon { display: grid; justify-items: center; gap: 6px; padding: 44px 16px; text-align: center; }
 .pp-image-soon i { color: #278767; font-size: 30px; padding: 20px; border-radius: 24px; background: #ebf7f1; margin-bottom: 10px; }
 
@@ -3298,7 +3440,8 @@ body.pocket-phone-open #completion_prompt_manager_popup.openDrawer:not(.pp-st-pr
     --pp-bubble-paper: #eee;
     --pp-user-bubble: rgb(255 255 255 / 72%);
     --pp-char-bubble: var(--pp-user-bubble);
-    background-color: var(--pp-bubble-paper);
+    background: transparent var(--pp-chat-bg-image) center / cover no-repeat;
+    mask-image: none;
 }
 /* Nine-slice ink contours keep corners intact for everything from a single emoji to a long transcript. */
 #pocket-phone-root[data-theme="ink"] .pocket-phone-bubble:not(.pp-role-meta)::before {
@@ -5211,7 +5354,7 @@ body.pocket-phone-open #completion_prompt_manager_popup.openDrawer:not(.pp-st-pr
     :is(label,button:not(:where(.pp-primary-btn)),strong,summary,summary i,.pp-idle-delay,.pp-voice-note,.pp-voice-field small,.pp-token-slider-val) { color: var(--pp-text); }
 #pocket-phone-root[data-theme="mono"] :is(.pp-settings-wrap h3,.pp-settings-group small,.pp-settings-group .fa-chevron-right,
     .pp-voice-note,.pp-voice-search i,.pp-saved-id,.pp-roster-preview,.pp-roster-act,.pp-help,.pp-api-heading button,.pp-manual-model button,
-    .pp-voice-edit::after,.pp-roster-pin-icon,.pp-token-slider-val,.pp-saved-id b,.pp-persona-item em,.pp-roster-sub) { color: var(--pp-muted); }
+    .pp-voice-edit::after,.pp-roster-pin-icon,.pp-token-slider-val,.pp-saved-id b,.pp-persona-item em) { color: var(--pp-muted); }
 #pocket-phone-root[data-theme="mono"] :is(.pp-settings-group i[class*="pp-tint-"],.pp-image-soon i,.pp-voice-edit,.pp-voice-badge) {
     color: #414141;
     background: #0001;
@@ -5344,7 +5487,7 @@ body.pocket-phone-open #completion_prompt_manager_popup.openDrawer:not(.pp-st-pr
 
 /* LINE 晴空 */
 #pocket-phone-root :is(.pp-line-home,.pp-line-profile,.pp-line-dock,.pp-line-menu,.pp-line-chats,
-    .pp-line-bg,.pp-line-send,.pp-line-back) { display: none; }
+    .pp-line-send,.pp-line-back) { display: none; }
 .pp-float-art[data-theme="line"] { --pp-orb: #06c755; }
 #pocket-phone-root[data-theme="line"], #pocket-phone-root [data-style="line"] {
     --line-sky: #92abd2;
@@ -5384,7 +5527,7 @@ body.pocket-phone-open #completion_prompt_manager_popup.openDrawer:not(.pp-st-pr
     color-scheme: light;
 }
 #pocket-phone-root[data-theme="line"] :is(.pp-line-home,.pp-line-dock) button,
-#pocket-phone-root[data-theme="line"] .pp-line-bg {
+#pocket-phone-root[data-theme="line"] .pp-photo-attach {
     box-sizing: border-box;
     min-width: 0;
     padding: 0;
@@ -5418,8 +5561,10 @@ body.pocket-phone-open #completion_prompt_manager_popup.openDrawer:not(.pp-st-pr
 #pocket-phone-root[data-theme="line"][data-screen="sms"] .pp-line-back { display: flex; }
 #pocket-phone-root[data-theme="line"][data-screen="sms"] .pocket-phone-topbar {
     background: var(--line-sky);
-    grid-template-columns: 40px minmax(0,1fr) repeat(3,44px);
+    --line-action: clamp(36px, 11.2cqw, 44px);
+    grid-template-columns: var(--line-action) minmax(0,1fr) repeat(4,var(--line-action));
 }
+#pocket-phone-root[data-theme="line"][data-screen="sms"] .pp-toolbar-btn { width: var(--line-action); }
 #pocket-phone-root[data-theme="line"][data-screen="sms"] #pp-contact-open {
     justify-self: start;
     gap: 7px;
@@ -5555,20 +5700,28 @@ body.pocket-phone-open #completion_prompt_manager_popup.openDrawer:not(.pp-st-pr
 }
 .pp-line-heading small { color: var(--pp-muted); font-size: .84em; font-weight: 400; }
 .pp-line-heading svg { margin-left: auto; width: 18px; color: var(--pp-muted); }
-#pocket-phone-root[data-theme="line"] .pp-line-recents button {
-    display: grid;
-    align-items: center;
-    grid-template-columns: auto minmax(0,1fr) auto;
+.pp-line-recent {
+    display: flex;
     gap: 12px;
-    width: 100%;
+    align-items: flex-start;
+}
+#pocket-phone-root[data-theme="line"] .pp-line-recents .pp-roster-portrait,
+.pp-line-recent > .pp-roster-avatar-empty { margin-top: 10px; }
+#pocket-phone-root[data-theme="line"] .pp-line-recents [data-roster-open] {
+    display: grid;
+    min-width: 0;
+    align-items: start;
+    grid-template-columns: minmax(0,1fr) auto;
+    gap: 12px;
+    flex: 1;
     padding: 10px 0;
     text-align: left;
 }
 .pp-line-recents img { object-fit: cover; width: 50px; height: 50px; border-radius: 50%; }
 .pp-line-recents strong { font-weight: 600; }
 .pp-line-recents :is(small,p) { color: var(--pp-muted); font-size: var(--pp-fs-sm); margin-top: 3px; opacity: 1; }
-.pp-line-recents span:last-child { color: var(--pp-muted); font-size: 12px; min-height: 40px; text-align: right; }
-.pp-line-recents i { display: block; margin-top: 7px; font-size: 11px; color: #6194c9; }
+.pp-line-when { color: var(--pp-muted); font-size: 12px; min-height: 40px; text-align: right; }
+.pp-line-when i { display: block; margin-top: 7px; font-size: 11px; color: #6194c9; }
 #pocket-phone-root[data-theme="line"] .pp-line-home.is-searching :is(.pp-line-services,.pp-line-park) { display: none; }
 #pocket-phone-root[data-theme="line"] .pp-line-dock {
     order: 1;
@@ -5731,7 +5884,7 @@ body.pocket-phone-open #completion_prompt_manager_popup.openDrawer:not(.pp-st-pr
     box-shadow: none;
     font-size: var(--pp-fs-base);
 }
-#pocket-phone-root[data-theme="line"] :is(.pp-composer-btn:not(.pp-stop-reply),.pp-line-bg) {
+#pocket-phone-root[data-theme="line"] :is(.pp-composer-btn:not(.pp-stop-reply),.pp-photo-attach) {
     width: 42px;
     height: 40px;
     display: grid;
@@ -5740,7 +5893,7 @@ body.pocket-phone-open #completion_prompt_manager_popup.openDrawer:not(.pp-st-pr
     background: transparent;
     border: 0;
 }
-#pocket-phone-root[data-theme="line"] .pp-line-bg { margin-right: 4px; }
+#pocket-phone-root[data-theme="line"] .pp-photo-attach { margin-right: 4px; }
 #pocket-phone-root[data-theme="line"] .pocket-phone-composer svg { width: 24px; height: 24px; }
 #pocket-phone-root[data-theme="line"] .pp-composer-more svg { width: 28px; height: 28px; stroke-width: 1.5px; }
 #pocket-phone-root[data-theme="line"] .pp-composer-send:not(.pp-stop-reply) i { display: none; }
@@ -5797,11 +5950,15 @@ body.pocket-phone-open #completion_prompt_manager_popup.openDrawer:not(.pp-st-pr
 #pocket-phone-root[data-theme="line"] :is(#pp-auto-enabled,#pp-show-avatars,.pp-sticker-enabled):checked { background: var(--line-accent); }
 #pocket-phone-root[data-theme="line"] .pocket-phone-panel[data-view="roster"] { padding-inline: var(--line-gutter); background: white; }
 #pocket-phone-root[data-theme="line"] .pp-roster-list { gap: 0; margin: 0; }
-#pocket-phone-root[data-theme="line"] .pp-roster-item { border: none; border-radius: 0; }
-#pocket-phone-root[data-theme="line"] .pp-roster-main { padding: 13px 0; gap: 12px; }
+#pocket-phone-root[data-theme="line"] .pp-roster-item { border: none; border-radius: 0; padding: 0; gap: 10px; }
+#pocket-phone-root[data-theme="line"] .pp-roster-main { padding: 13px 0; }
 #pocket-phone-root[data-theme="line"] .pp-roster-avatar { width: 50px; height: 50px; border: none; }
 #pocket-phone-root[data-theme="line"] .pp-roster-actions { flex-direction: row; padding: 0; align-items: center; }
 #pocket-phone-root[data-theme="line"] .pp-roster-act { width: clamp(30px,9cqw,40px); height: 42px; }
+@container pp-viewport (max-width: 450px) {
+    #pocket-phone-root[data-theme="line"] .pp-roster-actions { flex-direction: column; gap: 0; }
+    #pocket-phone-root[data-theme="line"] .pp-roster-act { height: 32px; }
+}
 #pocket-phone-root[data-theme="line"] .pp-roster-pin-icon { color: #6297ce; }
 #pocket-phone-root[data-theme="line"] .pp-roster-avatar-empty {
     background: radial-gradient(circle at 50% 39%,white 18%,transparent 19%),
@@ -5823,3 +5980,40 @@ body.pocket-phone-open #completion_prompt_manager_popup.openDrawer:not(.pp-st-pr
     :is(.pp-bubble-original,.pp-bubble-i18n,.pp-i18n-toggle,.pp-media-translation,.pp-wave,.pp-voice-line button) {
     color: inherit;
 }
+
+/* Photo attachment and local preview */
+#pocket-phone-root .pp-photo-attach {
+    display: grid;
+    place-items: center;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+    color: var(--pp-text, #363d45);
+    width: 32px;
+    height: 40px;
+    flex-shrink: 0;
+    cursor: pointer;
+}
+#pocket-phone-root .pp-photo-attach svg { width: 23px; height: 23px; }
+#pocket-phone-root .pp-user-photo {
+    display: block;
+    width: min(46vw, 220px);
+    max-width: 100%;
+    max-height: 285px;
+    object-fit: contain;
+    margin: auto;
+    border-radius: 12px;
+    -webkit-touch-callout: none;
+    user-select: none;
+    cursor: zoom-in;
+}
+#pocket-phone-root #pp-modal-body .pp-user-photo {
+    width: auto;
+    max-height: 48dvh;
+    cursor: default;
+}
+#pocket-phone-root #pp-voice-advanced { margin: 6px 0; }
+#pocket-phone-root #pp-voice-advanced summary { font-size: .92em; cursor: pointer; }
+#pocket-phone-root #pp-voice-switch-site { margin: 8px 0; }
+#pocket-phone-root #pp-voice-switch-site[hidden] { display: none; }

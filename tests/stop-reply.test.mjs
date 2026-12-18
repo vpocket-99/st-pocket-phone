@@ -17,7 +17,15 @@ function setup(t, mode = 'st') {
         if (!elements.has(id)) {
             const icon = {scrollIntoView(){}};
             const el = {
-                style:{}, value:'', disabled:false, focus(){},
+                style:{}, value:'', disabled:false, focus(){}, innerHTML:'',
+                append(row) {
+                    row.isConnected=true;
+                    this.innerHTML+=row.html;
+                    row.remove=()=>{
+                        row.isConnected=false;
+                        this.innerHTML=this.innerHTML.replace(row.html,'');
+                    };
+                },
                 classList:{remove(){},toggle(){}},
                 querySelector:()=>icon, querySelectorAll:()=>[], icon,
                 setAttribute(key, value) {this[key] = value;},
@@ -27,24 +35,28 @@ function setup(t, mode = 'st') {
         }
         return elements.get(id);
     }
-    const doc = { addEventListener(){}, getElementById:element, querySelectorAll:()=>[],
+    const doc = { addEventListener(event,fn){this[event]=fn;}, getElementById:element, querySelectorAll:()=>[],
+        createElement(tag) {
+            assert.equal(tag,'template');
+            return {set innerHTML(html) {this.content={firstElementChild:{html,remove(){}}};}};
+        },
         querySelector:sel => sel.includes('.pp-modal-open') ? null : element(sel.slice(1)) };
     const requests=[], errors=[], notices=[], hooks=new Map();
     const ctx = {
         characterId:0, characters:[{avatar:'A',name:'Alice'}], getCurrentChatId:()=>'test',
         chatCompletionSettings:{}, getChatCompletionModel:()=>'model',
-        generate: async ()=>hooks.get('prompt')({chat:[{role:'user',content:'request'}]}),
+        generate: async ()=>hooks.get('prompt')({chat:[{role:'user',content:api.turnInput()}]}),
         generateQuietPrompt: t.mock.fn(()=>new Promise(()=>{})),
         stopGeneration: t.mock.fn(),
     };
     const deps = {
-        ...rules, ...stickers, getContext:()=>ctx, document:doc, window:doc, extension_settings:{}, saveSettingsDebounced(){},
+        ...rules, ...stickers, user_avatar:'', power_user:{}, getContext:()=>ctx, document:doc, window:doc, extension_settings:{}, saveSettingsDebounced(){},
         requestAnimationFrame:fn=>fn(),
         event_types:{CHAT_COMPLETION_PROMPT_READY:'prompt',GENERATE_AFTER_DATA:'after'},
         eventSource:{on:(event,fn)=>hooks.set(event,fn),removeListener:event=>hooks.delete(event)},
         toastr:{error:(e,title)=>{ errors.push(e); notices.push({message:e,title}); },info(){},success(){}},
         console:{warn(){},info(){},error:(...e)=>errors.push(e)},
-        createGenerationParameters:async ()=>({generate_data:{}}),
+        createGenerationParameters:async (settings,model,type,messages)=>({generate_data:{messages}}),
         fetch(url,{signal,body}) {
             const {promise,resolve,reject}=Promise.withResolvers();
             const req={url,signal,body,resolve,reject};
@@ -65,7 +77,9 @@ function setup(t, mode = 'st') {
         boundCharacterKey = threadKey();
         bindComposer(document);
         useThread([]);
-        return {requestModelReply, rerollBubbleAt, renderMessages, useThread, settings:getSettings(),
+        readFileAsDataUrl = async image => 'data:image/jpeg;base64,' + await image.text();
+        return {requestModelReply, rerollBubbleAt, deleteBubbleAt, renderMessages, useThread, settings:getSettings(),
+          queuePhoto, sendUserSticker, formatPhoneThreadPlainTranscript, turnInput:()=>phoneTurnData.phoneInput,
           thread:()=>activeThread, typing:()=>phoneTyping, busy:()=>!!activeReply};
     `);
     const api=load(...Object.values(deps));
@@ -75,9 +89,167 @@ function setup(t, mode = 'st') {
     const visible = () => [...element('pocket-phone-messages').innerHTML.matchAll(/data-idx="(\d+)"|pp-typing"/g)]
         .map(match => match[1] == null ? 'typing' : Number(match[1]));
     return { ...api, type, ctx, input, hooks, errors, notices, requests, visible,
+        doc, autoToggle:element('pp-auto-enabled'),
         html:()=>element('pocket-phone-messages').innerHTML,
         button:element('pocket-phone-reply'), tick:ms=>t.mock.timers.tick(ms) };
 }
+
+test('only sent bubbles count: 2s for the first of each turn, 1s for every subsequent bubble', async t=>{
+    const ui=setup(t);
+    ui.type('你好');
+    ui.tick(4999);
+    assert.deepEqual(ui.visible(),[]);
+    assert.deepEqual(ui.thread(),[]);
+    ui.button.click();
+    ui.tick(1999);
+    assert.deepEqual(ui.visible(),[0]);
+    ui.tick(1);
+    assert.deepEqual(ui.visible(),[0,'typing']);
+    assert.match(ui.html(),/aria-label="对方正在输入"/);
+    assert.equal(ui.busy(),false);
+    ui.tick(2999);
+    ui.input.beforeinput();
+    assert.deepEqual(ui.visible(),[0]);
+    ui.type('在吗');
+    ui.tick(1999);
+    assert.deepEqual(ui.visible(),[0]);
+    ui.tick(1);
+    assert.deepEqual(ui.visible(),[0,'typing']);
+    ui.button.click();
+    ui.tick(999);
+    assert.deepEqual(ui.visible(),[0,1]);
+    ui.tick(1);
+    ui.renderMessages();
+    assert.deepEqual(ui.visible(),[0,1,'typing']);
+    ui.type('出来喝咖啡吗');
+    assert.deepEqual(ui.visible(),[0,1]);
+    ui.button.click();
+    ui.tick(999);
+    assert.deepEqual(ui.visible(),[0,1,2]);
+    ui.tick(1);
+    assert.deepEqual(ui.visible(),[0,1,2,'typing']);
+    ui.tick(3999);
+    await flush();
+    assert.equal(ui.requests.length,0);
+    ui.tick(1);
+    await flush();
+    assert.equal(ui.requests.length,1);
+    assert.deepEqual(ui.visible(),[0,1,2,'typing']);
+    assert.equal(ui.button['aria-label'],'停止回复');
+    ui.requests[0].resolve(new Response(sse('<msg>嗨</msg>')));
+    await flush();
+    assert.deepEqual(ui.thread().map(m=>m.text),['你好','在吗','出来喝咖啡吗','嗨']);
+    ui.type('下一轮');
+    ui.button.click();
+    ui.tick(1999);
+    assert.deepEqual(ui.visible(),[0,1,2,3,4]);
+    ui.tick(1);
+    assert.deepEqual(ui.visible(),[0,1,2,3,4,'typing']);
+});
+
+for (const seconds of [1,2]) {
+    test(`a ${seconds}s reply deadline takes precedence over the preview with no stale dots`, async t=>{
+        const ui=setup(t);
+        ui.settings.autoReplySeconds=seconds;
+        ui.type('第一条');
+        ui.button.click();
+        ui.tick(seconds*1000-1);
+        assert.deepEqual(ui.visible(),[0]);
+        ui.tick(1);
+        await flush();
+        assert.equal(ui.requests.length,1);
+        assert.deepEqual(ui.visible(),[0,'typing']);
+        ui.requests[0].resolve(new Response(sse('<msg>收到</msg>')));
+        await flush();
+        ui.tick(3000);
+        assert.deepEqual(ui.visible(),[0,1]);
+    });
+}
+
+test('Enter starts the 2s pause, while IME, cursor movement and tapping restart the wait', async t=>{
+    const ui=setup(t);
+    ui.type('先说一句');
+    ui.input.keydown({key:'Enter',preventDefault(){}});
+    ui.tick(1999);
+    assert.deepEqual(ui.visible(),[0]);
+    ui.tick(3000);
+    assert.deepEqual(ui.visible(),[0,'typing']);
+    ui.input.compositionstart();
+    assert.deepEqual(ui.visible(),[0]);
+    ui.tick(6000);
+    ui.input.value='再说一句';
+    ui.input.compositionend();
+    for (const action of [()=>ui.input.pointerdown(),()=>ui.input.keydown({key:'ArrowLeft'})]) {
+        ui.tick(1999);
+        assert.deepEqual(ui.visible(),[0]);
+        ui.tick(3000);
+        assert.deepEqual(ui.visible(),[0,'typing']);
+        action();
+        assert.deepEqual(ui.visible(),[0]);
+    }
+    ui.tick(4999);
+    await flush();
+    assert.equal(ui.requests.length,0);
+    ui.tick(1);
+    await flush();
+    assert.equal(ui.requests.length,1);
+    assert.deepEqual(ui.visible(),[0,1,'typing']);
+    ui.button.click();
+});
+
+test('empty draft, Escape, background, chat switch and manual mode clear idle timers', async t=>{
+    const ui=setup(t);
+    ui.type('还在输入');
+    ui.tick(200);
+    ui.type('还在输入中');
+    ui.tick(200);
+    assert.deepEqual(ui.visible(),[]);
+    ui.type('');
+    ui.tick(5000);
+    assert.deepEqual(ui.visible(),[]);
+    for (const cancel of [
+        ()=>ui.input.keydown({key:'Escape'}),
+        ()=>{ui.doc.hidden=true;ui.doc.visibilitychange();ui.doc.hidden=false;},
+        ()=>ui.useThread([]),
+        ()=>ui.autoToggle.change({target:{checked:false}}),
+    ]) {
+        ui.useThread([]);
+        ui.type('第一条');
+        ui.button.click();
+        ui.tick(2000);
+        assert.deepEqual(ui.visible(),[0,'typing']);
+        cancel();
+        assert.deepEqual(ui.visible(),[0]);
+        ui.tick(5000);
+        assert.deepEqual(ui.visible(),[0]);
+    }
+    ui.useThread([]);
+    ui.type('手动发送');
+    ui.button.click();
+    ui.tick(10000);
+    await flush();
+    assert.deepEqual(ui.visible(),[0]);
+    assert.equal(ui.requests.length,0);
+});
+
+test('typing a new draft during a reply does not duplicate or cancel the live indicator', async t=>{
+    const ui=setup(t);
+    ui.type('第一轮');
+    ui.tick(5000);
+    await flush();
+    ui.type('第二轮');
+    ui.tick(2500);
+    assert.deepEqual(ui.visible(),[0,'typing']);
+    assert.equal(ui.requests[0].signal.aborted,false);
+    ui.requests[0].resolve(new Response(sse('<msg>收到</msg>')));
+    await flush();
+    assert.deepEqual(ui.visible(),[0,1]);
+    ui.input.beforeinput();
+    assert.deepEqual(ui.visible(),[0,1]);
+    ui.tick(6000);
+    await flush();
+    assert.equal(ui.requests.length,1);
+});
 
 test('stickers resolve from the requested catalog, survive pack changes, and reroll without loading model URLs', async t=>{
     const ui=setup(t,'custom');
@@ -364,6 +536,7 @@ test('Escape stops a reply without sending the draft or rearming the idle timer'
     ui.settings.autoReplyEnabled=false;
     ui.type('initial');
     ui.button.click();
+    ui.button.click();
     await flush();
     ui.type('still editing');
     ui.input.keydown({key:'Escape',preventDefault(){},stopPropagation(){}});
@@ -403,7 +576,7 @@ test('LINE separates local days, keeps legacy messages and marks only answered m
 test('one paper plane queues multiple bubbles without early requests or double-tap sends', async t=>{
     const composer=source.split('id="pocket-phone-composer"')[1].split('<section id="pp-expressions"')[0];
     assert.deepEqual([...composer.matchAll(/<button [^>]*class="([^"]+)"/g)].map(match=>match[1]),
-        ['pp-composer-btn pp-composer-more','pp-line-bg','pp-expression-toggle','pp-composer-btn pp-composer-send']);
+        ['pp-composer-btn pp-composer-more','pp-photo-attach','pp-expression-toggle','pp-composer-btn pp-composer-send']);
     assert.match(composer,/aria-controls="pp-expressions"/);
     assert.doesNotMatch(composer,/data-tab="stickers"/);
     assert.equal((composer.match(/id="pocket-phone-reply"/g)||[]).length,1);
@@ -434,7 +607,7 @@ test('one paper plane queues multiple bubbles without early requests or double-t
     assert.match(ui.button.icon.className,/fa-paper-plane/);
 });
 
-test('with automatic replies off the paper plane immediately submits queued bubbles and draft', async t=>{
+test('with automatic replies off only a separate empty tap submits all queued bubbles', async t=>{
     const ui=setup(t,'custom');
     ui.settings.autoReplyEnabled=false;
     ui.type('first');
@@ -443,9 +616,16 @@ test('with automatic replies off the paper plane immediately submits queued bubb
     ui.tick(30000);
     assert.equal(ui.requests.length,0);
     ui.button.click();
+    assert.equal(ui.input.value,'');
+    assert.match(ui.input.placeholder,/再点发送/);
+    ui.tick(60000);
+    await flush();
+    assert.equal(ui.requests.length,0);
+    ui.button.click();
     assert.equal(ui.button['aria-label'],'停止回复');
     await flush(); // Custom connections now assemble the same preset asynchronously.
     assert.equal(ui.requests.length,1);
+    assert.equal(JSON.parse(ui.requests[0].body).messages[0].content, 'first\nsecond');
     assert.deepEqual(ui.thread().map(m=>m.text),['first','second']);
     assert.equal(ui.input.value,'');
     assert.equal(ui.button['aria-label'],'停止回复');
@@ -453,4 +633,210 @@ test('with automatic replies off the paper plane immediately submits queued bubb
     await flush();
     assert.deepEqual(ui.thread().map(m=>m.text),['first','second','ok']);
     assert.equal(ui.button['aria-label'],'发送消息');
+});
+
+test('a mobile edit invalidates the queued draft while the previous request finishes',async t=>{
+    const ui=setup(t,'custom');
+    ui.type('A');
+    ui.tick(5000);
+    await flush();
+    ui.type('B');
+    ui.tick(5000);
+    ui.input.value='BC';
+    ui.requests[0].resolve(new Response(sse('<msg>first</msg>')));
+    await flush();
+    ui.tick(4999);
+    await flush();
+    assert.equal(ui.requests.length,1);
+    ui.tick(1);
+    await flush();
+    assert.equal(ui.requests.length,2);
+    assert.equal(ui.thread().at(-1).text,'BC');
+    ui.button.click();
+});
+
+test('failed turns can be dismissed or retried, retaining pending messages and unrelated metadata', async t=>{
+    const ui=setup(t,'custom');
+    ui.thread().push({role:'meta',text:'保留这条'});
+    ui.type('别丢这条');
+    const failed=ui.requestModelReply();
+    await flush();
+    ui.requests[0].resolve(new Response('',{status:429}));
+    await failed;
+    assert.equal(ui.thread()[1].pending,true);
+    assert.match(ui.html(),/data-dismiss-error/);
+    ui.deleteBubbleAt(2);
+    assert.equal(ui.thread().length,2);
+    ui.thread().push({role:'meta',text:'请求回复失败（旧提示）'});
+    ui.button.click();
+    assert.doesNotMatch(ui.html(),/请求回复失败/);
+    await flush();
+    ui.requests[1].resolve(new Response('',{status:503}));
+    await flush();
+    assert.equal(ui.thread().filter(m=>m.replyFailed).length,1);
+    ui.button.click();
+    assert.doesNotMatch(ui.html(),/请求回复失败/);
+    await flush();
+    ui.requests[2].resolve(new Response(sse('<msg>ok</msg>')));
+    await flush();
+    assert.deepEqual(ui.thread().map(m=>m.text),['保留这条','别丢这条','ok']);
+    for (const req of ui.requests) assert.equal(JSON.parse(req.body).messages[0].content, '别丢这条');
+});
+
+test('reroll recalculates the selected index after deleting earlier errors',async t=>{
+    const ui=setup(t,'custom');
+    ui.thread().push({role:'meta',text:'请求回复失败'}, {role:'user',text:'问题'},
+        {role:'char',text:'原回复'},{role:'user',text:'下一轮'});
+    const done=ui.rerollBubbleAt(2);
+    await flush();
+    assert.deepEqual(ui.visible(),[0,'typing',2]);
+    ui.requests[0].resolve(new Response(sse('<msg>新回复</msg>')));
+    await done;
+    assert.deepEqual(ui.thread().map(m=>m.text),['问题','新回复','下一轮']);
+});
+
+const photoPath = n => '/user/images/pocket-phone/pp_' + String(n).padStart(32, '0') + '.jpg';
+const jpg = data => new Response(data, {headers:{'Content-Type':'image/jpeg'}});
+test('photo and sticker previews share a single avatar row without starting a request', async t=>{
+    const ui=setup(t);
+    ui.settings.avatarDisplayMode='both';
+    ui.queuePhoto(photoPath(1));
+    ui.tick(1999);
+    assert.deepEqual(ui.visible(),[0]);
+    ui.tick(1);
+    assert.deepEqual(ui.visible(),[0,'typing']);
+    ui.tick(2900);
+    ui.sendUserSticker({meaning:'挥手',url:'https://example.org/wave.png'});
+    ui.tick(999);
+    assert.deepEqual(ui.visible(),[0,1]);
+    ui.tick(1);
+    assert.deepEqual(ui.visible(),[0,1,'typing']);
+    assert.equal((ui.html().match(/pp-msg-row char/g)||[]).length,1);
+    ui.tick(3999);
+    ui.input.compositionstart();
+    assert.deepEqual(ui.visible(),[0,1]);
+    assert.doesNotMatch(ui.html(),/pp-msg-row char/);
+    ui.tick(5000);
+    await flush();
+    assert.equal(ui.requests.length,0);
+});
+
+for (const mode of ['st', 'custom']) {
+    test(mode + ' sends consecutive texts in order without numbering, including quotes and rerolls', async t => {
+        const ui = setup(t, mode);
+        ui.useThread([
+            {role:'user', text:'等等', pending:true},
+            {role:'user', text:'六点', quote:{user:'小夏', text:'几点？'}, pending:true},
+            {role:'user', text:'1. 买票\n2. 进站', pending:true},
+        ]);
+        const expected = '等等\n小夏回复「几点？」：六点\n1. 买票\n2. 进站';
+        for (const i of [0, 1]) {
+            const done = i ? ui.rerollBubbleAt(3) : ui.requestModelReply();
+            await flush();
+            const req = ui.requests[i];
+            assert.equal(JSON.parse(req.body).messages[0].content, expected);
+            req.resolve(new Response(sse('<msg>好</msg>')));
+            await done;
+        }
+        assert.deepEqual(ui.errors, []);
+    });
+
+    test(mode + ' photos share one completion, map summaries to photos, and reroll with text only', async t => {
+        const ui = setup(t, mode);
+        ui.settings.autoReplyEnabled = false;
+        ui.queuePhoto(photoPath(1));
+        ui.type('哪个好？');
+        ui.button.click();
+        ui.queuePhoto(photoPath(2));
+        assert.equal(ui.requests.length, 0);
+        const done = ui.requestModelReply();
+        await flush();
+        for (let i = 0; i < 2; i++) {
+            assert.equal(ui.requests[i].url, photoPath(i + 1));
+            ui.requests[i].resolve(jpg(i ? 'YmJi' : 'YWFh'));
+            await flush();
+        }
+        assert.equal(ui.requests.length, 3);
+        const req = ui.requests[2];
+        const messages = JSON.parse(req.body).messages;
+        assert.equal(messages[0].content, '[照片]\n哪个好？\n[照片]');
+        const last = messages.at(-1);
+        assert.equal(last.role, 'user');
+        assert.deepEqual(last.content.filter(p => p.type === 'image_url').map(p => p.image_url.url),
+            ['data:image/jpeg;base64,YWFh','data:image/jpeg;base64,YmJi']);
+        assert.equal(last.content[1].text,'照片 1');
+        assert.equal(last.content[3].text,'照片 2');
+        assert.doesNotMatch(req.body, /pocket-phone\/pp_/);
+        req.stream();
+        req.write(sse('<photo_mem') + sse('ory id="2">粉色帽子</photo_memory><msg>喜欢粉色</msg>'));
+        await flush();
+        assert.equal(ui.thread().at(-1).text, '喜欢粉色');
+        req.write(sse('<photo_memory id=1>蓝色帽子</photo_memory>') + 'data: [DONE]\n\n');
+        await done;
+        assert.deepEqual(ui.thread().map(m=>m.photoSummary),['蓝色帽子',undefined,'粉色帽子',undefined]);
+        assert.doesNotMatch(ui.html(), /帽子|photo_memory|base64/);
+        assert.doesNotMatch(JSON.stringify(ui.thread()), /data:image|base64/);
+        const transcript = ui.formatPhoneThreadPlainTranscript();
+        assert.match(transcript, /\[照片\] 蓝色帽子[\s\S]*哪个好[\s\S]*\[照片\] 粉色帽子/);
+        assert.doesNotMatch(transcript, /pocket-phone|base64/);
+        const redo = ui.rerollBubbleAt(3);
+        await flush();
+        assert.equal(ui.requests.length,4);
+        assert.doesNotMatch(ui.requests[3].body, /image_url|photo_memory|base64/);
+        assert.equal(JSON.parse(ui.requests[3].body).messages[0].content, '[照片] 蓝色帽子\n哪个好？\n[照片] 粉色帽子');
+        ui.requests[3].resolve(new Response(sse('<msg>都好</msg>')));
+        await redo;
+        assert.equal(ui.thread().at(-1).text,'都好');
+        assert.deepEqual(ui.errors,[]);
+    });
+}
+
+test('unavailable vision gives a safe error and keeps the original photo pending until a reply arrives', async t=>{
+    const ui=setup(t);
+    ui.queuePhoto(photoPath(1));
+    const first=ui.requestModelReply();
+    await flush();
+    ui.requests[0].resolve(jpg('YWFh'));
+    await flush();
+    ui.requests[1].resolve(Response.json({error:{message:'unsupported image_url, do not echo'}},{status:400}));
+    await first;
+    assert.match(ui.thread()[1].text,/支持看图/);
+    assert.doesNotMatch(ui.thread()[1].text,/echo/);
+    assert.equal(ui.thread()[0].pending,true);
+    assert.equal(ui.ctx.generateQuietPrompt.mock.callCount(),0);
+    const retry=ui.requestModelReply();
+    await flush();
+    assert.equal(ui.requests[2].url,photoPath(1));
+    ui.requests[2].resolve(jpg('YWFh'));
+    await flush();
+    ui.requests[3].resolve(new Response(sse('<msg>真好看</msg>')));
+    await retry;
+    assert.equal(ui.thread()[0].photoSeen,true);
+    assert.equal(ui.thread()[0].photoSummary,undefined);
+    const redo=ui.rerollBubbleAt(0);
+    await flush();
+    assert.doesNotMatch(ui.requests[4].body,/image_url|photo_memory/);
+    ui.requests[4].resolve(new Response(sse('<msg>喜欢</msg>')));
+    await redo;
+});
+
+test('restored photo paths cannot fetch outside the local phone folder', async t=>{
+    const ui=setup(t);
+    ui.useThread([{role:'user', text:'[照片]', photoPath:'https://example.org/tracker',pending:true}]);
+    await ui.requestModelReply();
+    assert.equal(ui.requests.length,0);
+    assert.doesNotMatch(ui.html(), /tracker/);
+    assert.match(ui.thread().at(-1).text,/照片路径无效/);
+});
+
+test('photo memories stay out of thinking, nested messages and plain text even on a truncated stream', async ()=>{
+    const seen=[], replies=[];
+    const parser=rules.createTagStreamParser(b=>replies.push(b.text),(id,text)=>seen.push([id,text]));
+    await parser.push('<think><photo_memory id="1">蓝色<msg>隐藏</msg>');
+    await parser.push('</photo_memory>检查</think><msg>好看</msg><photo_memory id="2">漏掉结尾');
+    await parser.end();
+    assert.deepEqual(replies,['好看']);
+    assert.deepEqual(seen,[[1,'蓝色 隐藏']]);
+    assert.equal(parser.getThinking(),'检查');
+    assert.equal(Array.from(rules.photoDescription('🌷'.repeat(151))).length,140);
 });

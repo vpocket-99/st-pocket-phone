@@ -12,8 +12,9 @@ function setup(t) {
     const src = readFileSync(new URL('../index.js', import.meta.url), 'utf8');
     const listeners = {};
     const input = { value:'', style:{}, focus() {}, addEventListener: (key,fn) => {listeners[key]=fn;} };
-    const control = {addEventListener(){},classList:{remove(){}},setAttribute(){},querySelector(){return {};}};
+    const control = {addEventListener(){},classList:{remove(){}},setAttribute(){},querySelector(){return {};},append(){}};
     const doc = {
+        createElement() { return {content:{firstElementChild:{remove(){}}}}; },
         addEventListener(key,fn) { listeners[key]=fn; },
         querySelector(sel) {
             if (sel.includes('.pp-modal-open')) return null;
@@ -43,7 +44,7 @@ function setup(t) {
     return {api, type, doc, input, calls, listeners, tick:n=>t.mock.timers.tick(n)};
 }
 
-test('each theme has its own expression icon and character opt-outs apply to the picker', ()=>{
+test('each theme has its own expression icon and the picker respects its own opt-outs', ()=>{
     const icons = ['ink','mint','bunny-post','cherry-tea','garden','mono','line'].map(expressionIcon);
     assert.equal(new Set(icons).size, 7);
     assert.ok(icons.every(icon => icon.startsWith('<svg') && !icon.includes('undefined')));
@@ -82,9 +83,12 @@ test('manual sticker send leaves a quoted draft intact and rejects invalid image
     api.sendUserSticker({meaning:'挥手',url:'https://example.org/wave.png'});
     assert.equal(input.value,'我在路上');
     tick(7000);
-    assert.deepEqual(calls,[['[表情] 挥手']]);
+    assert.deepEqual(calls,[]);
+    api.addUserBubble();
+    tick(50000);
+    assert.deepEqual(calls,[]);
     api.requestModelReply();
-    assert.deepEqual(calls[1],['Finn回复「要来吗」：我在路上']);
+    assert.deepEqual(calls,[['[表情] 挥手','Finn回复「要来吗」：我在路上']]);
 });
 
 test('Emoji replace the selection and multiple insertions restart the idle timer', t=>{
@@ -164,4 +168,49 @@ test('custom interval combines two queued bubbles and resets after input',t=>{
     assert.equal(calls.length,0);
     tick(1);tick(20000);
     assert.deepEqual(calls,[['A','B']]);
+});
+
+test('mobile keydown, beforeinput and candidate selection interrupt the deadline before input commits', t=>{
+    const {type, calls, listeners, tick}=setup(t);
+    type('第');
+    tick(4999);
+    listeners.keydown({keyCode:229});
+    tick(7000);
+    assert.deepEqual(calls,[]);
+    type('第一');
+    tick(4999);
+    listeners.beforeinput({inputType:'insertText'});
+    tick(200);
+    type('第一句');
+    tick(4999);
+    listeners.compositionupdate();
+    tick(6000);
+    assert.deepEqual(calls,[]);
+    listeners.compositionend();
+    tick(4999);
+    assert.deepEqual(calls,[]);
+    tick(1);
+    assert.deepEqual(calls,[['第一句']]);
+});
+
+test('quiet time restarts if a mobile edit is visible before the input event', t=>{
+    const {type, input, calls, listeners, tick}=setup(t);
+    type('还');
+    tick(4800);
+    listeners.pointerdown();
+    tick(4999);
+    input.value='还在打字';
+    tick(1);
+    tick(4999);
+    assert.deepEqual(calls,[]);
+    tick(1);
+    assert.deepEqual(calls,[['还在打字']]);
+});
+
+test('quoting a sent bubble includes its own author and does not nest earlier quotes', t=>{
+    const {api, type}=setup(t);
+    api.quoteMessage({role:'user', text:'自己的话', quote:{text:'更早的引用'}});
+    type('补充');
+    api.addUserBubble();
+    assert.deepEqual(api.thread()[0].quote,{name:'Finn',user:'Finn',text:'自己的话'});
 });

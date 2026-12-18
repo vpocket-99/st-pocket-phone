@@ -100,8 +100,8 @@ export function mergeStickerPacks(current, incoming) {
     return [...merged, ...remaining.values()];
 }
 
-// Pack names are unique in the shared library. Only opt-outs belong to a
-// character, so a newly imported pack works for existing and future cards.
+// Each character and the user's picker have separate opt-out lists.
+// Newly imported packs start enabled for both sides.
 export function disabledStickerPacks(override) {
     return new Set(Array.isArray(override?.disabledStickerPacks) ? override.disabledStickerPacks : []);
 }
@@ -116,7 +116,7 @@ export function setStickerPackEnabled(override, name, enabled) {
 
 export function removeStickerPack(settings, name) {
     settings.stickerPacks = settings.stickerPacks.filter(pack => pack.name !== name);
-    for (const override of Object.values(settings.characterOverrides || {})) {
+    for (const override of [settings.userStickerSettings, ...Object.values(settings.characterOverrides || {})]) {
         if (override?.disabledStickerPacks?.includes?.(name)) setStickerPackEnabled(override, name, true);
     }
 }

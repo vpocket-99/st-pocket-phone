@@ -23,26 +23,26 @@ test('global voice settings have no ID input or writes to the active character',
 
 test('two suppliers are scoped to the card even when names match, across threads and reloads',()=>{
     const ctx={characters:[{avatar:'one',name:'Alex'},{avatar:'two',name:'Alex'}],characterId:0};
-    const settings={voiceConnection:'gateway',activeVoiceProviderId:'minimax',characterOverrides:{'char:one':{phoneLanguage:'ja'}}};
+    const settings={voiceConnection:'custom',activeVoiceProviderId:'minimax',characterOverrides:{'char:one':{phoneLanguage:'ja'}}};
     const ui=load(ctx,settings);
     voice.saveCharacterVoiceIds(ui.getCharacterOverride('char:one'),{elevenlabs:' one-A ', minimax:' one-B '});
     voice.saveCharacterVoiceIds(ui.getCharacterOverride('char:two'),{elevenlabs:'two-A',minimax:'two-B'});
-    assert.equal(ui.voiceConfig('minimax','gateway').voiceId,'one-B');
-    assert.equal(ui.voiceConfig('elevenlabs','gateway').voiceId,'one-A');
+    assert.equal(ui.voiceConfig('minimax','custom').voiceId,'one-B');
+    assert.equal(ui.voiceConfig('elevenlabs','custom').voiceId,'one-A');
     assert.equal(settings.activeVoiceProviderId,'minimax');
     assert.equal(settings.characterOverrides['char:one'].phoneLanguage,'ja');
     ctx.characterId=1;
     const reopened=load(ctx,structuredClone(settings));
-    assert.equal(reopened.voiceConfig('minimax','gateway').voiceId,'two-B');
-    assert.equal(reopened.voiceConfig('elevenlabs','gateway').voiceId,'two-A');
+    assert.equal(reopened.voiceConfig('minimax','custom').voiceId,'two-B');
+    assert.equal(reopened.voiceConfig('elevenlabs','custom').voiceId,'two-A');
     const contacts=reopened.voiceContactList();
     assert.equal(contacts.find(c=>c.current).key,'char:two');
     assert.deepEqual(contacts.map(c=>c.cardLabel).sort(),['one','two']);
     voice.saveCharacterVoiceIds(reopened.getCharacterOverride('char:two'),{minimax:''});
-    assert.equal(reopened.voiceConfig('minimax','gateway').voiceId,'');
-    assert.equal(reopened.voiceConfig('elevenlabs','gateway').voiceId,'two-A');
+    assert.equal(reopened.voiceConfig('minimax','custom').voiceId,'');
+    assert.equal(reopened.voiceConfig('elevenlabs','custom').voiceId,'two-A');
     ctx.characterId=0;
-    assert.equal(reopened.voiceConfig('minimax','gateway').voiceId,'one-B');
+    assert.equal(reopened.voiceConfig('minimax','custom').voiceId,'one-B');
 });
 
 test('legacy, custom and shared provider IDs remain distinct when clearing overrides',()=>{
@@ -60,7 +60,7 @@ test('legacy, custom and shared provider IDs remain distinct when clearing overr
 
 test('directory includes saved IDs beyond recent chats without changing the active chat',()=>{
     const ctx={characterId:0,characters:[{avatar:'a',name:'A'},{avatar:'b',name:'B'}]};
-    const settings={voiceConnection:'gateway',characterOverrides:{'char:c':{voiceElevenLabs:'" onclick="alert(1)'}},
+    const settings={voiceConnection:'custom',characterOverrides:{'char:c':{voiceElevenLabs:'" onclick="alert(1)'}},
         characterRoster:{'char:c':{name:'C',nickname:'<b>C</b>',hidden:true}}};
     const ui=load(ctx,settings);
     const entries=ui.voiceContactList();
@@ -74,4 +74,25 @@ test('directory includes saved IDs beyond recent chats without changing the acti
     assert.equal(ctx.characterId,0);
     assert.equal(settings.characterRoster['char:c'].hidden,true);
     assert.equal(settings.characterOverrides['char:b'],undefined);
+});
+
+test('legacy voice presets migrate to device mode without reusing or exporting old keys',()=>{
+    const settings={voiceConnection:'gateway',voiceProviderConfigs:{minimax:{key:'old-secret',model:'test'}},
+        voiceCustomProviders:[{id:'other',family:'elevenlabs',url:'https://example.org',key:'other-secret'}]};
+    const ui=load({characters:[{avatar:'one',name:'Alex'}],characterId:0},settings);
+    assert.equal(ui.voiceConfig('minimax','custom').key,'');
+    assert.equal(ui.voiceConfig('other','custom').key,'');
+    assert.equal(settings.voiceConnection,'device');
+    assert.equal(settings.voiceProviderConfigs.minimax.model,'test');
+    assert.doesNotMatch(JSON.stringify(settings),/-secret/);
+});
+
+test('MiniMax defaults to China and preserves existing international and custom addresses',()=>{
+    const ctx={characters:[{avatar:'A',name:'A'}],characterId:0};
+    for (const url of ['', 'https://api.minimax.io','https://example.org/v1']) {
+        const ui=load(ctx,{voiceProviderConfigs:{minimax:{url}}});
+        const meta=ui.voiceConfig('minimax','custom');
+        assert.equal(meta.url,url || 'https://api.minimax.cn');
+        assert.equal(meta.key,'');
+    }
 });

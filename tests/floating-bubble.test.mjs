@@ -111,3 +111,11 @@ test('dragging suppresses its click but leaves normal taps and keyboard activati
     el.click(touch);
     assert.equal(touch.stopImmediatePropagation.mock.callCount(), 1);
 });
+
+test('mobile drag range does not depend on the zero-height transformed Tavern root', () => {
+    const css = readFileSync(new URL('../style.css',import.meta.url),'utf8');
+    const fab = css.slice(css.indexOf('#pocket-phone-fab {'), css.indexOf('#pocket-phone-fab[hidden]'));
+    assert.doesNotMatch(fab, /--pp-y-range:[^;]*100%/);
+    assert.match(fab, /--pp-y-range:[^;]*100dvh/);
+    assert.match(fab, /top: calc\(var\(--pp-y-range\) \* var\(--pp-fab-y\)\)/);
+});

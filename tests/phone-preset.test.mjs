@@ -26,13 +26,14 @@ function setup(old = {}, selectedPreset = preset, orderId = 100001, host = {}) {
     };
     const deps = {
         ...rules, ...stickers, document: {addEventListener(){}}, window: {addEventListener(){}},
+        getStringHash: text => text === preset.prompts.find(p=>p.identifier==='sms_voice').content ? 8722645537026525 : 0,
         user_avatar:'', power_user:{}, getContext:()=>context, extension_settings:{'st-pocket-phone':{phonePresetName:name, ...old}},
         saveSettingsDebounced(){}, saveSettings(){}, promptManager:pm, ...host,
     };
     const api = new Function(...Object.keys(deps), source.slice(source.indexOf('const MODULE_NAME'),source.indexOf('jQuery(async () => {'))+`
         phoneSessionActive=true;
         registerPhoneMacros();
-        return {getSmsHistoryCount, setCharPhoneLanguage, getLanguageMacroValue, syncPhonePresetEntries, ensurePhonePresetForGenerate, ensureDefaultPreset,
+        return {loadBundle:value=>{bundledPhonePreset=value;},getSmsHistoryCount, setCharPhoneLanguage, getLanguageMacroValue, syncPhonePresetEntries, ensurePhonePresetForGenerate, ensureDefaultPreset,
           phoneDataForTurn, withPhoneTurnData, formatPhoneThreadPlainTranscript, buildMemoryCompressAsk,
           setPhoneMemorySummary, getPhoneMemorySummary, thread:activeThread, settings:getSettings()};
     `)(...Object.values(deps));
@@ -160,8 +161,68 @@ test('v1.1 labels each entry and keeps sticker rules just before the main chat h
     const start = ids.indexOf('pp_phone_stickers');
     assert.deepEqual(ids.slice(start, start + 4),
         ['pp_phone_stickers', 'sms_summary', 'chatHistory', 'sms_history_end']);
-    assert.ok(ids.indexOf('sms_history') > start);
-    for (const group of v11.prompt_order) assert.deepEqual(group.order.map(e => e.identifier), ids);
+    const expected = ids.filter(id => id !== 'sms_thinking_rules');
+    expected.splice(expected.indexOf('sms_check_format'), 0, 'sms_thinking_rules');
+    for (const group of v11.prompt_order) {
+        assert.deepEqual(group.order.map(e => e.identifier), expected);
+    }
+});
+
+test('v1.1 keeps memory and recent SMS once after the main chat without separate rows', async () => {
+    const removed = ['sms_pinned_memory', 'sms_memory', 'sms_history', 'sms_wording_limits'];
+    assert.ok(!v11.prompts.some(e => removed.includes(e.identifier)));
+    for (const group of [100000, 100001]) {
+        const p = setup({}, v11, group);
+        assert.ok(!p.order.some(e => removed.includes(e.identifier)));
+        p.thread.push({role:'char', text:'上周的短信'}, {role:'user', text:'刚发的短信'});
+        p.setPhoneMemorySummary('已约在北门');
+        const input = rules.messageContent({role:'user', quote:{user:'甲', text:'几点？'}, text:'六点'});
+        const assemble = () => p.withPhoneTurnData(p.phoneDataForTurn(input, 1), p.render);
+        const text = await assemble();
+        for (const value of ['上周的短信', '已约在北门', '甲回复「几点？」：六点']) {
+            assert.equal(text.split(value).length, 2);
+        }
+        assert.match(text, /<\/ChatHistory>[\s\S]*已约在北门[\s\S]*上周的短信[\s\S]*<UserInput>/);
+        assert.doesNotMatch(text, /刚发的短信|sms_pinned_memory|用词限制|语言和口吻看原文|编号只表示先后/);
+        p.settings.smsHistoryCount = 0;
+        const withoutHistory = await assemble();
+        assert.doesNotMatch(withoutHistory, /上周的短信/);
+        assert.match(withoutHistory, /已约在北门/);
+        assert.ok(withoutHistory.includes(input));
+    }
+});
+
+test('v1.1 introduces Venus before four checks with one shared wrapper in both orders', () => {
+    const start = v11.prompts.find(entry => entry.identifier === 'sms_thinking_rules');
+    assert.equal(start.name, '⚡ 思维链开始');
+    assert.equal(start.role, 'system');
+    assert.match(start.content, /<thinking>我是 Venus，我将按照……<\/thinking>/);
+    const checks = ['sms_check_format', 'sms_check_character', 'sms_check_wording', 'sms_check_language'];
+    const headings = ['［格式与媒体］', '［人设与分寸］', '［套话筛查］', '［原文与翻译］'];
+    for (const group of [100000, 100001]) {
+        const p = setup({}, v11, group);
+        const active = p.order.filter(e => e.enabled).map(e => e.identifier);
+        assert.deepEqual(active.slice(-5), ['sms_thinking_rules', ...checks]);
+        const text = p.render();
+        assert.deepEqual(text.match(/<\/?思维引导>/g), ['<思维引导>', '</思维引导>']);
+        const [before, body] = text.split('<思维引导>');
+        assert.ok(before.trimEnd().endsWith(start.content.trimEnd()));
+        assert.match(before, /下面是你需要思考的具体问题/);
+        assert.match(body, /原语种的说法与翻译腔/);
+        assert.ok(body.trimEnd().endsWith('</思维引导>'));
+        assert.deepEqual(body.match(/^［.+］$/gm), headings);
+        assert.equal(body.match(/^- /gm).length, 7);
+        assert.doesNotMatch(body, /或者太少|设计回答|正式翻译/);
+    }
+});
+
+test('v1.1 uses the character card for text style and treats emoji as optional', () => {
+    const contents = Object.fromEntries(v11.prompts.map(p => [p.identifier, p.content]));
+    assert.match(contents.sms_style, /角色卡.*性格.*身份/);
+    assert.doesNotMatch(contents.sms_style, /从最近短信里看|没有记录就参考|Emoji 沿用本人的习惯/);
+    assert.match(contents.sms_format, /<msg>短信内容<\/msg>，可含 Emoji。并非所有角色都会使用 Emoji。.*性格/);
+    assert.match(contents.sms_no_cliches, /同一个 Emoji.*角色卡或长期记忆/);
+    assert.match(contents.sms_history_end, /理解历史消息时以原文为准。回复的口吻仍按角色卡/);
 });
 
 test('v1.1 sticker instructions follow available packs per character, independent of translation', async () => {
@@ -177,7 +238,7 @@ test('v1.1 sticker instructions follow available packs per character, independen
             return p.render();
         });
         assert.equal(p.cfg.prompts.filter(e => e.content?.includes('{{phoneStickers}}')).length, 1);
-        assert.equal(order.filter(e=>e.enabled).at(-1).identifier,'sms_thinking_rules');
+        assert.equal(order.filter(e=>e.enabled).at(-1).identifier, 'sms_check_language');
         assert.equal(slot.enabled, false);
         slot.enabled = true; // stale persisted preset switch
         assert.doesNotMatch(await assemble(),/可用表情|<表情>|表情包 ·/);
@@ -334,4 +395,84 @@ test('failed save keeps the earlier preset and retries without reseeding deleted
     assert.equal(await p.ensureDefaultPreset(),true);
     assert.equal(p.settings.phonePresetName,bundledName);
     assert.deepEqual(p.settings.stickerPacks,[]);
+});
+
+const voiceIds = ['sms_voice_elevenlabs','sms_voice_minimax'];
+const enabledVoices = p => p.order.filter(e => e.enabled && voiceIds.includes(e.identifier)).map(e=>e.identifier);
+for (const group of [100000,100001]) {
+    test('voice prompts are exclusive, editable and follow the saved API family and turn snapshot '+group, async () => {
+        const p=setup({voiceConnection:'custom',activeVoiceProviderId:'minimax'}, v11, group);
+        const assemble = (data=p.phoneDataForTurn('hello',0)) => p.withPhoneTurnData(data,()=>{
+            p.ensurePhonePresetForGenerate();
+            return p.render();
+        });
+        const original=p.phoneDataForTurn('voice request',0);
+        const mini=p.cfg.prompts.find(e=>e.identifier==='sms_voice_minimax');
+        mini.content+='\n我改的语音';
+        let result=await assemble();
+        assert.deepEqual(enabledVoices(p),['sms_voice_minimax']);
+        assert.match(result,/minimax \/ speech-2.8-hd/);
+        assert.match(result,/\(chuckle\).*我改的语音/s);
+        assert.doesNotMatch(result,/ElevenLabs|\[short pause\]|\[chuckles\]/);
+        p.settings.activeVoiceProviderId='elevenlabs';
+        p.settings.voiceProviderConfigs.elevenlabs.model='eleven_v3';
+        result=await assemble();
+        assert.deepEqual(enabledVoices(p),['sms_voice_elevenlabs']);
+        assert.match(result,/elevenlabs \/ eleven_v3/);
+        assert.match(result,/\[softly\].*\[short pause\]/);
+        assert.doesNotMatch(result,/MiniMax|\(chuckle\)|我改的语音|<#0.4#>/);
+        assert.match(await assemble(original),/我改的语音/);
+        p.settings.voiceCustomProviders=[{id:'custom_test',family:'elevenlabs',model:'eleven_v4',url:'https://example.org'}];
+        p.settings.activeVoiceProviderId='custom_test';
+        assert.match(await assemble(),/elevenlabs \/ eleven_v4/);
+        p.settings.voiceCustomProviders[0].family='minimax';
+        p.settings.voiceCustomProviders[0].model='speech-2.8-turbo';
+        assert.match(await assemble(),/minimax \/ speech-2.8-turbo/);
+        p.settings.voiceConnection='device';
+        assert.doesNotMatch(await assemble(),/MiniMax|ElevenLabs|我改的语音/);
+        assert.deepEqual(enabledVoices(p),[]);
+        assert.match(p.render(),/<voice>口语台词<\/voice>/);
+    });
+}
+
+test('only the active phone preset upgrades its mixed slot once and preserves custom instructions', () => {
+    const p=setup({voiceConnection:'custom',activeVoiceProviderId:'elevenlabs'});
+    p.loadBundle(v11);
+    const before=structuredClone(p.cfg);
+    p.settings.phonePresetName='different';
+    p.syncPhonePresetEntries();
+    assert.deepEqual(p.cfg,before);
+    p.settings.phonePresetName=name;
+    p.syncPhonePresetEntries();
+    p.syncPhonePresetEntries();
+    assert.deepEqual(enabledVoices(p),['sms_voice_elevenlabs']);
+    assert.match(p.render(),/\[playfully\]/);
+    assert.doesNotMatch(p.render(),/MiniMax/);
+    for (const group of p.cfg.prompt_order) {
+        assert.deepEqual(group.order.filter(e=>voiceIds.includes(e.identifier)).map(e=>e.identifier),voiceIds);
+        assert.ok(!group.order.some(e=>e.identifier==='sms_voice'));
+    }
+    const custom=setup({voiceConnection:'custom',activeVoiceProviderId:'elevenlabs'});
+    custom.cfg.prompts.find(e=>e.identifier==='sms_voice').content+='自己编写的内容';
+    custom.loadBundle(v11);
+    custom.syncPhonePresetEntries();
+    assert.match(custom.render(),/自己编写的内容/);
+    assert.doesNotMatch(custom.render(),/- MiniMax 句首/);
+});
+
+test('older SMS fixed-format ElevenLabs examples are isolated from MiniMax', () => {
+    const legacy={
+        prompts:[{identifier:'sms_format', content:'语音格式\n[ElevenLabs Audio Tags 写法（Eleven v3、v4）]\n<voice>[playfully] 晚安</voice>\n\n## 回复条数与发消息节奏\n按需要发送。'}],
+        prompt_order:[{character_id:100001,order:[{identifier:'sms_format',enabled:true}]}],
+    };
+    const p=setup({voiceConnection:'custom',activeVoiceProviderId:'minimax'},legacy);
+    p.loadBundle(v11);
+    p.syncPhonePresetEntries();
+    assert.deepEqual(enabledVoices(p),['sms_voice_minimax']);
+    assert.match(p.render(),/回复条数与发消息节奏/);
+    assert.doesNotMatch(p.render(),/ElevenLabs|\[playfully\]/);
+    p.settings.activeVoiceProviderId='elevenlabs';
+    p.syncPhonePresetEntries();
+    assert.equal(p.render().split('[ElevenLabs Audio Tags 写法').length,2);
+    assert.doesNotMatch(p.render(),/MiniMax/);
 });

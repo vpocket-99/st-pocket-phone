@@ -36,3 +36,31 @@ test('play through long speech and pause across an utterance boundary, skip inst
     queue.at(-1).onend();
     assert.equal(queue.length,count);
 });
+
+test('transcripts hide all voice annotations in both languages, even if no words remain',()=>{
+    const src=readFileSync(new URL('../index.js',import.meta.url),'utf8');
+    const host={addEventListener(){}};
+    const ui=new Function('window','document',...Object.keys(rules),
+        src.slice(src.indexOf('const MODULE_NAME'),src.indexOf('jQuery(async () => {'))+
+        'return {renderMedia,expandedMedia}')(host,host,...Object.values(rules));
+    const render=(text,role='voice')=>{
+        const m={role,text};
+        ui.expandedMedia.add(m);
+        const html=ui.renderMedia(m);
+        assert.equal(m.text,text);
+        return html;
+    };
+    const html=render('[softly] Hi【stage-note\n[chuckles]】(laughs)<#0.3#> Kate<i18n>【压低声音】［笑］你好[动作]朋友</i18n>');
+    assert.match(html,/Hi Kate/);
+    assert.match(html,/你好 朋友/);
+    assert.doesNotMatch(html,/softly|stage-note|laughs|chuckles|0\.3|压低声音|动作|笑|【|】|［|］|\[|\]/);
+    assert.doesNotMatch(render('【笑】[laughs]<i18n>[动作]【轻笑】</i18n>'),/笑|动作|laughs/);
+    assert.equal(rules.messageContent({role:'voice',text:'[laughs]【轻声】'}),'[语音]');
+    const mixed=render('（轻声 [whisper]）Hi (leans\ncloser) Kate<i18n>(softly)你好（动作【深呼吸】）朋友</i18n>');
+    assert.match(mixed,/Hi Kate/);
+    assert.match(mixed,/你好 朋友/);
+    assert.doesNotMatch(mixed,/[（）()]|轻声|whisper|leans|closer|softly|动作|深呼吸/);
+    assert.match(render('（叹气）<i18n>(softly)</i18n>'),/>无台词</);
+    assert.match(render('【照片说明】[保留]（原样）(ok)','photo'),/【照片说明】\[保留\]（原样）\(ok\)/);
+    assert.equal(rules.messageContent({role:'char',text:'（原样）(ok)'}),'（原样）(ok)');
+});

@@ -7,19 +7,44 @@ export function isReply(m) {
 export function messageContent(message) {
     const { role, text, quote } = message;
     if (role === 'user') {
-        const body = message.stickerUrl ? `[表情] ${text}` : text;
+        const body = message.photoPath ? ['[照片]', photoDescription(message.photoSummary)].filter(Boolean).join(' ')
+            : message.stickerUrl ? `[表情] ${text}` : text;
         return quote?.text ? `${quote.user || 'User'}回复「${quote.text}」：${body}` : body;
     }
     if (role === 'sticker') return `[表情] ${text}`;
     if (role === 'photo') return `[照片] ${text}`;
-    if (role === 'voice') return `[语音] ${plainSpeech(text) || text}`;
+    if (role === 'voice') return `[语音] ${plainSpeech(text)}`.trim();
     return text;
 }
 
+// Both providers may emit multi-line directions, including an English cue
+// nested inside a Chinese stage direction. Only the outer cue is interpreted.
+export function mapVoiceDirections(text, map = () => ' ') {
+    const source = String(text || '');
+    const pairs = { '[': ']', '［': '］', '【': '】', '(': ')', '（': '）' };
+    const stack = [];
+    let start = 0, cursor = 0, result = '';
+    for (const { 0: symbol, index } of source.matchAll(/[\[\]［］【】()（）]/gu)) {
+        if (pairs[symbol]) {
+            if (!stack.length) start = index;
+            stack.push(pairs[symbol]);
+        } else if (stack.at(-1) === symbol) {
+            stack.pop();
+            if (stack.length) continue;
+            const parenthetical = source[start] === '(' || source[start] === '（';
+            result += source.slice(cursor, start) + map(source.slice(start + 1, index).trim(), start, parenthetical);
+            cursor = index + 1;
+        }
+    }
+    return result + source.slice(cursor);
+}
+
+export function stripVoicePauses(text) {
+    return text.replace(/<#\d+(?:\.\d+)?#>/g, ' ');
+}
+
 export function plainSpeech(text) {
-    return String(text || '')
-        .replace(/\[[^\[\]]*\]|［[^［］]*］|<#\d+(?:\.\d+)?#>|\((?:laughs|chuckle|coughs|clear-throat|groans|breath|pant|inhale|exhale|gasps|sniffs|sighs|snorts|burps|lip-smacking|humming|hissing|emm|sneezes)\)/gi, ' ')
-        .replace(/[ \t]+/g, ' ').trim();
+    return stripVoicePauses(mapVoiceDirections(text)).replace(/[ \t]+/g, ' ').trim();
 }
 
 // The speech engine may stop on long utterances. These are playback boundaries
@@ -271,7 +296,23 @@ function decodeBubble(tag, content) {
     return { role: tag === 'voice' ? 'voice' : tag === 'ima' ? 'photo' : 'char', text };
 }
 
-export function createTagStreamParser(onBubble) {
+export function photoDescription(value) {
+    const clean = String(value || '').replace(/<[^>]*>|[<>]/g, ' ').replace(/\s+/g, ' ').trim();
+    return Array.from(clean).slice(0, 140).join('');
+}
+
+// A separate, invisible channel in the same completion. Remove it before
+// interpreting thinking, message tags or plain-text fallback.
+export function stripPhotoMemories(value, onPhoto) {
+    return value.replace(/<photo_memory\b([^>]*)>([\s\S]*?)(<\/photo_memory\s*>|$)/gi, (_, attrs, text, closed) => {
+        const id = Number(attrs.match(/\bid\s*=\s*["']?(\d+)/i)?.[1]);
+        const description = photoDescription(text);
+        if (closed && Number.isSafeInteger(id) && id > 0 && description) onPhoto?.(id, description);
+        return '';
+    }).replace(/<\/?photo_memory\b[^>]*(?:>|$)/gi, '');
+}
+
+export function createTagStreamParser(onBubble, onPhoto) {
     let buf = '';
     let emitted = 0;
     let thinking = '';
@@ -296,6 +337,9 @@ export function createTagStreamParser(onBubble) {
     }
 
     async function drain(final) {
+        // Never expose nested tags inside an unfinished summary across SSE chunks.
+        if (!final && buf.toLowerCase().lastIndexOf('<photo_memory') > buf.toLowerCase().lastIndexOf('</photo_memory')) return;
+        buf = stripPhotoMemories(buf, onPhoto);
         const extracted = extractThinkingFromText(buf, { allowUnclosed: final });
         if (extracted.thinking) thinking = mergeThinkingParts(thinking, extracted.thinking);
         buf = extracted.clean;

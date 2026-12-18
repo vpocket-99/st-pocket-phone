@@ -51,7 +51,8 @@ const marks = {
     settings: '<path d="M10 2h4l.7 2.8 2.1 1.3 2.8-.8 2 3.5-2.1 2v2.4l2.1 2-2 3.5-2.8-.8-2.1 1.3L14 22h-4l-.7-2.8-2.1-1.3-2.8.8-2-3.5 2.1-2v-2.4l-2.1-2 2-3.5 2.8.8 2.1-1.3Z"/><circle cx="12" cy="12" r="3.6"/>',
     home: '<path d="M2.6 12Q7.5 7 12 3.6Q17 7 21.5 12M5 10.2L5.3 19Q5.3 20.6 7 20.5H10V15Q12 14.6 14 15V20.6L18 20.5Q19 20.4 19 19V10.2"/>',
     exit: '<path d="M13 7V4Q13 3 12 3L4.5 3.3Q3 3.3 3 5V19Q3 21 5 21L12 20.8Q13 20.8 13 19V17M8 12Q15 11.7 21.5 12M17 7.4L21.5 12L17 16.4"/>',
-    chat: '<path d="M12 3.4C.4 3-1 15.2 6.4 18L5 21.5L11 19C24 19 25 3.5 12 3.4ZM8 11h.2M12 11h.2M16 11h.2"/>',
+    back: '<path d="M10 5 3 12l7 7M3 12h18"/>',
+    preset: '<path d="M3 5h3m5 0h10M3 12h10m5 0h3M3 19h5m5 0h8"/><circle cx="8.5" cy="5" r="2.5"/><circle cx="15.5" cy="12" r="2.5"/><circle cx="10.5" cy="19" r="2.5"/>',
     check: '<path d="M4 12L9.5 17.7Q15 11 20 6"/>',
     picker: '<path d="M5 19l-2 2 1-5L15 5l4 4-11 11-3-1ZM12 5l7 7M15 6l3-3q3-2 4 2l-4 4"/>',
     more: '<path d="M4 12.3Q12 11.7 20 12M12.2 4Q11.7 13 12 20"/>',
@@ -386,9 +387,10 @@ export function phoneNavigation() {
                 <i class="fa-solid fa-chevron-right" aria-hidden="true"></i>
             </button>
             <button type="button" class="pp-toolbar-btn pp-line-chats" data-tab="roster" title="最近对话" aria-label="最近对话">${lineIcon('roster')}</button>
+            <button type="button" hidden class="pp-toolbar-btn pp-sms-preset" data-tab="preset" title="预设" aria-label="预设">${penIcon('preset')}</button>
             <button type="button" class="pp-toolbar-btn pp-line-menu" data-tab="more" title="更多" aria-label="更多">${lineIcon('menu')}</button>
             <button type="button" hidden class="pp-toolbar-btn" data-action="close" title="退出小手机，回到酒馆" aria-label="退出小手机">${penIcon('exit')}</button>
-            <button type="button" hidden class="pp-toolbar-btn" data-tab="sms" title="返回对话" aria-label="返回对话">${penIcon('chat')}</button>
+            <button type="button" hidden class="pp-toolbar-btn" data-tab="sms" title="返回对话" aria-label="返回对话">${penIcon('back')}</button>
         </header>
         <div class="pocket-phone-view pp-home" data-view="home">
             <div class="pp-desktop">

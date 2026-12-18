@@ -81,3 +81,19 @@ test('invalid input cannot smuggle links or markup into descriptions or use acti
     assert.throws(()=>parseStickerImport('笑 ' + heart + ' 哭'), /最后/);
     assert.throws(()=>restoreStickerPacks([{name:'猫',items:[{meaning:'猫',url:'javascript:x'}]}]));
 });
+
+test('my picker and each character filter independently, including removal and reimport',()=>{
+    const packs=parseStickerImport(JSON.stringify(rows));
+    const userStickerSettings={}, character={};
+    const settings={stickerPacks:packs, userStickerSettings, characterOverrides:{a:character}};
+    setStickerPackEnabled(character,'猫',false);
+    assert.equal(stickerCatalog(packs,userStickerSettings).size,2);
+    assert.equal(stickerCatalog(packs,character).size,0);
+    setStickerPackEnabled(userStickerSettings,'猫',false);
+    setStickerPackEnabled(character,'猫',true);
+    assert.equal(stickerCatalog(packs,userStickerSettings).size,0);
+    assert.equal(stickerCatalog(packs,character).size,2);
+    removeStickerPack(settings,'猫');
+    assert.deepEqual(userStickerSettings,{});
+    assert.equal(stickerCatalog(packs,userStickerSettings).size,2);
+});
