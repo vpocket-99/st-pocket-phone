@@ -3,6 +3,8 @@
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import * as Wallet from '../wallet.js';
+import * as WalletUI from '../wallet-ui.js';
 import * as rules from '../conversation.js';
 import * as stickers from '../stickers.js';
 
@@ -17,7 +19,9 @@ function setup(t, mode = 'st') {
         if (!elements.has(id)) {
             const icon = {scrollIntoView(){}};
             const el = {
-                style:{}, value:'', disabled:false, focus(){}, innerHTML:'',
+                style:{}, value:'', disabled:false, innerHTML:'',
+                focus() { if (doc.activeElement !== this) { doc.activeElement=this; this.onfocus?.(); } },
+                blur() { if (doc.activeElement === this) { doc.activeElement=null; this.onblur?.(); } },
                 append(row) {
                     row.isConnected=true;
                     this.innerHTML+=row.html;
@@ -26,10 +30,13 @@ function setup(t, mode = 'st') {
                         this.innerHTML=this.innerHTML.replace(row.html,'');
                     };
                 },
-                classList:{remove(){},toggle(){}},
+                classList:{add(){},remove(){},toggle(){}},
                 querySelector:()=>icon, querySelectorAll:()=>[], icon,
                 setAttribute(key, value) {this[key] = value;},
-                addEventListener(event, fn) {this[event]=fn;},
+                addEventListener(event, fn) {
+                    if (event === 'focus' || event === 'blur') this['on'+event]=fn;
+                    else this[event]=fn;
+                },
             };
             elements.set(id, el);
         }
@@ -50,7 +57,7 @@ function setup(t, mode = 'st') {
         stopGeneration: t.mock.fn(),
     };
     const deps = {
-        ...rules, ...stickers, user_avatar:'', power_user:{}, getContext:()=>ctx, document:doc, window:doc, extension_settings:{}, saveSettingsDebounced(){},
+        ...rules, ...stickers, Wallet, WalletUI, user_avatar:'', power_user:{}, getContext:()=>ctx, document:doc, window:doc, extension_settings:{}, saveSettingsDebounced(){},
         requestAnimationFrame:fn=>fn(),
         event_types:{CHAT_COMPLETION_PROMPT_READY:'prompt',GENERATE_AFTER_DATA:'after'},
         eventSource:{on:(event,fn)=>hooks.set(event,fn),removeListener:event=>hooks.delete(event)},
@@ -79,7 +86,7 @@ function setup(t, mode = 'st') {
         useThread([]);
         readFileAsDataUrl = async image => 'data:image/jpeg;base64,' + await image.text();
         return {requestModelReply, rerollBubbleAt, deleteBubbleAt, renderMessages, useThread, settings:getSettings(),
-          queuePhoto, sendUserSticker, formatPhoneThreadPlainTranscript, turnInput:()=>phoneTurnData.phoneInput,
+          queuePhoto, editBubbleAt, sendUserSticker, recallBubbleAt, quoteMessage, getThreadPreview, formatPhoneThreadPlainTranscript, turnInput:()=>phoneTurnData.phoneInput,
           thread:()=>activeThread, typing:()=>phoneTyping, busy:()=>!!activeReply};
     `);
     const api=load(...Object.values(deps));
@@ -94,61 +101,73 @@ function setup(t, mode = 'st') {
         button:element('pocket-phone-reply'), tick:ms=>t.mock.timers.tick(ms) };
 }
 
-test('only sent bubbles count: 2s for the first of each turn, 1s for every subsequent bubble', async t=>{
+test('every bubble previews the last two seconds without submitting the turn early', async t=>{
     const ui=setup(t);
-    ui.type('你好');
-    ui.tick(4999);
-    assert.deepEqual(ui.visible(),[]);
-    assert.deepEqual(ui.thread(),[]);
-    ui.button.click();
-    ui.tick(1999);
-    assert.deepEqual(ui.visible(),[0]);
-    ui.tick(1);
-    assert.deepEqual(ui.visible(),[0,'typing']);
-    assert.match(ui.html(),/aria-label="对方正在输入"/);
-    assert.equal(ui.busy(),false);
-    ui.tick(2999);
-    ui.input.beforeinput();
-    assert.deepEqual(ui.visible(),[0]);
-    ui.type('在吗');
-    ui.tick(1999);
-    assert.deepEqual(ui.visible(),[0]);
-    ui.tick(1);
-    assert.deepEqual(ui.visible(),[0,'typing']);
-    ui.button.click();
-    ui.tick(999);
-    assert.deepEqual(ui.visible(),[0,1]);
-    ui.tick(1);
-    ui.renderMessages();
-    assert.deepEqual(ui.visible(),[0,1,'typing']);
-    ui.type('出来喝咖啡吗');
-    assert.deepEqual(ui.visible(),[0,1]);
-    ui.button.click();
-    ui.tick(999);
-    assert.deepEqual(ui.visible(),[0,1,2]);
-    ui.tick(1);
-    assert.deepEqual(ui.visible(),[0,1,2,'typing']);
-    ui.tick(3999);
-    await flush();
-    assert.equal(ui.requests.length,0);
+    for (const [i,text] of ['你好','在吗','出来喝咖啡吗'].entries()) {
+        ui.type(text);
+        assert.doesNotMatch(ui.html(),/pp-typing/);
+        ui.tick(2999);
+        assert.equal(ui.input.value,text);
+        assert.doesNotMatch(ui.html(),/pp-typing/);
+        ui.button.click();
+        ui.tick(2999);
+        const sent=Array.from({length:i+1},(_,n)=>n);
+        assert.deepEqual(ui.visible(),sent);
+        ui.tick(1);
+        assert.deepEqual(ui.visible(),[...sent,'typing']);
+        ui.renderMessages();
+        assert.deepEqual(ui.visible(),[...sent,'typing']);
+        ui.tick(1999);
+        assert.equal(ui.busy(),false);
+        assert.equal(ui.requests.length,0);
+    }
     ui.tick(1);
     await flush();
     assert.equal(ui.requests.length,1);
     assert.deepEqual(ui.visible(),[0,1,2,'typing']);
+    assert.match(ui.html(),/aria-label="对方正在输入"/);
     assert.equal(ui.button['aria-label'],'停止回复');
     ui.requests[0].resolve(new Response(sse('<msg>嗨</msg>')));
     await flush();
+    assert.deepEqual(ui.visible(),[0,1,2,3]);
     assert.deepEqual(ui.thread().map(m=>m.text),['你好','在吗','出来喝咖啡吗','嗨']);
-    ui.type('下一轮');
-    ui.button.click();
-    ui.tick(1999);
-    assert.deepEqual(ui.visible(),[0,1,2,3,4]);
-    ui.tick(1);
-    assert.deepEqual(ui.visible(),[0,1,2,3,4,'typing']);
 });
 
+for (const seconds of [3,8,300]) {
+    test(`a ${seconds}s idle draft previews exactly two seconds early and restarts on edit`,async t=>{
+        const ui=setup(t);
+        ui.settings.autoReplySeconds=seconds;
+        const previewAt=(seconds-2)*1000;
+        ui.type('等等');
+        ui.tick(previewAt-1);
+        assert.deepEqual(ui.visible(),[]);
+        ui.tick(1);
+        assert.deepEqual(ui.visible(),['typing']);
+        assert.equal(ui.input.value,'等等');
+        assert.equal(ui.thread().length,0);
+        ui.tick(1999);
+        ui.input.beforeinput();
+        assert.deepEqual(ui.visible(),[]);
+        ui.type('等等我');
+        ui.tick(previewAt-1);
+        assert.deepEqual(ui.visible(),[]);
+        ui.tick(1);
+        assert.deepEqual(ui.visible(),['typing']);
+        ui.tick(1999);
+        await flush();
+        assert.equal(ui.requests.length,0);
+        ui.tick(1);
+        await flush();
+        assert.equal(ui.requests.length,1);
+        assert.deepEqual(ui.visible(),[0,'typing']);
+        assert.equal(ui.thread()[0].text,'等等我');
+        ui.button.click();
+        assert.deepEqual(ui.visible(),[0]);
+    });
+}
+
 for (const seconds of [1,2]) {
-    test(`a ${seconds}s reply deadline takes precedence over the preview with no stale dots`, async t=>{
+    test(`a ${seconds}s reply deadline displays dots only during generation`, async t=>{
         const ui=setup(t);
         ui.settings.autoReplySeconds=seconds;
         ui.type('第一条');
@@ -166,13 +185,11 @@ for (const seconds of [1,2]) {
     });
 }
 
-test('Enter starts the 2s pause, while IME, cursor movement and tapping restart the wait', async t=>{
+test('Enter starts the idle timer, while IME, cursor movement and tapping restart the wait', async t=>{
     const ui=setup(t);
     ui.type('先说一句');
     ui.input.keydown({key:'Enter',preventDefault(){}});
-    ui.tick(1999);
-    assert.deepEqual(ui.visible(),[0]);
-    ui.tick(3000);
+    ui.tick(4999);
     assert.deepEqual(ui.visible(),[0,'typing']);
     ui.input.compositionstart();
     assert.deepEqual(ui.visible(),[0]);
@@ -180,9 +197,7 @@ test('Enter starts the 2s pause, while IME, cursor movement and tapping restart 
     ui.input.value='再说一句';
     ui.input.compositionend();
     for (const action of [()=>ui.input.pointerdown(),()=>ui.input.keydown({key:'ArrowLeft'})]) {
-        ui.tick(1999);
-        assert.deepEqual(ui.visible(),[0]);
-        ui.tick(3000);
+        ui.tick(4999);
         assert.deepEqual(ui.visible(),[0,'typing']);
         action();
         assert.deepEqual(ui.visible(),[0]);
@@ -197,14 +212,138 @@ test('Enter starts the 2s pause, while IME, cursor movement and tapping restart 
     ui.button.click();
 });
 
-test('empty draft, Escape, background, chat switch and manual mode clear idle timers', async t=>{
+test('soft keyboard hints pause before text appears and a final commit restores the full wait', async t=>{
+    const ui=setup(t);
+    ui.type('先说一句');
+    ui.button.click();
+    for (const event of [{key:'Process'}, {key:'Unidentified'}, {which:229}, {key:'Dead'}]) {
+        ui.tick(3000);
+        assert.deepEqual(ui.visible(),[0,'typing']);
+        ui.input.keydown(event);
+        ui.input.keyup(event);
+        assert.deepEqual(ui.visible(),[0]);
+        ui.tick(10000);
+        assert.equal(ui.busy(),false);
+        ui.type('还在');
+    }
+    ui.input.compositionupdate();
+    ui.input.input({inputType:'insertCompositionText',isComposing:true});
+    ui.tick(10000);
+    assert.deepEqual(ui.visible(),[0]);
+    ui.input.compositionend();
+    ui.tick(3000);
+    ui.input.input({inputType:'insertCompositionText'});
+    ui.tick(6000);
+    assert.deepEqual(ui.visible(),[0]);
+    ui.input.compositionupdate();
+    ui.input.value='还在写';
+    ui.input.input({inputType:'insertFromComposition',isComposing:false});
+    ui.tick(3000);
+    assert.deepEqual(ui.visible(),[0,'typing']);
+    ui.input.compositionstart();
+    ui.input.compositionend();
+    ui.input.input({inputType:'insertCompositionText',isComposing:false});
+    ui.tick(4999);
+    assert.equal(ui.busy(),false);
+    ui.tick(1);
+    await flush();
+    assert.equal(ui.requests.length,1);
+    assert.equal(ui.thread()[1].text,'还在写');
+    ui.button.click();
+});
+
+test('caret changes restart both deadlines even without a keystroke, duplicate events do not', async t=>{
+    const ui=setup(t);
+    ui.input.focus();
+    ui.type('移动光标');
+    ui.tick(2999);
+    ui.input.selectionStart=ui.input.selectionEnd=1;
+    ui.tick(1);
+    assert.deepEqual(ui.visible(),[]);
+    for (const target of [ui.input,ui.doc]) {
+        ui.tick(3000);
+        assert.deepEqual(ui.visible(),['typing']);
+        ui.input.selectionEnd++;
+        target.selectionchange();
+        assert.deepEqual(ui.visible(),[]);
+    }
+    ui.tick(4999);
+    ui.input.selectionStart=2;
+    ui.tick(1);
+    assert.deepEqual(ui.visible(),[]);
+    ui.tick(2999);
+    ui.doc.selectionchange();
+    ui.input.select();
+    ui.tick(1);
+    assert.deepEqual(ui.visible(),['typing']);
+    ui.tick(2000);
+    await flush();
+    assert.equal(ui.requests.length,1);
+    ui.button.click();
+});
+
+test('a focused draft waits through candidate selection and replies without losing focus', async t=>{
+    const ui=setup(t);
+    ui.input.focus();
+    ui.type('在吗');
+    ui.tick(3000);
+    assert.deepEqual(ui.visible(),['typing']);
+    ui.input.compositionstart();
+    assert.deepEqual(ui.visible(),[]);
+    ui.tick(60000);
+    assert.equal(ui.busy(),false);
+    ui.input.compositionupdate();
+    ui.input.input({isComposing:true,inputType:'insertCompositionText'});
+    ui.tick(60000);
+    assert.deepEqual(ui.visible(),[]);
+    ui.input.value='在吗，等一下';
+    ui.input.compositionend();
+    ui.tick(2999);
+    assert.deepEqual(ui.visible(),[]);
+    ui.tick(1);
+    assert.deepEqual(ui.visible(),['typing']);
+    ui.tick(1999);
+    assert.equal(ui.busy(),false);
+    ui.tick(1);
+    await flush();
+    assert.equal(ui.doc.activeElement,ui.input);
+    assert.equal(ui.requests.length,1);
+    assert.deepEqual(ui.thread().map(m=>m.text),['在吗，等一下']);
+    ui.button.click();
+});
+
+test('focus changes alone never postpone the reply to a sent bubble', async t=>{
+    const ui=setup(t);
+    ui.type('有件事');
+    ui.button.click();
+    assert.equal(ui.doc.activeElement,ui.input);
+    ui.tick(2999);
+    ui.input.blur();
+    ui.tick(1);
+    assert.deepEqual(ui.visible(),[0,'typing']);
+    ui.input.focus();
+    assert.deepEqual(ui.visible(),[0,'typing']);
+    ui.tick(1999);
+    assert.equal(ui.busy(),false);
+    ui.tick(1);
+    await flush();
+    assert.equal(ui.doc.activeElement,ui.input);
+    assert.equal(ui.requests.length,1);
+    assert.deepEqual(ui.thread().map(m=>m.text),['有件事']);
+    ui.button.click();
+});
+
+test('empty draft, Escape, background, chat switch and manual mode clear the idle timer', async t=>{
     const ui=setup(t);
     ui.type('还在输入');
     ui.tick(200);
     ui.type('还在输入中');
-    ui.tick(200);
+    ui.tick(2999);
     assert.deepEqual(ui.visible(),[]);
+    ui.tick(1);
+    assert.deepEqual(ui.visible(),['typing']);
     ui.type('');
+    assert.deepEqual(ui.visible(),[]);
     ui.tick(5000);
     assert.deepEqual(ui.visible(),[]);
     for (const cancel of [
@@ -216,7 +355,7 @@ test('empty draft, Escape, background, chat switch and manual mode clear idle ti
         ui.useThread([]);
         ui.type('第一条');
         ui.button.click();
-        ui.tick(2000);
+        ui.tick(3000);
         assert.deepEqual(ui.visible(),[0,'typing']);
         cancel();
         assert.deepEqual(ui.visible(),[0]);
@@ -364,6 +503,24 @@ test('stop during preset assembly removes hooks before any fetch or fallback',as
     assert.equal(ui.ctx.generateQuietPrompt.mock.callCount(),0);
     assert.equal(ui.ctx.stopGeneration.mock.callCount(),0);
     assert.deepEqual(ui.errors,[]);
+});
+
+test('native retry leaves a disabled wallet rule out of the request', async t => {
+    const ui = setup(t);
+    const chat = [{role:'system', content:'<msg>短信</msg>'}, {role:'user', content:'问题'}];
+    const expected = structuredClone(chat);
+    ui.ctx.generateQuietPrompt = async () => {
+        ui.hooks.get('prompt')({chat, dryRun:false});
+        return '<msg>回复</msg>';
+    };
+    ui.type('问题');
+    const done = ui.requestModelReply();
+    await flush();
+    ui.requests[0].reject(new Error('simulate streaming failure'));
+    await done;
+    assert.deepEqual(ui.errors, []);
+    assert.equal(ui.thread().at(-1).text, '回复');
+    assert.deepEqual(chat, expected);
 });
 
 test('native fallback stops exactly once, without losing the previous reply during reroll',async t=>{
@@ -569,8 +726,38 @@ test('LINE separates local days, keeps legacy messages and marks only answered m
     assert.match(ui.html(), /已发送<time>00:02/);
     ui.settings.phoneTheme = 'mint';
     ui.renderMessages();
-    assert.doesNotMatch(ui.html(), /<time/);
+    assert.match(ui.html(), /pp-sms-time/);
+    assert.doesNotMatch(ui.html(), /pp-line-day/);
     assert.match(ui.html(), /fa-check-double/);
+});
+
+test('iOS groups messages by sender, separates time gaps and keeps one outgoing receipt', t=>{
+    const ui = setup(t);
+    t.mock.timers.setTime(new Date(2027, 0, 1, 0, 8).getTime());
+    ui.settings.phoneTheme = 'ios';
+    const messages = [
+        {role:'char', text:'legacy'},
+        {role:'char', text:'hi', ts:Date.now() - 9*60000},
+        {role:'char', text:'happy new year', ts:Date.now() - 8*60000},
+        {role:'user', text:'you too', ts:Date.now() - 7*60000},
+        {role:'user', text:'thanks', ts:Date.now() - 6*60000},
+        {role:'user', text:'one more thing', ts:Date.now(), pending:true},
+    ];
+    ui.useThread(messages);
+    ui.renderMessages();
+    assert.deepEqual(ui.visible(), [0,1,2,3,4,5]);
+    assert.deepEqual([...ui.html().matchAll(/pp-ios-time">([^<]+)/g)].map(match=>match[1]),
+        ['昨天 23:59','今天 00:00','今天 00:08']);
+    assert.equal(ui.html().match(/pp-ios-joined/g)?.length, 1);
+    assert.equal(ui.html().match(/pp-ios-status/g)?.length, 1);
+    assert.match(ui.html(), /pp-ios-status">已发送/);
+    messages.at(-1).pending = false;
+    ui.useThread([...messages, {role:'char', text:'go ahead', ts:Date.now()}]);
+    ui.renderMessages();
+    assert.match(ui.html(), /pp-ios-status">已读/);
+    ui.settings.phoneTheme = 'line';
+    ui.renderMessages();
+    assert.doesNotMatch(ui.html(), /pp-ios-/);
 });
 
 test('one paper plane queues multiple bubbles without early requests or double-tap sends', async t=>{
@@ -625,7 +812,7 @@ test('with automatic replies off only a separate empty tap submits all queued bu
     assert.equal(ui.button['aria-label'],'停止回复');
     await flush(); // Custom connections now assemble the same preset asynchronously.
     assert.equal(ui.requests.length,1);
-    assert.equal(JSON.parse(ui.requests[0].body).messages[0].content, 'first\nsecond');
+    assert.equal(JSON.parse(ui.requests[0].body).messages.find(m=>m.role==='user').content, 'first\nsecond');
     assert.deepEqual(ui.thread().map(m=>m.text),['first','second']);
     assert.equal(ui.input.value,'');
     assert.equal(ui.button['aria-label'],'停止回复');
@@ -680,7 +867,7 @@ test('failed turns can be dismissed or retried, retaining pending messages and u
     ui.requests[2].resolve(new Response(sse('<msg>ok</msg>')));
     await flush();
     assert.deepEqual(ui.thread().map(m=>m.text),['保留这条','别丢这条','ok']);
-    for (const req of ui.requests) assert.equal(JSON.parse(req.body).messages[0].content, '别丢这条');
+    for (const req of ui.requests) assert.equal(JSON.parse(req.body).messages.find(m=>m.role==='user').content, '别丢这条');
 });
 
 test('reroll recalculates the selected index after deleting earlier errors',async t=>{
@@ -697,22 +884,108 @@ test('reroll recalculates the selected index after deleting earlier errors',asyn
 
 const photoPath = n => '/user/images/pocket-phone/pp_' + String(n).padStart(32, '0') + '.jpg';
 const jpg = data => new Response(data, {headers:{'Content-Type':'image/jpeg'}});
-test('photo and sticker previews share a single avatar row without starting a request', async t=>{
+test('description cards keep the draft with its quote and can be edited or recalled', async t=>{
+    const ui=setup(t);
+    ui.settings.autoReplyEnabled=false;
+    ui.queuePhoto(null,'  ');
+    ui.queuePhoto(null,'<img>');
+    assert.deepEqual(ui.thread(),[]);
+    ui.quoteMessage({role:'char',text:'看到了吗'});
+    ui.type('刚看到');
+    ui.queuePhoto(null,' 一只小猫  ');
+    const photo=ui.thread()[0];
+    assert.equal(photo.role,'user');
+    assert.equal(photo.quote,undefined);
+    assert.equal(photo.photoPath,undefined);
+    assert.equal(photo.photoSummary,'一只小猫');
+    assert.match(ui.html(),/class="pp-photo" data-media-act="expand"/);
+    assert.doesNotMatch(ui.html(),/一只小猫|pp-user-photo/);
+    assert.equal(ui.getThreadPreview({threads:[{messages:ui.thread()}]}),'[照片]');
+    ui.editBubbleAt(0);
+    ui.doc.getElementById('pp-edit-bubble-text').value='小猫趴在窗台上';
+    ui.doc.getElementById('pp-modal-ok').onclick();
+    assert.equal(rules.messageContent(photo),'[照片] 小猫趴在窗台上');
+    ui.button.click();
+    assert.equal(ui.thread()[1].quote.text,'看到了吗');
+    ui.quoteMessage(photo);
+    ui.queuePhoto(null,'楼下有一只狗');
+    assert.equal(ui.thread()[2].quote.photo,true);
+    assert.match(rules.messageContent(ui.thread()[2]),/回复「\[照片\] 小猫趴在窗台上」：\[照片\] 楼下有一只狗/);
+    t.mock.method(Math,'random',()=>0);
+    ui.recallBubbleAt(0);
+    assert.equal(ui.thread()[2].quote,undefined);
+    assert.doesNotMatch(ui.formatPhoneThreadPlainTranscript(),/窗台/);
+    ui.tick(10000);
+    await flush();
+    assert.equal(ui.requests.length,0);
+});
+
+for (const mode of ['st','custom']) {
+    test(mode+' sends handwritten photo descriptions as text only on idle reply and reroll',async t=>{
+        const ui=setup(t,mode);
+        ui.queuePhoto(null,' 日落时的海边 ');
+        ui.tick(2999);
+        assert.deepEqual(ui.visible(),[0]);
+        ui.tick(1);
+        assert.deepEqual(ui.visible(),[0,'typing']);
+        ui.tick(1999);
+        assert.equal(ui.requests.length,0);
+        ui.tick(1);
+        await flush();
+        for (const i of [0,1]) {
+            if (i) {
+                ui.useThread(JSON.parse(JSON.stringify(ui.thread())));
+                void ui.rerollBubbleAt(1);
+                await flush();
+            }
+            assert.equal(ui.requests.length,i+1);
+            const req=ui.requests[i];
+            assert.doesNotMatch(req.body,/image_url|photo_memory|base64|pocket-phone\//);
+            assert.equal(JSON.parse(req.body).messages.find(m=>m.role==='user').content,'[照片] 日落时的海边');
+            req.resolve(new Response(sse('<msg>好漂亮</msg>')));
+            await flush();
+        }
+        assert.match(ui.formatPhoneThreadPlainTranscript(),/\[照片\] 日落时的海边/);
+        assert.deepEqual(ui.errors,[]);
+    });
+
+    test(mode+' only attaches real photos in a mixed batch and never overwrites a hand-written description',async t=>{
+        const ui=setup(t,mode);
+        ui.settings.autoReplyEnabled=false;
+        ui.queuePhoto(null,'画里的猫');
+        ui.queuePhoto(photoPath(1));
+        ui.queuePhoto(null,'沙发上的猫');
+        const done=ui.requestModelReply();
+        await flush();
+        assert.equal(ui.requests[0].url,photoPath(1));
+        ui.requests[0].resolve(jpg('YWFh'));
+        await flush();
+        assert.equal(ui.requests.length,2);
+        const req=ui.requests[1];
+        const messages=JSON.parse(req.body).messages;
+        assert.equal(messages.find(m=>m.role==='user').content,'[照片] 画里的猫\n[照片]\n[照片] 沙发上的猫');
+        assert.equal(messages.at(-1).content.filter(p=>p.type==='image_url').length,1);
+        req.resolve(new Response(sse('<photo_memory id="1">树上的猫</photo_memory><msg>三只猫！</msg>')));
+        await done;
+        assert.deepEqual(ui.thread().slice(0,3).map(m=>m.photoSummary),['画里的猫','树上的猫','沙发上的猫']);
+        assert.deepEqual(ui.errors,[]);
+    });
+}
+
+test('photo and sticker previews share the same timing and leave no extra avatar row', async t=>{
     const ui=setup(t);
     ui.settings.avatarDisplayMode='both';
     ui.queuePhoto(photoPath(1));
-    ui.tick(1999);
+    ui.tick(2999);
     assert.deepEqual(ui.visible(),[0]);
     ui.tick(1);
     assert.deepEqual(ui.visible(),[0,'typing']);
-    ui.tick(2900);
     ui.sendUserSticker({meaning:'挥手',url:'https://example.org/wave.png'});
-    ui.tick(999);
+    ui.tick(2999);
     assert.deepEqual(ui.visible(),[0,1]);
     ui.tick(1);
     assert.deepEqual(ui.visible(),[0,1,'typing']);
     assert.equal((ui.html().match(/pp-msg-row char/g)||[]).length,1);
-    ui.tick(3999);
     ui.input.compositionstart();
     assert.deepEqual(ui.visible(),[0,1]);
     assert.doesNotMatch(ui.html(),/pp-msg-row char/);
@@ -734,7 +1007,7 @@ for (const mode of ['st', 'custom']) {
             const done = i ? ui.rerollBubbleAt(3) : ui.requestModelReply();
             await flush();
             const req = ui.requests[i];
-            assert.equal(JSON.parse(req.body).messages[0].content, expected);
+            assert.equal(JSON.parse(req.body).messages.find(m=>m.role==='user').content, expected);
             req.resolve(new Response(sse('<msg>好</msg>')));
             await done;
         }
@@ -759,7 +1032,7 @@ for (const mode of ['st', 'custom']) {
         assert.equal(ui.requests.length, 3);
         const req = ui.requests[2];
         const messages = JSON.parse(req.body).messages;
-        assert.equal(messages[0].content, '[照片]\n哪个好？\n[照片]');
+        assert.equal(messages.find(m=>m.role==='user').content, '[照片]\n哪个好？\n[照片]');
         const last = messages.at(-1);
         assert.equal(last.role, 'user');
         assert.deepEqual(last.content.filter(p => p.type === 'image_url').map(p => p.image_url.url),
@@ -783,7 +1056,7 @@ for (const mode of ['st', 'custom']) {
         await flush();
         assert.equal(ui.requests.length,4);
         assert.doesNotMatch(ui.requests[3].body, /image_url|photo_memory|base64/);
-        assert.equal(JSON.parse(ui.requests[3].body).messages[0].content, '[照片] 蓝色帽子\n哪个好？\n[照片] 粉色帽子');
+        assert.equal(JSON.parse(ui.requests[3].body).messages.find(m=>m.role==='user').content, '[照片] 蓝色帽子\n哪个好？\n[照片] 粉色帽子');
         ui.requests[3].resolve(new Response(sse('<msg>都好</msg>')));
         await redo;
         assert.equal(ui.thread().at(-1).text,'都好');
@@ -840,3 +1113,180 @@ test('photo memories stay out of thinking, nested messages and plain text even o
     assert.equal(parser.getThinking(),'检查');
     assert.equal(Array.from(rules.photoDescription('🌷'.repeat(151))).length,140);
 });
+
+test('five-minute or main-chat gaps produce display-only separators in all themes',t=>{
+    const ui=setup(t);
+    const start=new Date(2027,4,20,12,0).getTime();
+    t.mock.timers.setTime(start+8*60000);
+    const sms=[0,1,2,7].map((minute,i)=>({role:i%2?'char':'user',text:'hello',ts:start+minute*60000}));
+    ui.ctx.chat=[{mes:'main turn',send_date:start+90000}];
+    ui.useThread(sms);
+    for(const theme of ['ink','mint','garden','bunny-post','cherry-tea','mono','line','ios']){
+        ui.settings.phoneTheme=theme;
+        ui.renderMessages();
+        assert.equal(ui.html().match(/class="pp-(?:ios-time|line-day|sms-time)"/g)?.length,3,theme);
+        assert.deepEqual(ui.visible(),[0,1,2,3]);
+        assert.doesNotMatch(ui.formatPhoneThreadPlainTranscript(),/12:|今天|main turn/);
+    }
+});
+
+for (const mode of ['st', 'custom']) {
+    test(mode + ' uses only the edited recall instructions and freezes each recall at its own percentage', async t => {
+        const ui = setup(t, mode);
+        const override = ui.settings.characterOverrides['char:A'] = { recallSeenPercent: 0 };
+        ui.ctx.generate = async () => ui.hooks.get('prompt')({chat:[
+            {role:'user', content:'自定义规则 <撤回>原话</撤回>'},
+            {role:'user', content:ui.turnInput()},
+        ]});
+        for (const [idx, text] of ['不许看到', '可以看到'].entries()) {
+            override.recallSeenPercent = idx * 100;
+            ui.type(text);
+            ui.button.click();
+            ui.recallBubbleAt(idx);
+        }
+        override.recallSeenPercent = 0;
+        ui.tick(5000);
+        await flush();
+        const req = ui.requests[0];
+        assert.equal(req.body.split('<撤回>').length, 2);
+        assert.match(req.body, /自定义规则/);
+        assert.doesNotMatch(req.body, /不许看到/);
+        assert.equal(JSON.parse(req.body).messages.at(-1).content, '用户撤回了一条消息\n用户撤回了一条消息：可以看到');
+        req.resolve(new Response(sse('<msg>嗯</msg>')));
+        await flush();
+    });
+
+    test(mode + ' recalls are stable across the idle deadline, actual requests, history and reroll', async t => {
+        const ui = setup(t, mode);
+        ui.type('隐藏这句');
+        ui.button.click();
+        ui.quoteMessage(ui.thread()[0]);
+        ui.type('这句照发');
+        ui.button.click();
+        ui.type('看得到的原文');
+        ui.button.click();
+        ui.tick(3500); // The idle ellipsis is not a submitted request.
+        const random = t.mock.method(Math, 'random', () => 0.1);
+        ui.recallBubbleAt(0);
+        random.mock.mockImplementation(() => 0.9);
+        ui.recallBubbleAt(2);
+        assert.equal(random.mock.callCount(), 2);
+        random.mock.restore();
+        assert.doesNotMatch(ui.html(), /隐藏这句|看得到的原文/);
+        assert.equal(ui.thread()[1].quote, undefined);
+        ui.tick(5000);
+        await flush();
+        const input = '用户撤回了一条消息\n这句照发\n用户撤回了一条消息：看得到的原文';
+        assert.equal(ui.requests.length, 1);
+        const req = ui.requests[0];
+        assert.equal(JSON.parse(req.body).messages.find(m=>m.role==='user').content, input);
+        assert.doesNotMatch(req.body, /<撤回>.*<\/撤回>/);
+        assert.doesNotMatch(req.body, /隐藏这句/);
+        ui.recallBubbleAt(1); // Already generating: this must be UI-only.
+        assert.ok(ui.busy());
+        assert.doesNotMatch(ui.html(), /这句照发/);
+        req.resolve(new Response(sse('<撤回>秘密内容</撤回>')));
+        await flush();
+        assert.equal(ui.thread().at(-1).recall, 'char');
+        assert.match(ui.html(), /对方撤回了一条消息.*偷看/);
+        assert.doesNotMatch(ui.html(), /秘密内容/);
+        assert.equal(ui.getThreadPreview({threads:[{messages:ui.thread()}]}), '对方撤回了一条消息');
+        assert.match(ui.formatPhoneThreadPlainTranscript(), /这句照发/);
+        assert.doesNotMatch(ui.formatPhoneThreadPlainTranscript(), /隐藏这句/);
+        ui.useThread(JSON.parse(JSON.stringify(ui.thread())));
+        const retry = ui.rerollBubbleAt(3);
+        await flush();
+        assert.equal(JSON.parse(ui.requests[1].body).messages.find(m=>m.role==='user').content, input);
+        ui.requests[1].resolve(new Response(sse('<msg>晚安</msg>')));
+        await retry;
+        assert.deepEqual(ui.errors, []);
+    });
+}
+
+test('a hidden photo is never fetched or attached, even after stopping and retrying', async t => {
+    const ui = setup(t);
+    ui.settings.autoReplyEnabled = false;
+    ui.queuePhoto(photoPath(1));
+    const random = t.mock.method(Math, 'random', () => 0);
+    ui.recallBubbleAt(0);
+    random.mock.restore();
+    ui.tick(9000);
+    assert.equal(ui.requests.length, 0);
+    for (const i of [0, 1]) {
+        const done = ui.requestModelReply();
+        await flush();
+        const req = ui.requests[i];
+        assert.notEqual(req.url, photoPath(1));
+        assert.doesNotMatch(req.body, /image_url|photo_memory|base64/);
+        assert.equal(JSON.parse(req.body).messages.find(m=>m.role==='user').content, '用户撤回了一条消息');
+        if (!i) {
+            ui.button.click();
+            assert.equal(req.signal.aborted, true);
+            req.reject(req.signal.reason);
+        } else req.resolve(new Response(sse('<msg>嗯？</msg>')));
+        await done;
+    }
+    assert.deepEqual(ui.errors, []);
+});
+
+for (const mode of ['st', 'custom']) {
+    test(mode + ' sends the edited payment rule only while its preset entry is enabled', async t => {
+        const ui = setup(t, mode);
+        const preset = JSON.parse(readFileSync(new URL('../预设/口袋小手机预设-v1.2.json', import.meta.url)));
+        const id = 'pp_phone_wallet';
+        const entry = preset.prompts.find(p => p.identifier === id);
+        const row = preset.prompt_order[1].order.find(p => p.identifier === id);
+        const original = entry.content;
+        const own = '测试规则 <转账>1</转账>';
+        ui.ctx.generate = async () => ui.hooks.get('prompt')({chat:[
+            {role:'system', content:'<msg>短信</msg>'},
+            ...(row.enabled ? [{role:entry.role,content:entry.content}] : []),
+            {role:'user',content:ui.turnInput()},
+        ]});
+        for (const [index, expected] of [original, own, null, own].entries()) {
+            if (index === 1) entry.content = own;
+            row.enabled = expected !== null;
+            ui.type('你好' + index);
+            const done = ui.requestModelReply();
+            await flush();
+            const request = ui.requests[index];
+            const text = JSON.parse(request.body).messages.map(m => m.content).join('\n');
+            assert.equal(text.split(original).length - 1, Number(expected === original));
+            assert.equal(text.split(own).length - 1, Number(expected === own));
+            request.resolve(new Response(sse('<msg>嗯</msg>')));
+            await done;
+        }
+        assert.deepEqual(ui.errors, []);
+    });
+
+    test(mode + ' payment tags only create incoming offers, with no preset instruction and one receipt', async t => {
+        const ui = setup(t, mode);
+        ui.type('<转账>12</转账>');
+        const done = ui.requestModelReply();
+        await flush();
+        const request = ui.requests[0];
+        const messages = JSON.parse(request.body).messages;
+        assert.deepEqual(messages, [{role:'user', content:'<转账>12</转账>'}]);
+        request.stream();
+        request.write(sse('<红包>5'));
+        await flush();
+        assert.ok(!ui.thread().some(m => m.payment));
+        request.write(sse('2.13 生日快乐</红包>') + 'data: [DONE]\n\n');
+        await done;
+        assert.equal(ui.thread().length, 2);
+        assert.equal(ui.thread()[0].payment, undefined);
+        const gift = ui.thread()[1];
+        assert.ok(Wallet.validPayment(gift.payment));
+        assert.equal(gift.payment.cents, 5213);
+        assert.equal(ui.settings.wallet.length, 0);
+        assert.match(ui.html(), /pp-pay-card/);
+        assert.equal(Wallet.acceptPayment(ui.settings.wallet, gift, 'char:A', 'Alice'), '');
+        const retry = ui.rerollBubbleAt(0);
+        await flush();
+        assert.equal(ui.requests.length, 1);
+        await retry;
+        assert.ok(Wallet.acceptPayment(ui.settings.wallet, gift, 'char:A', 'Alice'));
+        assert.equal(Wallet.walletBalance(ui.settings.wallet), 5213);
+        assert.deepEqual(ui.errors, []);
+    });
+}

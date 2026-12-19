@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { webcrypto } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import * as Wallet from '../wallet.js';
 import * as stickers from '../stickers.js';
 import { createIdleReply } from '../conversation.js';
 import { createVoiceKeyStore } from '../voice-keys.js';
@@ -90,7 +91,7 @@ function backupUI(store, account, initial = {}, confirm = true) {
     const input = { value: '' };
     const doc = { addEventListener() {}, getElementById: () => input };
     const env = {
-        ...stickers, createIdleReply, getCurrentUserHandle: () => account, createVoiceKeyStore: () => store,
+        ...stickers, Wallet, createIdleReply, getCurrentUserHandle: () => account, createVoiceKeyStore: () => store,
         extension_settings: { 'st-pocket-phone': initial }, saveSettingsDebounced() {},
         window: { ...doc, confirm: () => confirm }, document: doc,
         toastr: { success() {}, error: text => errors.push(text) },
@@ -171,4 +172,23 @@ test('cancel, invalid records and storage failure leave existing keys and settin
     await ui.restore(JSON.stringify({...backup,version:1}));
     assert.equal(ui.settings.apiKey,'replacement');
     assert.equal(await store.read(...cn),'original');
+});
+
+test('wallet backup roundtrip preserves settled records, rejects duplicates, and supports old backups', async () => {
+    const store = createVoiceKeyStore(database(), webcrypto);
+    const gift = { id:'gift', kind:'packet', cents:8800, note:'生日快乐', flow:'in', ts:1000, key:'char:A', peer:'A' };
+    const sender = backupUI(store, 'owner', {wallet:[gift]});
+    const raw = await sender.serialize(false);
+    const recipient = backupUI(store, 'owner');
+    await recipient.restore(raw);
+    assert.deepEqual(recipient.errors, []);
+    assert.deepEqual(recipient.settings.wallet, [gift]);
+    const backup = JSON.parse(raw);
+    delete backup.data.wallet;
+    await recipient.restore(JSON.stringify(backup));
+    assert.deepEqual(recipient.settings.wallet, [gift]);
+    backup.data.wallet = [gift, gift];
+    await recipient.restore(JSON.stringify(backup));
+    assert.equal(recipient.errors.length, 1);
+    assert.deepEqual(recipient.settings.wallet, [gift]);
 });

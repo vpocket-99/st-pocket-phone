@@ -246,19 +246,6 @@
       "content": "[用户信息]\n以下资料仅供理解对方的背景与偏好。角色只能提及自己在故事中已经知道的事。切勿代用户发言、决定动作或感受，也别整句复述或挪用对方的话。\n<user_persona>\n姓名：{{user}}\n{{persona}}\n</user_persona>"
     },
     {
-      "identifier": "sms_pinned_memory",
-      "name": "置顶记忆",
-      "role": "user",
-      "system_prompt": false,
-      "marker": false,
-      "injection_position": 0,
-      "injection_depth": 4,
-      "injection_order": 100,
-      "injection_trigger": [],
-      "forbid_overrides": true,
-      "content": "希望角色记住的共同经历或补充记忆（如有）：\n{{getvar::sms_pinned_memory}}"
-    },
-    {
       "identifier": "sms_memory",
       "name": "短信长期记忆",
       "role": "system",
@@ -599,10 +586,6 @@
           "enabled": true
         },
         {
-          "identifier": "sms_pinned_memory",
-          "enabled": true
-        },
-        {
           "identifier": "sms_memory",
           "enabled": true
         },
@@ -761,10 +744,6 @@
         },
         {
           "identifier": "sms_user_persona",
-          "enabled": true
-        },
-        {
-          "identifier": "sms_pinned_memory",
           "enabled": true
         },
         {

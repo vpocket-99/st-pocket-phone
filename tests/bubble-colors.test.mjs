@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { bubbleTextColor } from '../phone-ui.js';
 
 const source = readFileSync(new URL('../index.js', import.meta.url), 'utf8');
 const logic = source.slice(source.indexOf('function bubbleColorOverrides('), source.indexOf('function newLocalId('));
@@ -30,11 +31,11 @@ function setup(bubbleColors) {
             fields['[data-color-reset="' + role + '"]'] = new EventTarget();
         }
     };
-    const api = new Function('document', 'openModal', 'getSettings', 'themeBubbleColors', logic + editor + `
+    const api = new Function('bubbleTextColor', 'document', 'openModal', 'getSettings', 'themeBubbleColors', logic + editor + `
         const toastr = null;
         function persistSettingsNow() {}
         return { edit: openBubbleColorEditor, apply: applyBubbleColorVars };
-    `)(document, open, () => settings, () => theme);
+    `)(bubbleTextColor, document, open, () => settings, () => theme);
     api.apply();
     return {
         ...api, settings, theme, classes, styles,

@@ -36,7 +36,8 @@ function setup(t, chat=[], settings={}) {
         syncMemoryPage = unmountStPresetUi = stopPhoneOverlayGuard = exitPhonePresetSession = () => {};
         compressPhoneTranscript = summarize;
         loadThread();
-        return {thread:activeThread, setMemory:setPhoneMemorySummary, state:getPhoneImportState(),
+        return {thread:activeThread, visit:()=>{phoneVisits=new WeakMap();beginPhoneVisit(activeThread);}, batch:phoneBatch,
+            summary:getPhoneMemorySummary, setMemory:setPhoneMemorySummary, state:getPhoneImportState(),
             close:closePhone, auto:()=>importPhoneThreadToMainChat({auto:true}),
             manual:()=>importPhoneThreadToMainChat({force:true})};
     `)(...Object.values(deps));
@@ -116,19 +117,80 @@ test('recognize old bare phone tags and ignore unrelated messages',async t=>{
     assert.equal(ui.chat[2].mes,wrapper('Alex: 早安'));
 });
 
-test('compressed memory gets the same wrapper and identical recompression is skipped',async t=>{
+function rounds(ui, n, label='') {
+    for (let i=1; i<=n; i++) {
+        const add = (role, text) => ui.thread.push({role, text:label+text, ts:ui.thread.length+1,
+            ...(role==='user'?{}:{replyGroupId:label+'reply'+i})});
+        add('user','U'+i+'a');
+        add('user','U'+i+'b');
+        add('char','A'+i+'a');
+        add('voice','A'+i+'b');
+        add('sticker','A'+i+'c');
+    }
+}
+
+test('the current visit alone triggers summary and keeps five full exchanges plus pending originals',async t=>{
+    const ui=setup(t);
+    rounds(ui,8,'old');
+    ui.setMemory('old long-term memory');
+    ui.visit();
+    rounds(ui,7);
+    ui.thread.push({role:'user',text:'pending',pending:true,ts:76});
+    ui.thread.push({role:'meta',text:'error'});
+    ui.ctx.getTokenCountAsync.mock.mockImplementation(async()=>10001);
+    await Promise.all([ui.auto(),ui.auto(),ui.close()]);
+    const counted=ui.ctx.getTokenCountAsync.mock.calls[0].arguments[0];
+    assert.doesNotMatch(counted,/old|error|Lin:|Alex:|phoneMemory/);
+    assert.match(counted,/U1a[\s\S]*A7c[\s\S]*pending/);
+    assert.equal(ui.summarize.mock.callCount(),1);
+    const prompt=ui.summarize.mock.calls[0].arguments[0];
+    assert.match(prompt,/U1a[\s\S]+A2c/);
+    assert.doesNotMatch(prompt,/old|U3a|pending/);
+    const body=ui.chat[0].mes;
+    assert.match(body,/<phone>\n【短信摘要】\n摘要\n\n【最近短信原文】\nLin: U3a/);
+    assert.doesNotMatch(body,/old|U2a|A2c/);
+    assert.equal(body.match(/(?:Lin|Alex): /g).length,26);
+    assert.match(body,/A7c\nLin: pending\n<\/phone>/);
+    assert.equal(ui.summary(),'摘要');
+    assert.equal(ui.state.lastMsgTs,76);
+    await ui.close();
+    assert.equal(ui.chat.length,1);
+    ui.visit();
+    rounds(ui,6,'second');
+    await ui.auto();
+    assert.equal(ui.summarize.mock.callCount(),2);
+    assert.equal(ui.chat.length,2);
+    assert.match(ui.chat[1].mes,/secondU2a/);
+    assert.doesNotMatch(ui.chat[1].mes,/pending/);
+    assert.equal(ui.ctx.getTokenCountAsync.mock.calls.at(-1).arguments[0].includes('pending'),false);
+});
+
+test('at the threshold write raw, ignore translations, and never discard new messages after a saved summary',async t=>{
+    const ui=setup(t);
+    ui.setMemory('已有摘要');
+    ui.settings.memoryTokenLimit=1500;
+    ui.visit();
+    rounds(ui,6);
+    ui.thread.at(-3).text+=' <i18n>重复译文</i18n>';
+    ui.ctx.getTokenCountAsync.mock.mockImplementation(async()=>1500);
+    assert.equal((await ui.auto()).mode,'raw');
+    assert.doesNotMatch(ui.ctx.getTokenCountAsync.mock.calls[0].arguments[0],/重复译文/);
+    assert.match(ui.chat[0].mes,/U1a[\s\S]*A6c/);
+    ui.thread.push({role:'user',text:'又来一条',ts:31});
+    await ui.auto();
+    assert.equal(ui.ctx.getTokenCountAsync.mock.calls.at(-1).arguments[0],'又来一条');
+    assert.equal(ui.chat[1].mes,wrapper('Lin: 又来一条'));
+    assert.equal(ui.summarize.mock.callCount(),0);
+});
+
+test('five or fewer turns stay raw even when over budget and on old threads without reply IDs',async t=>{
     const ui=setup(t);
     ui.ctx.getTokenCountAsync.mock.mockImplementation(async()=>999999);
-    ui.thread.push({role:'user',text:'a',ts:1});
-    await Promise.all([ui.auto(),ui.auto(),ui.close()]);
-    assert.equal(ui.summarize.mock.callCount(),1);
-    assert.equal(ui.chat[0].mes,wrapper('摘要'));
-    ui.thread.push({role:'char',text:'b',ts:2});
-    await ui.close();
-    await ui.close();
-    assert.equal(ui.summarize.mock.callCount(),2);
-    assert.equal(ui.chat.length,1);
-    assert.equal(ui.state.lastMsgTs,2);
+    rounds(ui,5);
+    ui.thread.forEach(m=>delete m.replyGroupId);
+    assert.equal((await ui.auto()).mode,'raw');
+    assert.equal(ui.summarize.mock.callCount(),0);
+    assert.equal(ui.chat[0].mes.match(/(?:Lin|Alex): /g).length,25);
     ui.setMemory('更新摘要');
     await ui.manual();
     await ui.close();
@@ -136,12 +198,26 @@ test('compressed memory gets the same wrapper and identical recompression is ski
     assert.equal(ui.chat[1].mes,wrapper('更新摘要'));
 });
 
+test('failed summary save retries in place and commits only after a successful save',async t=>{
+    const ui=setup(t); ui.visit(); rounds(ui,6);
+    ui.ctx.getTokenCountAsync.mock.mockImplementation(async()=>10001);
+    ui.ctx.saveChat.mock.mockImplementationOnce(async()=>{throw Error('failed');});
+    assert.equal((await ui.auto()).ok,false);
+    assert.equal(ui.summary(),'');
+    assert.equal(ui.state.lastMsgTs,0);
+    assert.equal((await ui.auto()).skipped,true);
+    assert.equal(ui.summary(),'摘要');
+    assert.equal(ui.chat.length,1);
+    assert.equal(ui.summarize.mock.callCount(),1);
+    assert.equal(ui.ctx.saveChat.mock.callCount(),2);
+});
+
 test('a chat switch during compression cannot insert into the newly selected chat',async t=>{
     const ui=setup(t);
     const summary=Promise.withResolvers();
     ui.ctx.getTokenCountAsync.mock.mockImplementation(async()=>999999);
     ui.summarize.mock.mockImplementation(()=>summary.promise);
-    ui.thread.push({role:'user',text:'a',ts:1});
+    rounds(ui,6);
     const task=ui.auto();
     await flush();
     ui.ctx.getCurrentChatId=()=> 'B';
@@ -150,4 +226,17 @@ test('a chat switch during compression cannot insert into the newly selected cha
     assert.equal(ui.chat.length,0);
     assert.equal(ui.state.lastMsgTs,0);
     assert.equal(ui.ctx.saveChat.mock.callCount(),0);
+});
+
+test('main-chat imports do not reveal character recalls or hidden user texts, late recalls keep their original context', async t => {
+    const ui = setup(t);
+    ui.thread.push(
+        {role:'user',text:'藏起的内容',recall:'hidden',ts:1},
+        {role:'user',text:'已经看到',recall:'seen',ts:2},
+        {role:'user',text:'只改界面',recall:'local',ts:3},
+        {role:'char',text:'点击才显示',recall:'char',ts:4},
+    );
+    assert.doesNotMatch(ui.batch().tokenText,/藏起的内容|点击才显示/);
+    await ui.manual();
+    assert.equal(ui.chat[0].mes, wrapper('Lin: 用户撤回了一条消息\nLin: 用户撤回了一条消息：已经看到\nLin: 只改界面\nAlex: [撤回了一条消息]'));
 });

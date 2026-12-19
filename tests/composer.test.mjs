@@ -5,7 +5,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as rules from '../conversation.js';
 import * as stickers from '../stickers.js';
-import { expressionIcon } from '../phone-ui.js';
+import { chatDrawer, expressionIcon } from '../phone-ui.js';
+import { icon as walletIcon } from '../wallet-ui.js';
 
 function setup(t) {
     t.mock.timers.enable({apis:['Date','setTimeout']});
@@ -37,12 +38,73 @@ function setup(t) {
         boundCharacterKey = threadKey();
         useThread([]);
         return { addUserBubble, requestModelReply, useThread, quoteMessage, sendUserSticker, insertEmoji, renderBubbleInnerHtml,
+           bindPanels: root => { composerPanels = bindComposerPanels(root); },
            settings:getSettings(), cancel:()=>idleReply.cancel(), thread:()=>activeThread };
         `);
     const api=load(doc,doc,()=>state,{},()=>{},'',{},calls,...Object.values(deps));
     const type=(text, isComposing=false)=>{ input.value=text; listeners.input({isComposing}); };
     return {api, type, doc, input, calls, listeners, tick:n=>t.mock.timers.tick(n)};
 }
+
+test('chat shortcuts keep the four frequent actions first and the full settings available', () => {
+    const html = chatDrawer(walletIcon);
+    const items = [...html.matchAll(/data-quick="([^"]+)"><span>/g)].map(m => m[1]);
+    assert.deepEqual(items, ['transfer','packet','packs','voice-id','wallet','toggle-multilang','chat-bg','more']);
+    assert.doesNotMatch(html, /undefined/);
+});
+
+test('emoji and shortcuts share the keyboard area, keep drafts paused and never open a dialog', t => {
+    const { api, input, doc, type, calls, tick } = setup(t);
+    const nodes = new Map();
+    const find = selector => {
+        if (selector === '#pocket-phone-input') return input;
+        if (!nodes.has(selector)) nodes.set(selector, {
+            hidden:true, dataset:{}, children:[], querySelector:find, querySelectorAll:()=>[],
+            focus(){},
+            setAttribute(name,value){this[name]=value;}, replaceChildren(){},
+            addEventListener(name,handle){this[name]=handle;},
+        });
+        return nodes.get(selector);
+    };
+    const get = doc.getElementById.bind(doc);
+    doc.getElementById = id => {
+        assert.ok(!id.startsWith('pp-modal'), 'picking expressions must not touch the modal');
+        return get(id);
+    };
+    input.blur = () => {};
+    api.bindPanels(find('root'));
+    const more = find('#pocket-phone-more');
+    const drawer = find('#pp-chat-drawer');
+    const picker = find('#pp-expressions');
+    type('写到一半');
+    tick(4000);
+    more.click();
+    assert.equal(drawer.hidden,false);
+    assert.equal(more['aria-expanded'],'true');
+    tick(6000);
+    find('.pp-expression-toggle').click();
+    assert.ok(drawer.hidden && !picker.hidden);
+    assert.equal(find('.pp-expression-toggle')['aria-expanded'],'true');
+    assert.equal(more['aria-expanded'],'false');
+    assert.equal(picker.dataset.kind,'emoji');
+    tick(6000);
+    assert.deepEqual(calls,[]);
+    assert.equal(input.value,'写到一半');
+    more.click();
+    assert.ok(!drawer.hidden && picker.hidden);
+    more.click();
+    assert.ok(drawer.hidden && picker.hidden);
+    tick(4999);
+    assert.deepEqual(calls,[]);
+    tick(1);
+    assert.deepEqual(calls,[['写到一半']]);
+    find('.pp-expression-toggle').click();
+    doc.getElementById = get;
+    api.useThread([]);
+    assert.ok(drawer.hidden && picker.hidden);
+    assert.equal(find('.pp-expression-toggle')['aria-expanded'],'false');
+    assert.equal(more['aria-expanded'],'false');
+});
 
 test('each theme has its own expression icon and the picker respects its own opt-outs', ()=>{
     const icons = ['ink','mint','bunny-post','cherry-tea','garden','mono','line'].map(expressionIcon);
@@ -96,8 +158,9 @@ test('Emoji replace the selection and multiple insertions restart the idle timer
     input.setRangeText=function(text,start,end,mode){
         assert.equal(mode,'end');
         this.value=this.value.slice(0,start)+text+this.value.slice(end);
-        this.selectionStart=this.selectionEnd=start+text.length;
+        this.selectionStart=this.selectionEnd=0; // Simulate a blurred mobile textarea.
     };
+    input.setSelectionRange=function(start,end){this.selectionStart=start;this.selectionEnd=end;};
     type('你XX呀');
     input.selectionStart=1;
     input.selectionEnd=3;

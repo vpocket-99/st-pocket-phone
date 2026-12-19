@@ -249,6 +249,25 @@ export function lineIcon(id) {
     return svg('24 24', lineIcons[id], 1.7);
 }
 
+export function chatDrawer(walletIcon) {
+    const tools = [
+        ['transfer', '转账', walletIcon('transfer')],
+        ['packet', '发红包', walletIcon('packet')],
+        ['packs', '表情包设置', svg('24 24', '<path d="M20.8 13.5V8a5 5 0 0 0-5-5H8a5 5 0 0 0-5 5v8a5 5 0 0 0 5 5h5.5q1.4 0 2.4-1l4-4q1-1 1-2.5ZM14 21v-3a4 4 0 0 1 4-4h2.8M8.5 9v1m7-1v1m-7 3q2 2.7 5 1.2"/>', 1.7)],
+        ['voice-id', '音色 ID', svg('24 24', '<path d="M2.5 10v4m4.8-9v14M12 2v20m4.7-15v10m4.8-7v4"/>', 2.2)],
+        ['wallet', '我的钱包', walletIcon('wallet')],
+        ['toggle-multilang', '多语言', svg('24 24', '<path d="M2 6h13M8 3v3m4.5 0q-1 8-10 12M5 9q2 4.5 6 6m1 6 5-12 5 12m-8.4-4h6.8"/>', 1.8)],
+        ['chat-bg', '聊天背景', lineIcon('photo')],
+        ['more', '全部设置', penIcon('settings')],
+    ];
+    return `<section id="pp-chat-drawer" aria-label="聊天快捷功能" hidden>
+        <button type="button" class="pp-drawer-grip" data-quick="close" aria-label="收起快捷功能"></button>
+        <div class="pp-drawer-grid">
+            ${tools.map(([action, label, art]) => `<button type="button" ${action === 'more' ? '' : 'aria-haspopup="dialog" '}data-quick="${action}"><span>${art}</span>${label}</button>`).join('')}
+        </div>
+    </section>`;
+}
+
 // Draw at toolbar size so the eyes and smile stay legible at 24 px.
 const expressionFaces = {
     ink: `<path d="M13 2.6C6 2 2 6.6 2.5 12.5S7 22 13 21.4S22.4 16 21.3 10S16.4 2.4 10 2.8"/>
@@ -303,6 +322,36 @@ function lineDock() {
     return `<nav class="pp-line-dock" aria-label="小手机导航">
         ${tabs.map(([tab, text]) => `<button type="button" data-tab="${tab}">${lineIcon(tab)}${text}</button>`).join('')}
     </nav>`;
+}
+
+function iosHome() {
+    const compose = svg('24 24', '<path d="M11 4H5.5A2.5 2.5 0 0 0 3 6.5v12A2.5 2.5 0 0 0 5.5 21h12a2.5 2.5 0 0 0 2.5-2.5V13M9 15l1-4L19 2a2.12 2.12 0 0 1 3 3l-9 9-4 1ZM17.5 3.5l3 3"/>', 1.85);
+    const tools = [
+        ['stickers', '表情包', '<path d="M20.8 14.6A9.4 9.4 0 1 0 14.6 21Q19.6 20 20.8 14.6ZM14 21v-4a3 3 0 0 1 3-3h4M8.5 9v1m6-1v1M7.8 14q1.1 2 3.4 2"/>'],
+        ['preset', '预设', '<path d="M3 6h9m5 0h4M3 12h4m5 0h9M3 18h9m5 0h4"/><circle cx="14.5" cy="6" r="2.3"/><circle cx="9.5" cy="12" r="2.3"/><circle cx="14.5" cy="18" r="2.3"/>'],
+        ['theme', '主题', '<path d="M12 2.5a9.5 9.5 0 1 0 0 19q3 0 2-3.3c-.7-2.5.7-3.5 3-3.5 3.1 0 4.5-1 4.5-4C21.5 6.5 17 2.5 12 2.5Z"/><path d="M6.3 13h.1m2-5h.1m5-1h.1m3.7 3h.1" stroke-width="3"/>'],
+        ['api', 'API', '<path d="m7 8-4.5 4L7 16m10-8 4.5 4-4.5 4M14 5l-4 14"/>'],
+        ['more', '更多', '<circle cx="12" cy="12" r="9.5"/><path d="M7.6 12h.1m4.2 0h.1m4.2 0h.1" stroke-width="3"/>'],
+    ];
+    return `<div class="pp-ios-home">
+        <div class="pp-ios-heading">
+            <h2>信息</h2>
+            <button type="button" data-tab="sms" aria-label="打开当前对话" title="打开当前对话">${compose}</button>
+        </div>
+        <label class="pp-ios-search">${lineIcon('search')}
+            <input type="search" placeholder="搜索" aria-label="搜索联系人和最近信息" autocomplete="off">
+        </label>
+        <div class="pp-ios-recents"></div>
+    </div>
+    <nav class="pp-ios-tools" aria-label="常用功能">
+        ${tools.map(([tab, text, path]) => `<button type="button" data-tab="${tab}">${svg('24 24', path, 1.8)}${text}</button>`).join('')}
+    </nav>`;
+}
+
+function iosModeButton() {
+    const moon = svg('24 24', '<path d="M20.8 14.3A9.35 9.35 0 0 1 9.7 3.2a9.4 9.4 0 1 0 11.1 11.1Z" fill="currentColor"/>', 1.2);
+    const sun = svg('24 24', '<circle cx="12" cy="12" r="4.6" fill="currentColor"/><path d="M12 1v2.6M12 20.4V23M1 12h2.6M20.4 12H23M4.2 4.2l1.9 1.9m11.8 11.8 1.9 1.9M4.2 19.8l1.9-1.9M17.9 6.1l1.9-1.9"/>', 1.8);
+    return `<button type="button" hidden class="pp-toolbar-btn pp-ios-mode" aria-label="夜间模式" aria-pressed="false">${moon}${sun}</button>`;
 }
 
 function monoHome() {
@@ -391,6 +440,8 @@ export function phoneNavigation() {
             <button type="button" class="pp-toolbar-btn pp-line-menu" data-tab="more" title="更多" aria-label="更多">${lineIcon('menu')}</button>
             <button type="button" hidden class="pp-toolbar-btn" data-action="close" title="退出小手机，回到酒馆" aria-label="退出小手机">${penIcon('exit')}</button>
             <button type="button" hidden class="pp-toolbar-btn" data-tab="sms" title="返回对话" aria-label="返回对话">${penIcon('back')}</button>
+            <button type="button" class="pp-ios-edit" data-tab="roster" aria-label="编辑最近对话">编辑</button>
+            ${iosModeButton()}
         </header>
         <div class="pocket-phone-view pp-home" data-view="home">
             <div class="pp-desktop">
@@ -408,6 +459,7 @@ export function phoneNavigation() {
             </div>
             ${monoHome()}
             ${lineHome()}
+            ${iosHome()}
         </div>
         ${lineDock()}
         ${themePage()}`;
@@ -430,7 +482,7 @@ const digits = [
 let clockTimer;
 export function showHomeClock(root, visible) {
     clearTimeout(clockTimer);
-    if (!visible) return;
+    if (!visible || root.dataset.theme === 'ios') return;
     const time = root.querySelector('.pp-clock');
     const draw = () => {
         if (!time.isConnected) return;
@@ -480,6 +532,7 @@ const themes = [
     { id: 'garden', name: '小熊花园', font: 'wenkai' },
     { id: 'mono', name: '月影磨砂', font: 'notosanssc' },
     { id: 'line', name: 'LINE 晴空', font: 'notosanssc' },
+    { id: 'ios', name: 'iOS 短信', font: 'system' },
 ];
 
 const inks = [
@@ -500,13 +553,39 @@ const swatches = {
     blue: ['雾霭蓝', '#9bbbd8', '#3b6083'],
     violet: ['香芋紫', '#bba8d6', '#655080'],
 };
+// Pastel fills pair with a deeper tint for small labels and icons.
+const iosColors = {
+    system: ['系统蓝（默认）', '#007aff', '#0072ed'],
+    blue: ['苏打蓝', '#b6ddff', '#4076ab'],
+    pink: ['奶桃粉', '#ffc4da', '#ad4d76'],
+    violet: ['芋泥紫', '#d9c8ff', '#7855ae'],
+    mint: ['薄荷绿', '#afe9d7', '#277664'],
+    peach: ['奶杏橙', '#ffd2ad', '#a35a28'],
+};
+
+export function bubbleTextColor(hex) {
+    const [r, g, b] = hex.slice(1).match(/../g).map(pair => {
+        const channel = parseInt(pair, 16) / 255;
+        return channel <= .04045 ? channel / 12.92 : ((channel + .055) / 1.055) ** 2.4;
+    });
+    return .2126 * r + .7152 * g + .0722 * b > .179 ? '#000' : '#fff';
+}
+
 // Keep the saved 'butter' key and the other themes' apricot swatch.
 const lineButter = ['柠檬黄', '#ffdc3d', '#765805'];
-function swatchFor(themeId, color) {
+function swatchFor(themeId, color, iosDark = false) {
+    if (themeId === 'ios') {
+        if (color === 'system' && iosDark) return [iosColors.system[0], '#0a84ff', '#409cff'];
+        if (iosColors[color]) return iosColors[color];
+        // Keep the picked fill exact. A light tint needs a darker link on white.
+        const ink = bubbleTextColor(color) === '#000' ? `color-mix(in srgb, ${color} 45%, black)` : color;
+        return [color.toUpperCase(), color, ink];
+    }
     return themeId === 'line' && color === 'butter' ? lineButter : swatches[color];
 }
 
 const palettes = {
+    ios: Object.keys(iosColors),
     line: ['line', 'pink', 'butter', 'blue', 'violet'],
     mint: ['mint', 'pink', 'butter', 'blue', 'violet'],
     'bunny-post': ['meadow', 'pink', 'butter', 'blue', 'violet'],
@@ -514,9 +593,15 @@ const palettes = {
     mono: ['silver', 'seafoam', 'pink', 'blue', 'violet'],
 };
 
+const paletteSlots = Math.max(...Object.values(palettes).map(colors => colors.length));
+
 function selectedPalette(settings, id) {
     const choices = palettes[id];
     const saved = settings.phoneAppearance?.[id]?.palette;
+    if (id === 'ios' && typeof saved === 'string' && /^#[\da-f]{6}$/i.test(saved)) {
+        const hex = saved.toLowerCase();
+        return choices.find(key => iosColors[key][1] === hex) || hex;
+    }
     return choices?.includes(saved) ? saved : choices?.[0];
 }
 
@@ -526,6 +611,7 @@ const faces = [
     ['chillround', '寒蝉全圆体', '圆润'], ['maiyuan', '荆南麦圆体', '软糯'],
     ['notosanssc', 'Noto 黑体', '方正'], ['notoserifsc', 'Noto 宋体', '经典'],
     ['zcoolkuaile', '站酷快乐体', '可爱'],
+    ['system', '系统字体', '原生'],
 ];
 
 const fontSize = { min: 80, max: 140, step: 5, normal: 100 };
@@ -549,7 +635,10 @@ function themePage() {
             <div class="pp-color-options" hidden>
                 <h3 id="pp-swatch-heading">主题配色 <span id="pp-swatch-name"></span></h3>
                 <div class="pp-flowers" role="group" aria-labelledby="pp-swatch-heading">
-                    ${palettes.mono.map(() => `<button type="button" data-swatch>${colorFlower()}</button>`).join('')}
+                    ${Array.from({ length: paletteSlots }, () => `<button type="button" data-swatch>${colorFlower()}</button>`).join('')}
+                    <label class="pp-custom-color pp-ios-picker" title="自定义主题色" hidden>${penIcon('picker')}
+                        <input type="color" id="pp-ios-color" aria-label="自定义主题色">
+                    </label>
                 </div>
             </div>
             <div class="pp-paper-options">
@@ -599,7 +688,8 @@ export function themeValues(settings) {
     const fontScale = Number.isFinite(percent)
         ? Math.min(fontSize.max, Math.max(fontSize.min, Math.round(percent / fontSize.step) * fontSize.step))
         : fontSize.normal;
-    return { theme, face, tone, fabric, fontScale, palette: selectedPalette(settings, theme.id) };
+    const dark = theme.id === 'ios' && options?.dark === true;
+    return { theme, face, tone, fabric, fontScale, dark, palette: selectedPalette(settings, theme.id) };
 }
 
 // The settings sample and the chat shortcut share the same artwork. Keep it
@@ -683,13 +773,16 @@ function paintFontSize(root, percent) {
 }
 
 function paintPalette(root, page, settings, theme) {
+    const iosDark = settings.phoneAppearance?.ios?.dark === true;
     // Previews remember the colours of their own theme, even when inactive.
     function tint(el, id) {
         const color = selectedPalette(settings, id);
+        if (id === 'ios' && color.startsWith('#')) el.style.setProperty('--ios-on-out', bubbleTextColor(color));
+        else el.style.removeProperty('--ios-on-out');
         if (color && color !== palettes[id][0]) el.dataset.recolored = color;
         else delete el.dataset.recolored;
         if (color) {
-            const [, fill, ink] = swatchFor(id, color);
+            const [, fill, ink] = swatchFor(id, color, iosDark);
             el.style.setProperty('--pp-swatch', fill);
             el.style.setProperty('--pp-depth', ink);
         } else {
@@ -700,17 +793,30 @@ function paintPalette(root, page, settings, theme) {
     tint(root, theme.id);
     for (const tile of page.querySelectorAll('[data-style]')) tint(tile, tile.dataset.style);
     const choices = palettes[theme.id];
+    const ios = theme.id === 'ios';
+    const picker = page.querySelector('#pp-ios-color');
+    picker.parentElement.hidden = !ios;
     page.querySelector('.pp-color-options').hidden = !choices;
     if (!choices) return;
     const selected = selectedPalette(settings, theme.id);
-    const selectedName = swatchFor(theme.id, selected)[0];
+    const [selectedName, fill] = swatchFor(theme.id, selected, iosDark);
+    if (ios) {
+        if (picker.value !== fill) picker.value = fill;
+        picker.parentElement.classList.toggle('is-custom', selected.startsWith('#'));
+    }
     page.querySelector('#pp-swatch-name').textContent = selectedName;
     page.querySelectorAll('[data-swatch]').forEach((button, i) => {
         const id = choices[i];
-        const [name, fill, ink] = swatchFor(theme.id, id);
+        button.hidden = !id;
+        if (!id) {
+            button.dataset.swatch = '';
+            button.removeAttribute('aria-pressed');
+            return;
+        }
+        const [name, fill, ink] = swatchFor(theme.id, id, iosDark);
         button.dataset.swatch = id;
         button.style.setProperty('--swatch', fill);
-        button.style.setProperty('--check', ink);
+        button.style.setProperty('--check', ios && id === 'system' ? 'white' : ink);
         button.title = name;
         button.setAttribute('aria-label', name);
         button.setAttribute('aria-pressed', String(id === selected));
@@ -719,8 +825,14 @@ function paintPalette(root, page, settings, theme) {
 }
 
 function paintTheme(root, settings) {
-    const { theme, face, tone, fabric, fontScale } = themeValues(settings);
+    const { theme, face, tone, fabric, fontScale, dark } = themeValues(settings);
     root.dataset.theme = theme.id;
+    root.toggleAttribute('data-ios-dark', dark);
+    const mode = root.querySelector('.pp-ios-mode');
+    mode.hidden = theme.id !== 'ios';
+    mode.setAttribute('aria-pressed', String(dark));
+    mode.title = dark ? '切换到日间模式' : '切换到夜间模式';
+    root.querySelector('[data-style="ios"]').toggleAttribute('data-ios-dark', settings.phoneAppearance?.ios?.dark === true);
     root.querySelector('.pp-expression-toggle').innerHTML = expressionIcon(theme.id);
     root.dataset.font = face;
     const garden = theme.id === 'garden';
@@ -740,8 +852,8 @@ function paintTheme(root, settings) {
     page.querySelector('.pp-paper-options').hidden = !theme.paper;
     const preset = inks.find(([hex]) => hex === tone);
     page.querySelector('#pp-color-label').textContent = preset?.[1] || tone.toUpperCase();
-    page.querySelector('.pp-custom-color').classList.toggle('is-custom', !preset);
     const picker = page.querySelector('#pp-custom-tone');
+    picker.parentElement.classList.toggle('is-custom', !preset);
     if (picker.value !== tone) picker.value = tone;
     for (const [attr, value] of [['style', theme.id], ['face', face], ['tone', tone]]) {
         for (const btn of page.querySelectorAll(`[data-${attr}]`)) {
@@ -765,6 +877,9 @@ export function bindThemePage(root, getSettings, save) {
         paintTheme(root, settings);
         save();
     };
+    root.querySelector('.pp-ios-mode').addEventListener('click', () => {
+        if (root.dataset.theme === 'ios') change({ dark: !root.hasAttribute('data-ios-dark') });
+    });
     for (const palette of root.querySelectorAll('.pp-garden-colors')) {
         palette.addEventListener('click', event => {
             const button = event.target.closest('button[data-fabric]');
@@ -799,6 +914,7 @@ export function bindThemePage(root, getSettings, save) {
         else if (button.id === 'pp-size-reset') change({ fontScale: fontSize.normal });
         else if (button.classList.contains('pp-theme-reset')) change(null);
     });
+    page.querySelector('#pp-ios-color').addEventListener('input', event => change({ palette: event.target.value }));
     page.querySelector('#pp-custom-tone').addEventListener('input', event => change({ color: event.target.value }));
     paintTheme(root, getSettings());
 }

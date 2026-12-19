@@ -1,14 +1,32 @@
+import { parsePayment, paymentText } from './wallet.js';
+
 // Pure conversation rules shared by the extension and its offline tests.
 
 export function isReply(m) {
     return m?.role === 'char' || m?.role === 'voice' || m?.role === 'photo' || m?.role === 'sticker';
 }
 
+export function recallSeenPercent(value) {
+    if (typeof value === 'string' && value.trim()) value = Number(value);
+    return Number.isFinite(value) ? Math.min(100, Math.max(0, Math.round(value))) : 50;
+}
+
+// Decide once when the user recalls. A turn marks its inputs non-pending
+// before assembling the request, so a late recall never rewrites that turn.
+export function recallUserMessage(message, seenPercent, random = Math.random) {
+    if (message?.role !== 'user' || message.recall) return false;
+    message.recall = message.pending ? (random() * 100 < 100 - recallSeenPercent(seenPercent) ? 'hidden' : 'seen') : 'local';
+    return true;
+}
+
 export function messageContent(message) {
     const { role, text, quote } = message;
+    if (role === 'char' && message.recall === 'char') return `[已撤回] ${text}`;
     if (role === 'user') {
-        const body = message.photoPath ? ['[照片]', photoDescription(message.photoSummary)].filter(Boolean).join(' ')
+        if (message.recall === 'hidden') return '用户撤回了一条消息';
+        const body = message.photoPath || message.photoSummary ? ['[照片]', photoDescription(message.photoSummary)].filter(Boolean).join(' ')
             : message.stickerUrl ? `[表情] ${text}` : text;
+        if (message.recall === 'seen') return `用户撤回了一条消息：${body}`;
         return quote?.text ? `${quote.user || 'User'}回复「${quote.text}」：${body}` : body;
     }
     if (role === 'sticker') return `[表情] ${text}`;
@@ -129,13 +147,13 @@ function unclosedThinkDepth(text) {
 }
 
 /**
- * 查找「独立成行」的尾部 <msg>/<voice>/<ima>/<表情> 气泡区起点。
+ * 查找「独立成行」的尾部短信气泡区起点。
  * 行内举例（如：请使用 <msg>…</msg>）不会算作气泡区。
  * @returns {number} 起点下标；没有则 -1
  */
 function findTrailingBubbleRegionStart(text) {
     const s = String(text || '');
-    const re = /(?:^|\n)[ \t]*<(msg|voice|ima|表情|sticker)(?=[\s>])[^>]*>[\s\S]*?<\/\1>/gi;
+    const re = /(?:^|\n)[ \t]*<(msg|voice|ima|表情|sticker|转账|红包|撤回|recall)(?=[\s>])[^>]*>[\s\S]*?<\/\1>/gi;
     /** @type {{ index: number, end: number }[]} */
     const hits = [];
     let m;
@@ -225,7 +243,7 @@ function extractThinkingFromText(raw, opts = {}) {
 
     if (allowUnclosed) {
         // markdown 标题思维块：只在「独立成行」气泡前结束
-        text = text.replace(/(?:^|\n)#{1,3}\s*(?:thinking|thought|reasoning|analysis|思考|推理|思维链)\s*\n([\s\S]*?)(?=\n#{1,3}\s|(?:\r?\n)[ \t]*<(?:msg|voice|ima|表情|sticker)(?=[\s>])|$)/gi, (_, body) => {
+        text = text.replace(/(?:^|\n)#{1,3}\s*(?:thinking|thought|reasoning|analysis|思考|推理|思维链)\s*\n([\s\S]*?)(?=\n#{1,3}\s|(?:\r?\n)[ \t]*<(?:msg|voice|ima|表情|sticker|转账|红包|撤回|recall)(?=[\s>])|$)/gi, (_, body) => {
             pushPart(body);
             return '\n';
         });
@@ -247,7 +265,7 @@ function extractThinkingFromText(raw, opts = {}) {
             }
         }
 
-        text = text.replace(/<\|begin_of_thought\|>([\s\S]*?)(?=(?:\r?\n)[ \t]*<(?:msg|voice|ima|表情|sticker)(?=[\s>])|<\|end_of_thought\|>|$)/gi, (_, body) => {
+        text = text.replace(/<\|begin_of_thought\|>([\s\S]*?)(?=(?:\r?\n)[ \t]*<(?:msg|voice|ima|表情|sticker|转账|红包|撤回|recall)(?=[\s>])|<\|end_of_thought\|>|$)/gi, (_, body) => {
             pushPart(body);
             return '\n';
         });
@@ -279,18 +297,27 @@ export function mergeThinkingParts(...chunks) {
 
 // Start at a line boundary to avoid emitting inline examples. Once a tag is
 // consumed the following tag can be adjacent, even in the same SSE chunk.
-const BUBBLE = /(?:^|\n)[ \t]*(?:(?:語音訊息|语音消息|语音讯息|照片|圖片|图片|表情包?|贴图)[ \t]*[：:]?[ \t]*)?<(msg|voice|ima|表情|sticker)(?=[\s>])[^>]*>([\s\S]*?)<\/\1\s*>/i;
+const BUBBLE = /(?:^|\n)[ \t]*(?:(?:語音訊息|语音消息|语音讯息|照片|圖片|图片|表情包?|贴图)[ \t]*[：:]?[ \t]*)?<(msg|voice|ima|表情|sticker|转账|红包|撤回|recall)(?=[\s>])[^>]*>([\s\S]*?)<\/\1\s*>/i;
 
 function decodeBubble(tag, content) {
     const text = content.trim();
     if (!text) return null;
+    if (tag === '撤回' || tag === 'recall') {
+        const original = text.replace(/^<msg\s*>([\s\S]*)<\/msg\s*>$/i, '$1').trim();
+        return original ? { role: 'char', text: original, recall: 'char' } : null;
+    }
+    if (tag === '红包' || tag === '转账') {
+        const payment = parsePayment(tag, text);
+        return payment ? { role: 'char', text: paymentText(payment, false), payment }
+            : { role: 'char', text: '[' + tag + '] ' + text };
+    }
     if (tag === '表情' || tag === 'sticker') {
         // Some clients escape the closing tag when copying Markdown.
         const meaning = text.replace(/\\$/, '').trim().replace(/\s+/g, ' ');
         return meaning ? { role: 'sticker', text: meaning } : null;
     }
     if (tag === 'msg') {
-        const nested = text.match(/^<(voice|ima)>([\s\S]+)<\/\1>$/i);
+        const nested = text.match(/^<(voice|ima|转账|红包)>([\s\S]+)<\/\1>$/i);
         if (nested) return decodeBubble(nested[1].toLowerCase(), nested[2]);
     }
     return { role: tag === 'voice' ? 'voice' : tag === 'ima' ? 'photo' : 'char', text };
@@ -324,10 +351,10 @@ export function createTagStreamParser(onBubble, onPhoto) {
     }
 
     async function emitMessage(tag, body) {
-        // A preset may still wrap the whole reply in <msg>, including stickers.
+        // A preset may still wrap the whole reply in <msg>, including stickers or recalls.
         let start = 0;
         if (tag === 'msg') {
-            for (const part of body.matchAll(/<(表情|sticker)\s*>([\s\S]*?)<\/\1\s*>/gi)) {
+            for (const part of body.matchAll(/<(表情|sticker|撤回|recall)\s*>([\s\S]*?)<\/\1\s*>/gi)) {
                 await emit(decodeBubble(tag, body.slice(start, part.index)));
                 await emit(decodeBubble(part[1].toLowerCase(), part[2]));
                 start = part.index + part[0].length;
@@ -343,12 +370,16 @@ export function createTagStreamParser(onBubble, onPhoto) {
         const extracted = extractThinkingFromText(buf, { allowUnclosed: final });
         if (extracted.thinking) thinking = mergeThinkingParts(thinking, extracted.thinking);
         buf = extracted.clean;
+        // A truncated closing tag must not turn a recalled line into visible text.
+        if (final) {
+            buf = buf.replace(/(^|\n)[ \t]*<(撤回|recall)\s*>([^<]*)(?:<\/[^>\n]*)?$/i, '$1<$2>$3</$2>');
+        }
         let match;
         while ((match = buf.match(BUBBLE))) {
             const prefix = buf.slice(0, match.index);
             // A streamed example may be followed by </think> in a later chunk.
             if (!final && (unclosedThinkDepth(prefix) > 0 ||
-                /(?:^|\n)[ \t]*<msg\b[^>]*>/i.test(prefix) ||
+                /(?:^|\n)[ \t]*<(?:msg|撤回|recall)(?=[\s>])[^>]*>/i.test(prefix) ||
                 /<\|(?:begin_of_thought|thinking)\|>|◁think▷|\[(?:THINK|分析|思考|推理|思维链)\]|【(?:思考|思维链|推理|内心独白)】|```(?:thinking|analysis|think)/i.test(prefix))) break;
             buf = buf.slice(match.index + match[0].length).trimStart();
             await emitMessage(match[1].toLowerCase(), match[2]);
@@ -360,12 +391,12 @@ export function createTagStreamParser(onBubble, onPhoto) {
             if (!chunk) return;
             buf += String(chunk);
             // Keep spaces at chunk boundaries inside a message until its closing tag.
-            if (chunk.includes('>') && /<\/(?:msg|voice|ima|表情|sticker)\s*>/i.test(buf)) await drain(false);
+            if (chunk.includes('>') && /<\/(?:msg|voice|ima|表情|sticker|转账|红包|撤回|recall)\s*>/i.test(buf)) await drain(false);
         },
         async end() {
             await drain(true);
             if (!emitted) {
-                const plain = buf.replace(/<\/?(?:msg|voice|ima|表情|sticker)(?=[\s>])[^>]*>/gi, '');
+                const plain = buf.replace(/<\/?(?:msg|voice|ima|表情|sticker|转账|红包|撤回|recall)(?=[\s>])[^>]*>/gi, '');
                 for (const line of plain.split(/\n+/).map(s => s.trim()).filter(s => s && !s.startsWith('```'))) {
                     await emit({ role: 'char', text: line });
                 }

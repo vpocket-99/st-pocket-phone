@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { createIdleReply } from '../conversation.js';
+import { createIdleReply, recallSeenPercent } from '../conversation.js';
 import { phoneNavigation, penIcon } from '../phone-ui.js';
 
 const source = readFileSync(new URL('../index.js', import.meta.url), 'utf8');
@@ -16,6 +16,9 @@ function setup() {
     const root = Object.assign(node('pocket-phone-root'), {
         dataset: {}, classList: { contains: () => true }, querySelector: node, querySelectorAll: () => [],
     });
+    node('pp-recall-chance').reportValidity = function () {
+        return this.value !== '' && Number.isInteger(Number(this.value)) && this.value >= 0 && this.value <= 100;
+    };
     const document = {
         addEventListener() {}, getElementById: node, querySelectorAll: () => [],
         querySelector: selector => selector.endsWith('.pocket-phone-view.active')
@@ -30,7 +33,7 @@ function setup() {
         async selectCharacterById(id) { ctx.characterId = id; app.onChatContextChanged(); },
     };
     const deps = {
-        document, window: document, createIdleReply, extension_settings: {}, getContext: () => ctx,
+        document, window: document, createIdleReply, recallSeenPercent, extension_settings: {}, getContext: () => ctx,
         saveSettingsDebounced() {}, showHomeClock() {}, setTimeout: callback => callback(),
         requestAnimationFrame: callback => callback(),
     };
@@ -39,13 +42,14 @@ function setup() {
         const events = [];
         let modal;
         phoneSessionActive = true;
+        persistSettingsNow = () => events.push('saved');
         stopVoice = hideBubbleMenu = syncIdleSettings = syncMoreVoiceSummary = updateHeader =
             renderMessages = loadThread = syncMultilangMoreLabel = applyChatBackground = refreshFab =
             stopModelReply = restorePhonePresetWithRetry = syncComposerHint = autoGrowComposerInput = () => {};
         openModal = data => { modal = data; };
         mountStPresetUi = () => events.push('preset');
         refreshSmsUi = () => events.push('sms');
-        return { listCharacterRosterEntries, renderCharacterRoster, previewRosterAvatar, getModal: () => modal,
+        return { handleMoreAction, listCharacterRosterEntries, renderCharacterRoster, previewRosterAvatar, getModal: () => modal,
             showView, openPhoneChatForCharacter, onChatContextChanged, prefs: getSettings(), events };
     `)(...Object.values(deps));
     app.prefs.characterRoster = { [key]: { name: 'old', nickname: ' 小苹果 ', lastAt: 1 } };
@@ -114,6 +118,50 @@ test('backing out of preset selection restores the usual SMS destination', async
     assert.equal(await ui.openPhoneChatForCharacter(key), true);
     assert.equal(ui.root.dataset.screen, 'sms');
     assert.ok(!ui.events.includes('preset'));
+});
+
+test('More remembers the recall percentage per character and defaults to 50% on a new card', () => {
+    const ui = setup();
+    ui.showView('more');
+    const row = ui.node('pp-more-recall');
+    const percent = ui.node('pp-recall-percent');
+    assert.equal(row.hidden, true);
+    ui.ctx.characterId = 0;
+    ui.showView('more');
+    assert.equal(row.hidden, false);
+    assert.equal(percent.textContent, '50%');
+    ui.handleMoreAction('recall');
+    const input = ui.node('pp-recall-chance');
+    assert.match(ui.getModal().bodyHtml, /value="50"/);
+    assert.doesNotMatch(ui.getModal().bodyHtml, /type="range"/);
+    for (const invalid of ['', '101', '-1', '0.1']) {
+        input.value = invalid;
+        assert.equal(ui.getModal().onOk(), false);
+    }
+    input.value = '37';
+    ui.getModal().onClose();
+    assert.equal(percent.textContent, '50%');
+    assert.ok(!ui.events.includes('saved'));
+    ui.handleMoreAction('recall');
+    input.value = '0';
+    ui.getModal().onOk();
+    assert.equal(ui.prefs.characterOverrides[key].recallSeenPercent, 0);
+    assert.equal(percent.textContent, '0%');
+    ui.ctx.characters[1] = {avatar:'b.png', name:'B'};
+    ui.ctx.characterId = 1;
+    ui.showView('more');
+    assert.equal(percent.textContent, '50%');
+    ui.handleMoreAction('recall');
+    input.value = '100';
+    ui.getModal().onOk();
+    assert.equal(percent.textContent, '100%');
+    ui.handleMoreAction('recall');
+    input.value = '23';
+    ui.ctx.characterId = 0;
+    ui.getModal().onOk();
+    ui.showView('more');
+    assert.equal(percent.textContent, '0%');
+    assert.equal(ui.events.filter(e => e === 'saved').length, 2);
 });
 
 test('only SMS shows the preset shortcut, both SMS subpages have a back arrow', () => {
