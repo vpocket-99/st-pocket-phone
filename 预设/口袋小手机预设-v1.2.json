@@ -143,6 +143,19 @@
     },
     {
       "identifier": "charDescription",
+      "name": "🐰 角色人设",
+      "role": "system",
+      "system_prompt": true,
+      "marker": true,
+      "injection_position": 0,
+      "injection_depth": 4,
+      "injection_order": 100,
+      "injection_trigger": [],
+      "forbid_overrides": true,
+      "content": ""
+    },
+    {
+      "identifier": "charPersonality",
       "name": "🐰 描述",
       "role": "system",
       "system_prompt": true,
@@ -151,19 +164,8 @@
       "injection_depth": 4,
       "injection_order": 100,
       "injection_trigger": [],
-      "forbid_overrides": true
-    },
-    {
-      "identifier": "charPersonality",
-      "name": "🐰 性格",
-      "role": "system",
-      "system_prompt": true,
-      "marker": true,
-      "injection_position": 0,
-      "injection_depth": 4,
-      "injection_order": 100,
-      "injection_trigger": [],
-      "forbid_overrides": true
+      "forbid_overrides": true,
+      "content": ""
     },
     {
       "identifier": "scenario",
@@ -217,7 +219,7 @@
     {
       "identifier": "pp_phone_stickers",
       "name": "😺 表情包·自动",
-      "role": "user",
+      "role": "system",
       "system_prompt": false,
       "marker": false,
       "injection_position": 0,
@@ -230,7 +232,7 @@
     {
       "identifier": "pp_phone_wallet",
       "name": "💰 转账与红包",
-      "role": "user",
+      "role": "system",
       "system_prompt": false,
       "marker": false,
       "injection_position": 0,
@@ -243,7 +245,7 @@
     {
       "identifier": "pp_phone_recall",
       "name": "↩️ 撤回消息",
-      "role": "user",
+      "role": "system",
       "system_prompt": false,
       "marker": false,
       "injection_position": 0,
@@ -252,6 +254,19 @@
       "injection_trigger": [],
       "forbid_overrides": true,
       "content": "【撤回消息】\n- 偶尔说漏嘴、发错或反悔时，单独一行写 <撤回>想撤回的原话</撤回>。这一行就是一条已撤回的短信，不要用 <msg> 重发，也别假设对方看过。\n- 看到“用户撤回了一条消息”时，只有冒号后附了原文才知道内容。没有原文时，不要猜测或假装看过。"
+    },
+    {
+      "identifier": "pp_phone_pinned_memory",
+      "name": "📌 置顶记忆",
+      "role": "system",
+      "system_prompt": false,
+      "marker": false,
+      "injection_position": 0,
+      "injection_depth": 4,
+      "injection_order": 100,
+      "injection_trigger": [],
+      "forbid_overrides": true,
+      "content": "{{phonePinnedMemory}}"
     },
     {
       "identifier": "sms_summary",
@@ -293,8 +308,8 @@
     },
     {
       "identifier": "sms_user_persona",
-      "name": "👤 用户人设",
-      "role": "user",
+      "name": "🐰用户人设",
+      "role": "system",
       "system_prompt": false,
       "marker": false,
       "injection_position": 0,
@@ -302,7 +317,7 @@
       "injection_order": 100,
       "injection_trigger": [],
       "forbid_overrides": true,
-      "content": "[用户信息]\n以下资料仅供理解对方的背景与偏好。角色只能提及自己在故事中已经知道的事。切勿代用户发言、决定动作或感受，也别整句复述或挪用对方的话。\n<user_persona>\n姓名：{{user}}\n{{persona}}\n</user_persona>"
+      "content": "[用户信息]\n以下资料仅供理解对方的背景与偏好。角色只能提及自己在故事中已经知道的事。请勿让角色全知全能知晓剧情中他未知的事件。\n<user_persona>\n姓名：{{user}}\n{{persona}}\n</user_persona>"
     },
     {
       "identifier": "sms_memory",
@@ -320,7 +335,7 @@
     {
       "identifier": "sms_style",
       "name": "💬 短信节奏",
-      "role": "user",
+      "role": "system",
       "system_prompt": false,
       "marker": false,
       "injection_position": 0,
@@ -333,7 +348,7 @@
     {
       "identifier": "sms_character",
       "name": "💬 角色反应",
-      "role": "user",
+      "role": "system",
       "system_prompt": false,
       "marker": false,
       "injection_position": 0,
@@ -346,7 +361,7 @@
     {
       "identifier": "sms_format",
       "name": "💬 气泡规则",
-      "role": "user",
+      "role": "system",
       "system_prompt": false,
       "marker": false,
       "injection_position": 0,
@@ -359,7 +374,7 @@
     {
       "identifier": "sms_voice_elevenlabs",
       "name": "🎙️ ElevenLabs 语音·自动",
-      "role": "user",
+      "role": "system",
       "system_prompt": false,
       "marker": false,
       "injection_position": 0,
@@ -367,12 +382,12 @@
       "injection_order": 100,
       "injection_trigger": [],
       "forbid_overrides": true,
-      "content": "【语音表现 · ElevenLabs】\n当前语音配置为「{{phoneVoice}}」。仅在决定发送 <voice> 时使用。v3 和 v4 使用下列写法，其他型号只写口语台词，用标点控制节奏。\n先想好角色会怎么说，再依当下情绪、声线和说话习惯，选一个贴切的英文提示，用半角方括号放在那段台词前。短留言通常一个就够，语气转折时再加。朗读指定原文时保留原句。\n- 语气可用 [excited]、[curious]、[nervous]、[playfully]、[frustrated]、[calm]。放轻声音用 [softly]，耳语用 [whispers]。\n- 笑声 [laughs]、轻笑 [chuckles]、叹气 [sighs] 放在声音实际出现的位置。需要明显停一下时用 [short pause]。\n- 标签只描述听得见的表现。方括号外只写说出口的话，省去旁白和动作。译文只翻译台词。\n<voice>[playfully] 猜猜我在车站碰见谁了？[chuckles]</voice>\n<voice>[softly] 你还没睡啊？[short pause] 今天是不是有点累？</voice>\n<voice>[excited] 我抢到票了！[whispers] 等等，我差点把室友吵醒。</voice>"
+      "content": "【语音表现】\n仅在决定发送 <voice> 时使用。\n先想好角色会怎么说，再依当下情绪、声线和说话习惯，选一个贴切的英文提示，用半角方括号自然融入台词中\n- 语气可用 [excited]、[curious]、[nervous]、[playfully]、[frustrated]、[calm]。放轻声音用 [softly]，耳语用 [whispers]。\n- 笑声 [laughs]、轻笑 [chuckles]、叹气 [sighs] 放在声音实际出现的位置。需要明显停一下时用 [short pause]。\n- 标签只描述听得见的表现。方括号外只写说出口的话，省去旁白和动作。译文只翻译台词。\n<voice>[playfully] 猜猜我在车站碰见谁了？[chuckles]</voice>\n<voice>[softly] 你还没睡啊？[short pause] 今天是不是有点累？</voice>\n<voice>[excited] 我抢到票了！[whispers] 等等，我差点把室友吵醒。</voice>"
     },
     {
       "identifier": "sms_voice_minimax",
       "name": "🎙️ MiniMax 语音·自动",
-      "role": "user",
+      "role": "system",
       "system_prompt": false,
       "marker": false,
       "injection_position": 0,
@@ -380,7 +395,7 @@
       "injection_order": 100,
       "injection_trigger": [],
       "forbid_overrides": true,
-      "content": "【语音表现 · MiniMax】\n当前语音配置为「{{phoneVoice}}」。仅在决定发送 <voice> 时使用。先写角色会说出口的话，朗读指定原文时保留原句。省去旁白和动作。译文只翻译台词。\n- 整条语音自然表达即可。需要指定情绪时，只在台词开头放一个 [happy]、[sad]、[angry]、[fearful]、[disgusted]、[surprised] 或 [calm]。2.6 和 2.8 还可用 [fluent]，仅 2.6 可用 [whisper]。句中不用方括号。\n- 普通停顿用标点。需要明显停一下时，在两段能念出的台词之间放 <#0.4#>，数字为秒数。不要连写或放在首尾。\n- 仅 speech-2.8 系列可在声音发生处插入 (laughs)、(chuckle)、(sighs)、(breath)、(inhale)、(exhale)、(gasps)、(humming) 等英文圆括号语气词。短留言用一处就够。其他型号省略语气词。\n<voice>[happy] 我抢到票了！你猜是第几排？</voice>\n<voice>你还没睡啊？<#0.4#> 今天是不是有点累？</voice>\n2.8 轻笑示例\n<voice>我就知道(chuckle)你肯定还没睡。</voice>"
+      "content": "【语音表现】\n仅在决定发送 <voice> 时使用。先写角色会说出口的话，朗读指定原文时保留原句。省去旁白和动作。译文只翻译台词。\n- 整条语音自然表达即可。需要指定情绪时，只在台词开头放一个 [happy]、[sad]、[angry]、[fearful]、[disgusted]、[surprised] 或 [calm]。也可用 [fluent] 或 [whisper]。句中不用方括号。\n- 普通停顿用标点。需要明显停一下时，在两段能念出的台词之间放 <#0.4#>，数字为秒数。不要连写或放在首尾。\n- 可在声音发生处插入 (laughs)、(chuckle)、(sighs)、(breath)、(inhale)、(exhale)、(gasps)、(humming) 等英文圆括号语气词。短留言用一处就够。\n<voice>[happy] 我抢到票了！你猜是第几排？</voice>\n<voice>你还没睡啊？<#0.4#> 今天是不是有点累？</voice>\n轻笑示例\n<voice>我就知道(chuckle)你肯定还没睡。</voice>"
     },
     {
       "identifier": "pp_phone_multilang",
@@ -476,7 +491,7 @@
     {
       "identifier": "sms_thinking_rules",
       "name": "⚡ 解读与回复",
-      "role": "user",
+      "role": "system",
       "system_prompt": false,
       "marker": false,
       "injection_position": 0,
@@ -488,7 +503,7 @@
     },
     {
       "identifier": "personaDescription",
-      "name": "👤 酒馆人设",
+      "name": "📱不使用",
       "role": "system",
       "system_prompt": true,
       "marker": true,
@@ -496,11 +511,12 @@
       "injection_depth": 4,
       "injection_order": 100,
       "injection_trigger": [],
-      "forbid_overrides": true
+      "forbid_overrides": true,
+      "content": ""
     },
     {
       "identifier": "nsfw",
-      "name": "🛠️ 备用提示",
+      "name": "💬 真实口语",
       "role": "system",
       "system_prompt": true,
       "marker": false,
@@ -513,7 +529,7 @@
     },
     {
       "identifier": "jailbreak",
-      "name": "🛠️ 后置指令",
+      "name": "📱不使用",
       "role": "system",
       "system_prompt": true,
       "marker": false,
@@ -526,7 +542,7 @@
     },
     {
       "identifier": "enhanceDefinitions",
-      "name": "🛠️ 补充设定",
+      "name": "📱不使用",
       "role": "system",
       "system_prompt": true,
       "marker": false,
@@ -612,6 +628,10 @@
         },
         {
           "identifier": "pp_phone_recall",
+          "enabled": true
+        },
+        {
+          "identifier": "pp_phone_pinned_memory",
           "enabled": true
         },
         {
@@ -732,10 +752,6 @@
           "enabled": true
         },
         {
-          "identifier": "sms_no_cliches",
-          "enabled": true
-        },
-        {
           "identifier": "sms_storysetting",
           "enabled": true
         },
@@ -744,7 +760,15 @@
           "enabled": true
         },
         {
+          "identifier": "worldInfoAfter",
+          "enabled": true
+        },
+        {
           "identifier": "charDescription",
+          "enabled": true
+        },
+        {
+          "identifier": "sms_user_persona",
           "enabled": true
         },
         {
@@ -756,10 +780,6 @@
           "enabled": false
         },
         {
-          "identifier": "worldInfoAfter",
-          "enabled": true
-        },
-        {
           "identifier": "sms_storysetting_end",
           "enabled": true
         },
@@ -769,7 +789,7 @@
         },
         {
           "identifier": "pp_phone_stickers",
-          "enabled": false
+          "enabled": true
         },
         {
           "identifier": "pp_phone_wallet",
@@ -777,6 +797,10 @@
         },
         {
           "identifier": "pp_phone_recall",
+          "enabled": true
+        },
+        {
+          "identifier": "pp_phone_pinned_memory",
           "enabled": true
         },
         {
@@ -792,14 +816,6 @@
           "enabled": true
         },
         {
-          "identifier": "sms_user_persona",
-          "enabled": true
-        },
-        {
-          "identifier": "sms_memory",
-          "enabled": false
-        },
-        {
           "identifier": "sms_style",
           "enabled": true
         },
@@ -812,31 +828,31 @@
           "enabled": true
         },
         {
+          "identifier": "nsfw",
+          "enabled": true
+        },
+        {
           "identifier": "sms_voice_elevenlabs",
           "enabled": false
         },
         {
           "identifier": "sms_voice_minimax",
-          "enabled": false
+          "enabled": true
         },
         {
-          "identifier": "nsfw",
-          "enabled": false
+          "identifier": "sms_no_cliches",
+          "enabled": true
         },
         {
           "identifier": "pp_phone_multilang",
           "enabled": true
         },
         {
-          "identifier": "sms_user_input",
-          "enabled": true
-        },
-        {
-          "identifier": "sms_start",
-          "enabled": true
-        },
-        {
           "identifier": "sms_thinking_rules",
+          "enabled": true
+        },
+        {
+          "identifier": "sms_memory",
           "enabled": true
         },
         {
@@ -853,6 +869,10 @@
         },
         {
           "identifier": "sms_check_language",
+          "enabled": true
+        },
+        {
+          "identifier": "sms_user_input",
           "enabled": true
         },
         {

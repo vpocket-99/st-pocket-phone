@@ -1,6 +1,7 @@
 import { mapVoiceDirections, plainSpeech, splitTranslation, stripVoicePauses } from './conversation.js';
 
 export const voiceDefaults = {
+    openai: { name: 'alloy', id: 'alloy' },
     elevenlabs: { name: 'George', id: 'JBFqnCBsd6RMkjVDRZzb' },
     minimax: { name: 'English_expressive_narrator', id: 'English_expressive_narrator' },
 };
@@ -51,6 +52,8 @@ const MINIMAX_SOUND = /^(?:laughs|chuckle|coughs|clear-throat|groans|breath|pant
 
 export function voiceScript(raw, family, model) {
     const { original } = splitTranslation(raw);
+    // A compatible gateway may prefix the provider and use dashed model IDs.
+    model = String(model || '').split('/').at(-1).replace(/^eleven-/i, 'eleven_');
     if (family === 'minimax') {
         const v28 = /^speech-2\.8-(?:hd|turbo)$/i.test(model);
         const v26 = /^speech-2\.6-(?:hd|turbo)$/i.test(model);
@@ -90,19 +93,88 @@ export function* voiceParts(text) {
     if (part) yield part;
 }
 
-function directRequest({ family, url, key, ...request }) {
-    key = String(key || '').trim().replace(/^Bearer\s+/i, '').trim();
-    if (!key) throw new Error('本机没有这段语音，请在「API 设置 → 语音」填写自己的 API Key');
-    if (/[^\x21-\x7e]/.test(key)) throw new Error('语音密钥里有空格、换行或其他异常字符，请重新粘贴纯密钥');
+function voiceAddress(url) {
     let address;
     try { address = new URL(url); } catch { throw new Error('请填写有效的 API 地址'); }
     if ((address.protocol !== 'https:' && !(address.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(address.hostname)))
         || address.username || address.password || address.search || address.hash) {
         throw new Error('请使用 HTTPS 服务地址或本机地址');
     }
-    const base = address.href.replace(/\/+$/, '').replace(/\/v1$/, '');
+    return address.href.replace(/\/+$/, '');
+}
+
+// Accept the API base or a pasted endpoint, keeping a gateway's path prefix.
+export function voiceApiBase(url) {
+    const address = voiceAddress(url);
+    const base = address.replace(/\/(?:audio\/speech|chat\/completions|models)$/, '');
+    return base !== address || base.endsWith('/v1') ? base : base + '/v1';
+}
+
+function voiceToken(value) {
+    const key = String(value || '').trim().replace(/^Bearer\s+/i, '').trim();
+    if (/[^\x21-\x7e]/.test(key)) throw new Error('语音密钥里有空格、换行或其他异常字符，请重新粘贴纯密钥');
+    return key;
+}
+
+export function compatibleVoice(model, suggested) {
+    if (suggested) return suggested;
+    if (/^elevenlabs\//i.test(model)) return 'george';
+    if (/^minimax\/speech-/i.test(model)) return voiceDefaults.minimax.id;
+    return voiceDefaults.openai.id;
+}
+
+export async function fetchVoiceModels(url, key, signal, defaultVoices) {
+    const base = voiceApiBase(url);
+    // OpenRouter's unfiltered catalog omits speech synthesis models.
+    const endpoint = new URL(base + '/models');
+    if (endpoint.hostname === 'openrouter.ai' || /\/openrouter\//i.test(endpoint.pathname)) {
+        endpoint.searchParams.set('output_modalities', 'speech');
+    }
+    const token = voiceToken(key);
+    const headers = { Accept: 'application/json' };
+    if (token) headers.Authorization = 'Bearer ' + token;
+    let res;
+    try {
+        res = await fetch(endpoint.href, {
+            method: 'GET', headers, signal, cache: 'no-store',
+            credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
+        });
+    } catch {
+        if (signal?.aborted) throw signal.reason;
+        throw new Error('无法连接模型列表，请检查地址、网络和跨域权限');
+    }
+    if (res.status === 401 || res.status === 403) throw new Error('无法访问模型列表，请检查语音密钥和权限');
+    if (!res.ok) throw new Error(`拉取失败（HTTP ${res.status}），可手动填写模型 ID`);
+    const data = await res.json().catch(() => null);
+    const list = Array.isArray(data) ? data : data?.data ?? data?.models;
+    const ids = new Set();
+    if (Array.isArray(list) && !data?.error) for (const item of list) {
+        const raw = typeof item === 'string' ? item : item?.id || item?.model_id || item?.name;
+        const id = typeof raw === 'string' && raw.trim();
+        if (!id || id === '__manual__') continue;
+        ids.add(id);
+        const first = Array.isArray(item.supported_voices) && item.supported_voices[0];
+        if (typeof first === 'string' && first.trim() && first.length <= 150 && !/[\x00-\x1f]/.test(first)) {
+            defaultVoices?.set(id, first.trim());
+        }
+    }
+    if (!ids.size) throw new Error('未获取到模型，可选择「手动填写」输入模型 ID');
+    // Keep unknown IDs selectable. Many gateways list chat and voice together.
+    const speech = id => /tts|speech|voice|audio|语音/i.test(id);
+    return [...ids].sort((a, b) => Number(speech(b)) - Number(speech(a)));
+}
+
+function directRequest({ family, url, key, ...request }) {
+    key = voiceToken(key);
+    if (!key && family !== 'openai') throw new Error('本机没有这段语音，请在「API 设置 → 语音」填写自己的 API Key');
     const { model, text, voiceId, emotion } = request;
-    const headers = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key };
+    const headers = { 'Content-Type': 'application/json' };
+    if (key) headers.Authorization = 'Bearer ' + key;
+    if (family === 'openai') {
+        return { url: voiceApiBase(url) + '/audio/speech', headers,
+            body: { model, input: text, voice: voiceId, response_format: 'mp3' } };
+    }
+    const base = voiceAddress(url).replace(/\/v1$/, '');
     if (family === 'minimax') {
         return { url: base.replace(/\/v1\/t2a_v2$/, '') + '/v1/t2a_v2', headers, body: {
             model, text, stream: false, output_format: 'hex',
@@ -157,9 +229,9 @@ async function voiceConnectionError(url, signal) {
 export async function fetchVoiceAudio(options, text, emotion, signal) {
     const { family, model, connection } = options;
     if (connection !== 'custom') throw new Error('请先配置自定义语音连接和 API Key');
-    if (!Object.hasOwn(voiceDefaults, family)) throw new Error('请选用 ElevenLabs 或 MiniMax 接口');
+    if (!Object.hasOwn(voiceDefaults, family)) throw new Error('请选择支持的语音接口格式');
     if (!model) throw new Error('请选择语音模型');
-    const voiceId = options.voiceId || voiceDefaults[family].id;
+    const voiceId = options.voiceId || (family === 'openai' ? compatibleVoice(model, options.defaultVoice) : voiceDefaults[family].id);
     const { url, headers, body } = directRequest({ ...options, text, voiceId, emotion });
     let response;
     try {
@@ -209,6 +281,9 @@ export async function fetchVoiceAudio(options, text, emotion, signal) {
         throw new Error(audioError(response.status, code));
     }
     const audio = await response.blob();
+    if (family === 'openai' && audio.size && audio.type === 'application/octet-stream') {
+        return audio.slice(0, audio.size, 'audio/mpeg');
+    }
     if (!audio.size || !audio.type.startsWith('audio/')) throw new Error('没有收到可播放的音频');
     return audio;
 }

@@ -1,3 +1,4 @@
+import * as Generation from '../generation.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { webcrypto } from 'node:crypto';
@@ -91,7 +92,7 @@ function backupUI(store, account, initial = {}, confirm = true) {
     const input = { value: '' };
     const doc = { addEventListener() {}, getElementById: () => input };
     const env = {
-        ...stickers, Wallet, createIdleReply, getCurrentUserHandle: () => account, createVoiceKeyStore: () => store,
+        ...stickers, Wallet, createIdleReply, Generation, getCurrentUserHandle: () => account, createVoiceKeyStore: () => store,
         extension_settings: { 'st-pocket-phone': initial }, saveSettingsDebounced() {},
         window: { ...doc, confirm: () => confirm }, document: doc,
         toastr: { success() {}, error: text => errors.push(text) },
@@ -112,6 +113,7 @@ test('personal JSON backup restores all saved sites and favorites in a fresh bro
     }
     await sender.save('owner','gone',cn[2],'unrelated');
     const ui = backupUI(sender, 'owner', {
+        memoryGeneration:{temperature:0,stream:false,reasoning_effort:'high'},
         apiKey:'chat-test', memoryApiKey:'memory-test', apiProfiles:[{apiKey:'favorite-test'}],
         voiceCustomProviders:[{id:'favorite',url:cn[2],family:'minimax'}],
         phonePresets:{test:{settings:{proxy_password:'proxy-test',custom_include_headers:'header-test'}}},
@@ -135,6 +137,7 @@ test('personal JSON backup restores all saved sites and favorites in a fresh bro
     assert.equal(await recipient.read(...cn),'');
     assert.equal(imported.settings.apiKey,'chat-test');
     assert.equal(imported.settings.memoryApiKey,'memory-test');
+    assert.deepEqual(imported.settings.memoryGeneration,{temperature:0,stream:false,reasoning_effort:'high'});
     assert.equal(imported.settings.apiProfiles[0].apiKey,'favorite-test');
     assert.doesNotMatch(JSON.stringify(imported.settings),/voiceCredentials|"china"|"global"/);
     const safe = await ui.serialize(false);

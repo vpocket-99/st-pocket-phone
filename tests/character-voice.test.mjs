@@ -96,3 +96,22 @@ test('MiniMax defaults to China and preserves existing international and custom 
         assert.equal(meta.key,'');
     }
 });
+
+test('custom URL and its saved favorites retain the selected model and separate character voice', () => {
+    const ctx={characters:[{avatar:'A',name:'A'}],characterId:0};
+    const settings={voiceConnection:'custom',activeVoiceProviderId:'openai',
+        voiceProviderConfigs:{openai:{url:'https://example.org/v1', model:'custom-tts'}},
+        voiceCustomProviders:[{id:'saved',family:'openai',url:'https://example.org/other/v1',model:'other-tts'}],
+    };
+    const ui=load(ctx,settings);
+    assert.match(ui.voiceEditorHtml(ui.voiceContactList()[0]),/自定义 URL Voice ID/);
+    voice.saveCharacterVoiceIds(ui.getCharacterOverride('char:A'),{openai:'speaker',elevenlabs:'other'});
+    const next=load(ctx,structuredClone(settings));
+    const provider=next.voiceConfig('openai','custom');
+    assert.equal(provider.url,'https://example.org/v1');
+    assert.equal(provider.model,'custom-tts');
+    assert.equal(provider.voiceId,'speaker');
+    assert.equal(next.voiceConfig('saved','custom').voiceId,'speaker');
+    assert.equal(next.voiceConfig('saved','custom').model,'other-tts');
+    assert.equal(next.voiceConfig('elevenlabs','custom').voiceId,'other');
+});

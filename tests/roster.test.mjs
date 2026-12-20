@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { createIdleReply, recallSeenPercent } from '../conversation.js';
+import { createIdleReply, isReply, recallSeenPercent } from '../conversation.js';
 import { phoneNavigation, penIcon } from '../phone-ui.js';
 
 const source = readFileSync(new URL('../index.js', import.meta.url), 'utf8');
@@ -20,7 +20,7 @@ function setup() {
         return this.value !== '' && Number.isInteger(Number(this.value)) && this.value >= 0 && this.value <= 100;
     };
     const document = {
-        addEventListener() {}, getElementById: node, querySelectorAll: () => [],
+        addEventListener() {}, getElementById: id => ['pp-modal', 'pp-quote-preview', 'pocket-phone-input'].includes(id) ? null : node(id), querySelectorAll: () => [],
         querySelector: selector => selector.endsWith('.pocket-phone-view.active')
             ? { getAttribute: () => root.dataset.screen } : node(selector),
     };
@@ -33,7 +33,7 @@ function setup() {
         async selectCharacterById(id) { ctx.characterId = id; app.onChatContextChanged(); },
     };
     const deps = {
-        document, window: document, createIdleReply, recallSeenPercent, extension_settings: {}, getContext: () => ctx,
+        document, window: document, createIdleReply, isReply, recallSeenPercent, extension_settings: {}, getContext: () => ctx,
         saveSettingsDebounced() {}, showHomeClock() {}, setTimeout: callback => callback(),
         requestAnimationFrame: callback => callback(),
     };
@@ -44,13 +44,13 @@ function setup() {
         phoneSessionActive = true;
         persistSettingsNow = () => events.push('saved');
         stopVoice = hideBubbleMenu = syncIdleSettings = syncMoreVoiceSummary = updateHeader =
-            renderMessages = loadThread = syncMultilangMoreLabel = applyChatBackground = refreshFab =
+            renderMessages = syncMultilangMoreLabel = applyChatBackground = refreshFab =
             stopModelReply = restorePhonePresetWithRetry = syncComposerHint = autoGrowComposerInput = () => {};
         openModal = data => { modal = data; };
         mountStPresetUi = () => events.push('preset');
         refreshSmsUi = () => events.push('sms');
         return { handleMoreAction, listCharacterRosterEntries, renderCharacterRoster, previewRosterAvatar, getModal: () => modal,
-            showView, openPhoneChatForCharacter, onChatContextChanged, prefs: getSettings(), events };
+            showView, currentRecord, openPhoneChatForCharacter, onChatContextChanged, prefs: getSettings(), events };
     `)(...Object.values(deps));
     app.prefs.characterRoster = { [key]: { name: 'old', nickname: ' 小苹果 ', lastAt: 1 } };
     return { ...app, root, ctx, node };
@@ -110,14 +110,62 @@ test('preset selection handles both early and late Tavern chat events without op
     assert.equal(ui.root.dataset.pickFor, undefined);
 });
 
-test('backing out of preset selection restores the usual SMS destination', async () => {
+test('backing out of preset selection restores the window chooser', async () => {
     const ui = setup();
     ui.showView('roster', { pickFor: 'preset' });
     ui.showView('home');
     ui.showView('roster');
     assert.equal(await ui.openPhoneChatForCharacter(key), true);
-    assert.equal(ui.root.dataset.screen, 'sms');
+    assert.equal(ui.root.dataset.screen, 'threads');
+    assert.equal(ui.node('pp-thread-title').textContent, '创建窗口');
+    assert.equal(ui.node('pp-thread-list').hidden, true);
+    assert.equal(ui.node('pp-thread-filter').hidden, true);
+    assert.equal(ui.node('pp-thread-back').hidden, true);
+    assert.deepEqual(ui.prefs.threadStore[key].threads, []);
     assert.ok(!ui.events.includes('preset'));
+});
+
+test('selecting a character opens the most recent SMS, regardless of pins, activeId or trailing notices', async () => {
+    const ui = setup();
+    const main = { id:'a', mainChatId:'main', title:'主聊', pinned:true, updatedAt:999,
+        messages:[{ role:'user', ts:10, text:'旧短信' }, { role:'meta', ts:888, text:'通知' }] };
+    const branch = { id:'b', kind:'branch', title:'独立', messages:[{ role:'char', ts:20, text:'最新短信' }] };
+    ui.prefs.threadStore[key] = { activeId:'a', threads:[main, branch] };
+    assert.equal(ui.listCharacterRosterEntries()[0].preview, '最新短信');
+    await ui.openPhoneChatForCharacter(key);
+    ui.onChatContextChanged();
+    assert.equal(ui.root.dataset.screen, 'sms');
+    assert.equal(ui.currentRecord(), branch);
+    assert.equal(ui.prefs.threadStore[key].activeId, 'b');
+    main.messages.push({ role:'user', ts:30, text:'主聊更新' });
+    await ui.openPhoneChatForCharacter(key);
+    assert.equal(ui.currentRecord(), main);
+    assert.equal(ui.root.dataset.screen, 'sms');
+    assert.equal(branch.mainChatId, '');
+});
+
+test('a new character or an old, empty auto-created window shows only creation and import', async () => {
+    const ui = setup();
+    ui.prefs.threads[key] = [{role:'char',text:'旧版短信'}];
+    await ui.openPhoneChatForCharacter(key);
+    assert.equal(ui.root.dataset.screen, 'sms');
+    assert.equal(ui.currentRecord().mainChatId, 'main');
+    const old = ui.currentRecord();
+    ui.ctx.characters[1] = {avatar:'b.png', name:'B'};
+    ui.prefs.threadStore['char:b.png'] = {activeId:'x', threads:[
+        {id:'x', title:'对话 1', mainChatId:'main', updatedAt:999, messages:[{role:'meta',ts:999,text:'提示'}]},
+    ]};
+    ui.ctx.characterId = 1;
+    ui.onChatContextChanged();
+    assert.equal(ui.currentRecord(), undefined);
+    assert.equal(ui.root.dataset.screen, 'threads');
+    assert.equal(ui.node('pp-thread-title').textContent, '创建窗口');
+    assert.equal(ui.node('pp-thread-heading').hidden, true);
+    assert.equal(ui.node('pp-thread-list').hidden, true);
+    assert.equal(ui.node('pp-thread-connect').disabled, false);
+    await ui.openPhoneChatForCharacter(key);
+    assert.equal(ui.currentRecord(), old);
+    assert.equal(ui.root.dataset.screen, 'sms');
 });
 
 test('More remembers the recall percentage per character and defaults to 50% on a new card', () => {

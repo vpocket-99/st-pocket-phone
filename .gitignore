@@ -8,6 +8,7 @@ secrets*.json
 
 # 小手机导出的用户数据（勿提交）
 **/pocket-phone-export*.json
+**/pocket-phone-thread-*.json
 **/pp-export*.json
 **/st-pocket-phone-backup*.json
 *.export.json

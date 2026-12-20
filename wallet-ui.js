@@ -1,4 +1,4 @@
-import { money, paymentLabel, walletBalance } from './wallet.js';
+import { money, paymentLabel, paymentStatus, walletBalance } from './wallet.js';
 
 function text(value) {
     return String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;')
@@ -37,16 +37,16 @@ const packetArt = `<span class="pp-packet-art" aria-hidden="true">
 </span>`;
 const defaultWish = '恭喜发财，大吉大利';
 
-function packetCard(p, sent, opened) {
-    const status = sent ? '已送达' : opened ? '已领取' : '拆开';
-    const settled = sent || opened;
-    const amount = settled ? '¥' + money(p.cents) : '';
+function packetCard(p, sent, state) {
+    const settled = state !== '待领取';
+    const status = settled ? state : '拆开';
+    const amount = sent || p.claimedAt != null ? '¥' + money(p.cents) : '';
     const wide = amount.length > 9;
     return `<button type="button" class="pp-pay-card${wide ? ' pp-packet-wide' : ''}" data-kind="packet" data-settled="${settled}">
         <span class="pp-packet-copy">
             <span class="pp-packet-label">${icon('packet')}红包${wide ? ' · ' + status : ''}</span>
             <strong>${text(p.note || defaultWish)}</strong>
-            <span class="pp-packet-status">${settled ? '<b>' + amount + '</b>' : ''}<span>${wide ? '' : status}${icon('next')}</span></span>
+            <span class="pp-packet-status">${amount ? '<b>' + amount + '</b>' : ''}<span>${wide ? '' : status}${icon('next')}</span></span>
         </span>
         ${packetArt}
     </button>`;
@@ -66,12 +66,12 @@ export function shortcuts() {
 export function card(message) {
     const p = message.payment;
     const sent = message.role === 'user';
-    const opened = p.claimedAt != null;
-    if (p.kind === 'packet') return packetCard(p, sent, opened);
-    const status = sent ? '已送达' : opened ? '已领取' : '确认收款';
+    const state = paymentStatus(p, sent);
+    if (p.kind === 'packet') return packetCard(p, sent, state);
+    const status = state === '待领取' ? '确认收款' : state;
     const detail = p.note || (sent ? '已转给对方' : '转账给你');
-    return `<button type="button" class="pp-pay-card" data-kind="${p.kind}" data-settled="${opened || sent}">
-        <span class="pp-pay-face">${badge(p.kind, opened)}
+    return `<button type="button" class="pp-pay-card" data-kind="${p.kind}" data-settled="${state !== '待领取'}">
+        <span class="pp-pay-face">${badge(p.kind, state === '已领取')}
             <span><strong>¥${money(p.cents)}</strong><small>${text(detail)}</small></span>
         </span>
         <span class="pp-pay-foot"><span>${paymentLabel(p.kind)}</span><span>${status}${icon('next')}</span></span>
@@ -88,7 +88,7 @@ function when(ts) {
 function record(p, peer, pending) {
     const hidden = pending && p.kind === 'packet';
     const outgoing = p.flow === 'out';
-    const label = p.flow === 'add' ? paymentLabel(p.kind) : (outgoing ? '给 ' : '来自 ') + peer;
+    const label = p.flow === 'add' ? paymentLabel(p.kind) : (p.refundOf ? '退回给 ' : outgoing ? '给 ' : '来自 ') + peer;
     const caption = pending ? p.note || (hidden ? defaultWish : '待收款') : when(p.ts);
     const amount = hidden ? '拆红包' : (pending ? '' : outgoing ? '−' : '+') + '¥' + money(p.cents);
     return `<button type="button" class="pp-pay-row" data-wallet-act="${pending ? 'claim' : 'detail'}" data-id="${text(p.id)}">
@@ -135,15 +135,20 @@ export function form(kind, peer, balance) {
     </div>`;
 }
 
-export function receipt(p, peer, pending) {
-    const hidden = pending && p.kind === 'packet';
-    const description = p.flow === 'add' ? '虚拟零钱' : (p.flow === 'out' ? '发给 ' : '来自 ') + peer;
+export function receipt(p, peer, pending, { refundable = false, confirm = '' } = {}) {
+    const hidden = (pending || p.rejectedAt != null) && p.kind === 'packet';
+    const description = p.flow === 'add' ? '虚拟零钱' : (p.refundOf ? '退回给 ' : p.flow === 'out' ? '发给 ' : '来自 ') + peer;
     const note = p.note || (p.kind === 'packet' ? defaultWish : '');
-    return `<div class="pp-pay-receipt" data-kind="${p.kind}" data-open="${hidden}" data-settled="${!pending}">
+    const status = p.refundOf || p.returnedAt != null ? '已退回' : p.rejectedAt != null ? '已拒收'
+        : p.flow === 'out' ? '已送达' : '已入账';
+    const detail = confirm === 'reject' ? '拒收后无法再领取，钱包余额不变。'
+        : confirm === 'refund' ? '将从钱包扣除这笔零钱，原路退回给对方。'
+        : pending ? '领取后存入我的钱包' : status + ' · ' + when(p.returnedAt ?? p.rejectedAt ?? p.ts);
+    return `<div class="pp-pay-receipt" data-kind="${p.kind}" data-open="${hidden}" data-settled="${!pending}" data-final="${!pending && !refundable && !confirm}">
         ${p.kind === 'packet' ? packetArt : ''}
         <strong>${text(description)}</strong>
         ${hidden ? '' : `<b>¥${money(p.cents)}</b>`}
         ${note ? `<span class="pp-pay-note">${text(note)}</span>` : ''}
-        <small>${pending ? '领取后存入我的钱包' : (p.flow === 'out' ? '已送达' : '已入账') + ' · ' + when(p.ts)}</small>
+        <small>${detail}</small>
     </div>`;
 }

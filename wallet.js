@@ -28,8 +28,15 @@ export function paymentLabel(kind) {
     return kind === 'packet' ? '红包' : kind === 'transfer' ? '转账' : '添加虚拟零钱';
 }
 
+export function paymentStatus(p, outgoing = false) {
+    if (outgoing) return '已送达';
+    if (p.rejectedAt != null) return '已拒收';
+    if (p.returnedAt != null) return '已退回';
+    return p.claimedAt != null ? '已领取' : '待领取';
+}
+
 export function paymentText(payment, outgoing) {
-    const status = outgoing ? '已送达' : payment.claimedAt != null ? '已领取' : '待领取';
+    const status = paymentStatus(payment, outgoing);
     return '[' + paymentLabel(payment.kind) + '] ¥' + money(payment.cents)
         + (payment.note ? ' ' + payment.note : '') + '（' + status + '）';
 }
@@ -55,17 +62,31 @@ function validEntry(entry) {
         && typeof entry.key === 'string' && !!entry.key && typeof entry.peer === 'string';
 }
 
+function matchesIncome(refund, original) {
+    return refund.flow === 'out' && original?.flow === 'in' && original.key === refund.key
+        && original.kind === refund.kind && original.cents === refund.cents;
+}
+
 export function restoreWallet(data) {
     if (!Array.isArray(data)) throw new Error('钱包记录格式错误');
-    const ids = new Set();
+    const ids = new Map();
+    const returned = new Set();
     let balance = 0;
     return data.map(entry => {
         if (!validEntry(entry) || ids.has(entry.id)) throw new Error('钱包记录无效或重复');
-        ids.add(entry.id);
         const { id, kind, cents, note, flow, ts, key, peer } = entry;
+        const row = { id, kind, cents, note, flow, ts, key, peer };
+        if (entry.refundOf != null) {
+            if (!matchesIncome(entry, ids.get(entry.refundOf)) || returned.has(entry.refundOf)) {
+                throw new Error('退回记录无效或重复');
+            }
+            row.refundOf = entry.refundOf;
+            returned.add(entry.refundOf);
+        }
+        ids.set(id, row);
         balance += flow === 'out' ? -cents : cents;
         if (!Number.isSafeInteger(balance) || balance < 0) throw new Error('钱包余额异常');
-        return { id, kind, cents, note, flow, ts, key, peer };
+        return row;
     });
 }
 
@@ -74,6 +95,10 @@ export function restoreWallet(data) {
 export function postEntry(entries, entry) {
     if (!validEntry(entry)) return '请检查金额和留言';
     if (entries.some(e => e.id === entry.id)) return '这笔记录已入账';
+    if (entry.refundOf != null) {
+        if (entries.some(e => e.refundOf === entry.refundOf)) return '这笔钱已退回';
+        if (!matchesIncome(entry, entries.find(e => e.id === entry.refundOf))) return '找不到对应的收款记录';
+    }
     const balance = walletBalance(entries);
     if (entry.flow === 'out' && balance < entry.cents) return '零钱不足，可先在我的钱包添加虚拟零钱';
     if (entry.flow !== 'out' && !Number.isSafeInteger(balance + entry.cents)) return '余额已达上限';
@@ -83,12 +108,50 @@ export function postEntry(entries, entry) {
 
 export function acceptPayment(entries, message, key, peer, now = Date.now()) {
     const p = message?.payment;
-    if (message?.role !== 'char' || !validPayment(p) || p.claimedAt != null) return '这笔钱已领取或已失效';
-    const error = postEntry(entries, { ...p, key, peer, ts: now, flow: 'in' });
+    if (message?.role !== 'char' || !validPayment(p) || paymentStatus(p) !== '待领取') return '这笔钱已处理或已失效';
+    const { id, kind, cents, note } = p;
+    const error = postEntry(entries, { id, kind, cents, note, key, peer, ts: now, flow: 'in' });
     if (error) return error;
     p.claimedAt = now;
     message.text = paymentText(p, false);
     return '';
+}
+
+const verbs = { claim: '领取', reject: '拒收', refund: '退回' };
+
+// Keep the local notice and the pending model update in the original thread.
+// It is neither a user bubble nor a trigger for an automatic reply.
+export function actOnPayment(entries, messages, message, key, peer, action, refundId, now = Date.now()) {
+    const p = message?.payment;
+    if (!messages?.includes(message) || message.role !== 'char' || !validPayment(p)
+        || !Object.hasOwn(verbs, action)) return '找不到这笔款项';
+    const { id, kind, cents, note } = p;
+    if (action === 'refund') {
+        if (paymentStatus(p) !== '已领取') return '这笔钱无法退回';
+        const error = postEntry(entries, {
+            id: refundId, refundOf: id, kind, cents, note, key, peer, flow: 'out', ts: now,
+        });
+        if (error) return error;
+        p.returnedAt = now;
+    } else if (action === 'reject') {
+        if (paymentStatus(p) !== '待领取' || entries.some(e => e.id === id)) return '这笔钱已处理或已失效';
+        p.rejectedAt = now;
+    } else {
+        const error = acceptPayment(entries, message, key, peer, now);
+        if (error) return error;
+    }
+    message.text = paymentText(p, false);
+    messages.push({
+        role: 'meta', ts: now, text: `你已${verbs[action]}了${paymentLabel(kind)}。`,
+        paymentNotice: { action, kind, cents },
+    });
+    return '';
+}
+
+export function paymentUpdate({ action, kind, cents }) {
+    if (!Object.hasOwn(verbs, action) || !['packet', 'transfer'].includes(kind)
+        || !Number.isSafeInteger(cents) || cents <= 0 || cents > LIMIT) return '';
+    return `【用户已${verbs[action]}了你发来的${paymentLabel(kind)}（¥${money(cents)}）。】`;
 }
 
 // Scan on opening the wallet only. Deleted and successfully rerolled offers
@@ -102,7 +165,7 @@ export function pendingPayments(store, entries) {
             if (!Array.isArray(thread?.messages)) continue;
             for (const message of thread.messages) {
                 const p = message?.payment;
-                if (message?.role !== 'char' || !validPayment(p) || p.claimedAt != null || seen.has(p.id)) continue;
+                if (message?.role !== 'char' || !validPayment(p) || paymentStatus(p) !== '待领取' || seen.has(p.id)) continue;
                 seen.add(p.id);
                 pending.push({ key, message });
             }

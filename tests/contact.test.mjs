@@ -23,6 +23,10 @@ function setup() {
         finishClosingPhone = async () => { calls.push('exit'); };
         return {
             calls, prefs: getSettings(), setPhoneAvatar, getCharacterOverride, getRosterMeta, setRosterNickname,
+            connect() {
+                boundCharacterKey = 'char:card';
+                getSettings().threadStore[boundCharacterKey] = { threads: [{ messages: activeThread, mainChatId: 'chat' }] };
+            },
             exit() { dialog = null; requestClosePhone(); return dialog; },
         };
     `);
@@ -50,6 +54,8 @@ test('phone nicknames and photos stay with the selected character, my photo is s
 
 test('only confirming an opted-out exit saves the choice, sync stays independent', async () => {
     const phone = setup();
+    assert.doesNotMatch(phone.exit().bodyHtml, /填回主对话/);
+    phone.connect();
     assert.match(phone.exit().bodyHtml, /填回主对话/);
     phone.element('pp-skip-exit').checked = true;
     assert.equal(phone.prefs.skipExitConfirm, false);

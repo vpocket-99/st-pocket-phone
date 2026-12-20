@@ -1,3 +1,4 @@
+import * as Generation from '../generation.js';
 // Exercise the real composer, generation, SSE and cancellation code. Replace
 // the host DOM and model endpoints only. No account, chat files or network.
 import { readFileSync } from 'node:fs';
@@ -57,13 +58,13 @@ function setup(t, mode = 'st') {
         stopGeneration: t.mock.fn(),
     };
     const deps = {
-        ...rules, ...stickers, Wallet, WalletUI, user_avatar:'', power_user:{}, getContext:()=>ctx, document:doc, window:doc, extension_settings:{}, saveSettingsDebounced(){},
+        ...rules, ...stickers, Wallet, WalletUI, Generation, user_avatar:'', power_user:{}, getContext:()=>ctx, document:doc, window:doc, extension_settings:{}, saveSettingsDebounced(){},
         requestAnimationFrame:fn=>fn(),
         event_types:{CHAT_COMPLETION_PROMPT_READY:'prompt',GENERATE_AFTER_DATA:'after'},
         eventSource:{on:(event,fn)=>hooks.set(event,fn),removeListener:event=>hooks.delete(event)},
         toastr:{error:(e,title)=>{ errors.push(e); notices.push({message:e,title}); },info(){},success(){}},
         console:{warn(){},info(){},error:(...e)=>errors.push(e)},
-        createGenerationParameters:async (settings,model,type,messages)=>({generate_data:{messages}}),
+        createGenerationParameters:t.mock.fn(async (settings,model,type,messages)=>({generate_data:{messages}})),
         fetch(url,{signal,body}) {
             const {promise,resolve,reject}=Promise.withResolvers();
             const req={url,signal,body,resolve,reject};
@@ -85,7 +86,7 @@ function setup(t, mode = 'st') {
         bindComposer(document);
         useThread([]);
         readFileAsDataUrl = async image => 'data:image/jpeg;base64,' + await image.text();
-        return {requestModelReply, rerollBubbleAt, deleteBubbleAt, renderMessages, useThread, settings:getSettings(),
+        return {requestModelReply, generateViaMemoryModel, rerollBubbleAt, deleteBubbleAt, renderMessages, useThread, settings:getSettings(),
           queuePhoto, editBubbleAt, sendUserSticker, recallBubbleAt, quoteMessage, getThreadPreview, formatPhoneThreadPlainTranscript, turnInput:()=>phoneTurnData.phoneInput,
           thread:()=>activeThread, typing:()=>phoneTyping, busy:()=>!!activeReply};
     `);
@@ -95,7 +96,7 @@ function setup(t, mode = 'st') {
     const type=text=>{input.value=text;input.input({});};
     const visible = () => [...element('pocket-phone-messages').innerHTML.matchAll(/data-idx="(\d+)"|pp-typing"/g)]
         .map(match => match[1] == null ? 'typing' : Number(match[1]));
-    return { ...api, type, ctx, input, hooks, errors, notices, requests, visible,
+    return { ...api, type, ctx, input, hooks, errors, notices, requests, visible, build:deps.createGenerationParameters,
         doc, autoToggle:element('pp-auto-enabled'),
         html:()=>element('pocket-phone-messages').innerHTML,
         button:element('pocket-phone-reply'), tick:ms=>t.mock.timers.tick(ms) };
@@ -563,6 +564,54 @@ test('switching conversations ends the old turn without clearing the new one',as
     assert.deepEqual(ui.errors,[]);
 });
 
+test('custom chat sends the live preset reply limit on each request, including rerolls', async t=>{
+    const ui=setup(t,'custom');
+    Object.assign(ui.ctx.chatCompletionSettings,{openai_max_context:2000000,openai_max_tokens:12000});
+    ui.type('hello');
+    const first=ui.requestModelReply();
+    await flush();
+    assert.equal(JSON.parse(ui.requests[0].body).max_tokens,12000);
+    ui.requests[0].resolve(new Response(sse('<msg>ok</msg>')));
+    await first;
+
+    const cases=[['16384',16384],[512,512],[undefined],[0],[-1],[1.5],['invalid']];
+    for (const [value,expected] of cases) {
+        ui.ctx.chatCompletionSettings.openai_max_tokens=value;
+        const done=ui.rerollBubbleAt(1);
+        await flush();
+        const req=ui.requests.at(-1);
+        const body=JSON.parse(req.body);
+        assert.equal(body.max_tokens,expected);
+        req.resolve(new Response(sse('<msg>new</msg>')));
+        await done;
+    }
+    assert.equal(ui.requests.length,1+cases.length);
+    assert.deepEqual(ui.errors,[]);
+});
+
+test('custom chat through the local Tavern proxy uses the edited limit when retrying a truncated reply', async t=>{
+    const ui=setup(t,'custom');
+    ui.doc.location=new URL('http://127.0.0.1:8000');
+    ui.ctx.getRequestHeaders=()=>({});
+    ui.ctx.chatCompletionSettings.openai_max_tokens=256;
+    ui.type('hello');
+    const first=ui.requestModelReply();
+    await flush();
+    assert.equal(ui.requests[0].url,'/api/backends/chat-completions/generate');
+    assert.equal(JSON.parse(ui.requests[0].body).max_tokens,256);
+    ui.requests[0].resolve(Response.json({choices:[{finish_reason:'length',message:{reasoning_content:'example'}}]}));
+    await first;
+    assert.match(ui.thread().at(-1).text,/已达到输出上限/);
+    assert.equal(ui.requests.length,1);
+    ui.ctx.chatCompletionSettings.openai_max_tokens=8192;
+    const retry=ui.requestModelReply();
+    await flush();
+    assert.equal(JSON.parse(ui.requests[1].body).max_tokens,8192);
+    ui.requests[1].resolve(new Response(sse('<msg>ok</msg>')));
+    await retry;
+    assert.deepEqual(ui.thread().map(m=>m.text),['hello','ok']);
+});
+
 test('successful reroll replaces just the selected group, only after the first complete bubble', async t=>{
     const ui=setup(t);
     ui.thread().push({role:'user',text:'first'},{role:'char',text:'old'},{role:'voice',text:'old voice'},
@@ -1016,6 +1065,7 @@ for (const mode of ['st', 'custom']) {
 
     test(mode + ' photos share one completion, map summaries to photos, and reroll with text only', async t => {
         const ui = setup(t, mode);
+        ui.ctx.chatCompletionSettings.inline_image_quality='low';
         ui.settings.autoReplyEnabled = false;
         ui.queuePhoto(photoPath(1));
         ui.type('哪个好？');
@@ -1037,6 +1087,7 @@ for (const mode of ['st', 'custom']) {
         assert.equal(last.role, 'user');
         assert.deepEqual(last.content.filter(p => p.type === 'image_url').map(p => p.image_url.url),
             ['data:image/jpeg;base64,YWFh','data:image/jpeg;base64,YmJi']);
+        if (mode === 'custom') assert.equal(last.content[2].image_url.detail, 'low');
         assert.equal(last.content[1].text,'照片 1');
         assert.equal(last.content[3].text,'照片 2');
         assert.doesNotMatch(req.body, /pocket-phone\/pp_/);
@@ -1290,3 +1341,187 @@ for (const mode of ['st', 'custom']) {
         assert.deepEqual(ui.errors, []);
     });
 }
+
+for (const mode of ['st', 'custom']) {
+    test(mode + ' wallet actions wait for the next user input in their own thread and are delivered once', async t => {
+        const ui = setup(t, mode);
+        const gift = {role:'char', text:'红包', payment:{id:'gift', kind:'packet', cents:1314, note:''}};
+        const transfer = {role:'char', text:'转账', payment:{id:'offer', kind:'transfer', cents:2000, note:''}};
+        const thread = ui.thread();
+        thread.push(gift,transfer);
+        const act = (m,action) => Wallet.actOnPayment(ui.settings.wallet, thread, m, 'char:A', 'Alice', action, 'refund');
+        assert.equal(act(gift,'claim'),'');
+        assert.equal(act(transfer,'reject'),'');
+        ui.renderMessages();
+        assert.match(ui.html(), /pp-pay-notice[^>]*>你已领取了红包。/);
+        ui.tick(10000);
+        assert.equal(ui.requests.length,0);
+        const send = async (text, expected, during) => {
+            ui.type(text);
+            const done = ui.requestModelReply();
+            await flush();
+            const req = ui.requests.at(-1);
+            assert.deepEqual(JSON.parse(req.body).messages, [{role:'user',content:expected}]);
+            during?.();
+            req.resolve(new Response(sse('<msg>好</msg>')));
+            await done;
+        };
+        ui.useThread([]);
+        await send('其他窗口', '其他窗口');
+        ui.useThread(thread);
+        await send('收到啦', '收到啦\n【用户已领取了你发来的红包（¥13.14）。】\n【用户已拒收了你发来的转账（¥20.00）。】', () => {
+            assert.equal(act(gift,'refund'),'');
+        });
+        await send('又退回去了', '又退回去了\n【用户已退回了你发来的红包（¥13.14）。】');
+        await send('晚安', '晚安');
+        assert.deepEqual(ui.errors,[]);
+    });
+}
+
+test('a failed generation keeps the payment update through reload and retry', async t => {
+    const ui = setup(t, 'custom');
+    const gift = {role:'char', text:'转账', payment:{id:'gift', kind:'transfer', cents:100, note:''}};
+    ui.thread().push(gift);
+    assert.equal(Wallet.actOnPayment(ui.settings.wallet,ui.thread(),gift,'char:A','Alice','claim'),'');
+    ui.type('谢谢');
+    const first=ui.requestModelReply();
+    await flush();
+    ui.requests[0].resolve(new Response('offline', {status:503}));
+    await first;
+    ui.useThread(JSON.parse(JSON.stringify(ui.thread())));
+    const retry=ui.requestModelReply();
+    await flush();
+    for (const req of ui.requests) assert.equal(JSON.parse(req.body).messages[0].content,'谢谢\n【用户已领取了你发来的转账（¥1.00）。】');
+    ui.requests[1].resolve(new Response(sse('<msg>好的</msg>')));
+    await retry;
+    assert.ok(ui.thread()[1].paymentNotice.delivered);
+});
+
+test('custom chat follows live generation settings and never sends unrelated preset data',async t=>{
+    const ui=setup(t,'custom');
+    const cfg=ui.ctx.chatCompletionSettings;
+    Object.assign(cfg,{
+        temp_openai:0,temperature:1.6,top_p_openai:0.91,top_k_openai:0,top_a_openai:0.1,min_p_openai:0.04,
+        freq_pen_openai:-0.2,pres_pen_openai:0,repetition_penalty_openai:1.16,openai_max_tokens:8234,
+        reasoning_effort:'high',show_thoughts:false,stream_openai:false,seed:0,n:2,verbosity:'low',
+        request_images:true,request_image_resolution:'2K',request_image_aspect_ratio:'3:2',enable_web_search:true,
+        proxy_password:'unrelated',custom_include_headers:'unrelated',openai_max_context:123456,
+    });
+    const before=structuredClone(cfg);
+    ui.type('first');
+    const done=ui.requestModelReply();
+    await flush();
+    const {messages,...params}=JSON.parse(ui.requests[0].body);
+    assert.equal(messages[0].content,'first');
+    assert.deepEqual(params,{
+        model:'test',temperature:0,top_p:0.91,top_k:0,top_a:0.1,min_p:0.04,frequency_penalty:-0.2,
+        presence_penalty:0,repetition_penalty:1.16,max_tokens:8234,reasoning_effort:'high',
+        include_reasoning:false,stream:false,seed:0,n:2,verbosity:'low',enable_web_search:true,
+        request_images:true,request_image_resolution:'2K',request_image_aspect_ratio:'3:2',
+    });
+    ui.requests[0].resolve(Response.json({choices:[{message:{content:'<msg>A</msg>'}},{message:{content:'<msg>B</msg>'}}]}));
+    await done;
+    assert.deepEqual(cfg,before);
+    assert.equal(ui.thread().at(-1).text,'A');
+    Object.assign(cfg,{temp_openai:1.05,stream_openai:true,reasoning_effort:'auto',verbosity:'auto',seed:-1});
+    const redo=ui.rerollBubbleAt(1);
+    await flush();
+    const newParams=JSON.parse(ui.requests[1].body);
+    assert.equal(newParams.temperature,1.05);
+    assert.equal(newParams.stream,true);
+    for(const key of ['seed','verbosity','reasoning_effort'])assert.ok(!Object.hasOwn(newParams,key));
+    ui.requests[1].resolve(new Response('data: {"choices":[{"index":1,"delta":{"content":"<msg>ignored</msg>"}}]}\n\n'+sse('<msg>new</msg>')));
+    await redo;
+    assert.deepEqual(ui.thread().map(m=>m.text),['first','new']);
+});
+
+for(const mode of ['chat','custom'])test('compression inherits each preset and stores only sparse overrides, '+mode,async t=>{
+    const ui=setup(t,'custom');
+    Object.assign(ui.settings,{memoryApiMode:mode,memoryApiUrl:'https://memory.example/v1',memoryApiKey:'own',memoryApiModel:'other'});
+    const cfg=ui.ctx.chatCompletionSettings;
+    const ask=async()=>{
+        const pending=ui.generateViaMemoryModel('summarize only');
+        await flush();
+        const req=ui.requests.at(-1);
+        const body=JSON.parse(req.body);
+        assert.deepEqual(body.messages,[{role:'user',content:'summarize only'}]);
+        assert.equal(body.model,mode==='custom'?'other':'test');
+        req.resolve(Response.json({choices:[{message:{content:'summary'}}]}));
+        assert.equal(await pending,'summary');
+        return [body.temperature,body.max_tokens,body.reasoning_effort,body.top_p,body.stream];
+    };
+    Object.assign(cfg,{temp_openai:1.2,openai_max_tokens:12000,reasoning_effort:'low',top_p_openai:0.5,stream_openai:true});
+    assert.deepEqual(await ask(),[1.2,12000,'low',0.5,true]);
+    ui.settings.memoryGeneration={temperature:0,max_tokens:7000,stream:false,reasoning_effort:'high'};
+    assert.deepEqual(await ask(),[0,7000,'high',0.5,false]);
+    Object.assign(cfg,{top_p_openai:0.74,temp_openai:0.25});
+    assert.deepEqual(await ask(),[0,7000,'high',0.74,false]);
+    assert.equal(cfg.temp_openai,0.25);
+    ui.settings.memoryGeneration={};
+    assert.deepEqual(await ask(),[0.25,12000,'low',0.74,true]);
+});
+
+test('a separate memory endpoint cannot inherit chat credentials from another URL',async t=>{
+    const ui=setup(t,'custom');
+    Object.assign(ui.settings,{memoryApiMode:'custom',memoryApiUrl:'https://memory.invalid/v1',memoryApiKey:''});
+    await assert.rejects(ui.generateViaMemoryModel('summary'),/API Key/);
+    assert.equal(ui.requests.length,0);
+});
+
+test('native compression applies only edited generation fields and leaves Tavern settings intact',async t=>{
+    const ui=setup(t);
+    const live={temp_openai:1.2,top_p_openai:0.7,reasoning_effort:'low',stream_openai:true,openai_max_tokens:1222,n:1};
+    Object.assign(ui.ctx.chatCompletionSettings,live);
+    ui.settings.memoryGeneration={temperature:0,reasoning_effort:'high',stream:false,max_tokens:7234,n:2};
+    const pending=ui.generateViaMemoryModel('summary');
+    await flush();
+    const [settings,,type]=ui.build.mock.calls[0].arguments;
+    assert.deepEqual(settings,{...live,temp_openai:0,reasoning_effort:'high',stream_openai:false,openai_max_tokens:7234,n:2});
+    assert.equal(type,'normal');
+    assert.equal(JSON.parse(ui.requests[0].body).stream,false);
+    ui.requests[0].resolve(Response.json({choices:[{message:{content:'ok'}}]}));
+    assert.equal(await pending,'ok');
+    assert.deepEqual(ui.ctx.chatCompletionSettings,live);
+});
+
+test('custom chat passes resolved generation controls, preserving explicit non-v1 routes',async t=>{
+    const ui=setup(t,'custom');
+    ui.settings.apiUrl='https://demo.invalid/compat/chat/completions';
+    const native={stop:['END'],logit_bias:{123:0.5},logprobs:3,tools:[{type:'function',function:{name:'sample'}}],
+        tool_choice:'auto',proxy_password:'omit',temperature:0.4,max_tokens:4096};
+    ui.build.mock.mockImplementation(async()=>({generate_data:native}));
+    const pending=ui.generateViaMemoryModel('summary');
+    await flush();
+    assert.equal(ui.requests[0].url,ui.settings.apiUrl);
+    const {model,messages,...params}=JSON.parse(ui.requests[0].body);
+    assert.deepEqual(params,{stop:native.stop,logit_bias:native.logit_bias,logprobs:true,top_logprobs:3,
+        tools:native.tools,tool_choice:'auto'});
+    ui.requests[0].resolve(Response.json({choices:[{message:{content:'ok'}}]}));
+    assert.equal(await pending,'ok');
+});
+
+test('local proxy keeps all sampling fields and OpenRouter effort independent of showing thoughts',async t=>{
+    const ui=setup(t,'custom');
+    ui.doc.location=new URL('http://127.0.0.1:8000');
+    ui.ctx.getRequestHeaders=()=>({});
+    ui.settings.apiUrl='https://test.invalid/openrouter/api/v1';
+    Object.assign(ui.ctx.chatCompletionSettings,{temp_openai:0.37,show_thoughts:false,reasoning_effort:'high',
+        top_a_openai:0.4,top_k_openai:27,min_p_openai:0.02,stream_openai:false,enable_web_search:true});
+    const done=ui.generateViaMemoryModel('summary');
+    await flush();
+    const data=JSON.parse(ui.requests[0].body);
+    assert.equal(data.chat_completion_source,'custom');
+    assert.equal(data.custom_url,ui.settings.apiUrl);
+    assert.deepEqual(JSON.parse(data.custom_include_headers),{Authorization:'Bearer test'});
+    const extras=JSON.parse(data.custom_include_body);
+    assert.deepEqual(extras.reasoning,{effort:'high',exclude:true});
+    assert.deepEqual(extras.plugins,[{id:'web'}]);
+    assert.equal(extras.top_a,0.4);
+    assert.equal(extras.min_p,0.02);
+    assert.equal(data.top_k,27);
+    assert.equal(data.temperature,0.37);
+    assert.equal(data.stream,false);
+    assert.ok(!Object.hasOwn(extras,'messages'));
+    ui.requests[0].resolve(Response.json({choices:[{message:{content:'ok'}}]}));
+    await done;
+});

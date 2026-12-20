@@ -89,3 +89,62 @@ test('unopened packet hides amount and dynamic notes and names stay plain text',
     Wallet.acceptPayment(entries, msg, 'char:a', '小明');
     assert.match(WalletUI.card(msg), /13\.14/);
 });
+
+for (const kind of ['packet', 'transfer']) {
+    const label = Wallet.paymentLabel(kind);
+    test(kind + ' rejection is final, never credits money or reveals a sealed packet', () => {
+        const gift = offer(), entries = [], messages = [gift];
+        gift.payment.kind = kind;
+        const act = action => Wallet.actOnPayment(entries, messages, gift, 'char:a', '夏', action, 'refund', 200);
+        assert.equal(act('reject'), '');
+        assert.equal(messages[1].text, '你已拒收了' + label + '。');
+        assert.match(WalletUI.card(gift), /已拒收/);
+        assert.match(gift.text, /已拒收/);
+        if (kind === 'packet') {
+            assert.doesNotMatch(WalletUI.card(gift) + WalletUI.receipt(gift.payment, '夏', false), /13\.14/);
+        }
+        assert.deepEqual(Wallet.pendingPayments({a:{threads:[{messages}]}},entries), []);
+        for (const action of ['reject','claim','refund']) assert.ok(act(action));
+        assert.equal(messages.length, 2);
+        assert.deepEqual(entries, []);
+    });
+
+    test(kind + ' refunds debit once, require matching income and survive backup restoration', () => {
+        const gift = offer(), entries = [], messages = [gift];
+        gift.payment.kind = kind;
+        const act = (action, key = 'char:a') => Wallet.actOnPayment(entries, messages, gift, key, '夏', action, 'refund', 200);
+        assert.ok(act('refund'));
+        assert.equal(act('claim'), '');
+        assert.equal(messages[1].text, '你已领取了' + label + '。');
+        assert.ok(act('claim'));
+        assert.ok(act('reject'));
+        assert.ok(act('refund', 'char:b'));
+        assert.equal(Wallet.walletBalance(entries), 1314);
+        assert.equal(act('refund'), '');
+        assert.equal(messages[2].text, '你已退回了' + label + '。');
+        assert.match(WalletUI.card(gift), /已退回/);
+        assert.ok(act('refund'));
+        assert.equal(messages.length, 3);
+        const copy = Wallet.restoreWallet(JSON.parse(JSON.stringify(entries)));
+        assert.equal(copy[1].refundOf, gift.payment.id);
+        assert.equal(Wallet.walletBalance(copy), 0);
+        assert.ok(Wallet.postEntry([...copy, credit], {...copy[1], id:'new'}));
+        assert.throws(()=>Wallet.restoreWallet([...copy, {...copy[1], id:'other'}]), /退回/);
+        for (const bad of [{cents:1},{refundOf:'missing'},{key:'char:b'},{flow:'in'}]) {
+            assert.throws(()=>Wallet.restoreWallet([copy[0], {...copy[1], ...bad}]), /退回/);
+        }
+    });
+}
+
+test('insufficient funds or a missing card leaves income, notices and status untouched', () => {
+    const gift = offer(), entries = [], messages = [gift];
+    const act = action => Wallet.actOnPayment(entries, messages, gift, 'char:a', '夏', action, 'refund');
+    assert.equal(act('claim'), '');
+    assert.equal(Wallet.postEntry(entries, sent), '');
+    const before = structuredClone({entries,messages});
+    assert.match(act('refund'), /不足/);
+    assert.deepEqual({entries,messages}, before);
+    messages.shift();
+    assert.ok(act('refund'));
+    assert.deepEqual(entries,before.entries);
+});

@@ -46,10 +46,15 @@ function setup(t) {
     return {api, type, doc, input, calls, listeners, tick:n=>t.mock.timers.tick(n)};
 }
 
-test('chat shortcuts keep the four frequent actions first and the full settings available', () => {
+test('the composer drawer shows window and memory tools directly below the grip without a title', () => {
     const html = chatDrawer(walletIcon);
     const items = [...html.matchAll(/data-quick="([^"]+)"><span>/g)].map(m => m[1]);
-    assert.deepEqual(items, ['transfer','packet','packs','voice-id','wallet','toggle-multilang','chat-bg','more']);
+    assert.deepEqual(items, ['transfer','packet','packs','voice-id','wallet','new-chat','memory','toggle-multilang','chat-bg','more']);
+    assert.match(html, /class="pp-drawer-grip"[^>]*><\/button>\s*<div class="pp-drawer-grid">/);
+    assert.match(html, /data-quick="new-chat".*?窗口管理/s);
+    assert.match(html, /data-quick="memory".*?记忆管理/s);
+    const src = readFileSync(new URL('../index.js', import.meta.url), 'utf8');
+    assert.doesNotMatch(src, /pp-window-bar|pp-window-select|pp-window-memory|pp-window-label/);
     assert.doesNotMatch(html, /undefined/);
 });
 
