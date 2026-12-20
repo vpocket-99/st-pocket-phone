@@ -99,3 +99,19 @@ test('Chinese sticker bubbles stream across every boundary, including a Markdown
     assert.deepEqual(await parse('<think>未闭合\n<表情>偷看</表情>'),[expected[2]]);
     assert.deepEqual(await parse('例子 <表情>跳过</表情>\n<msg>等等</msg>'),[expected[1]]);
 });
+
+test('a fictional inner voice stays separate from the reading, the conversation and nested tag examples', async () => {
+    for (const tag of ['心理话','心里话']) {
+        const out = [];
+        const parser = createTagStreamParser(m => out.push(m));
+        const text = '<thinking>解读</thinking><'+tag+'>其实\n<msg>不发</msg>\n我在等你。</'+tag+'><msg>好</msg>';
+        for (const c of text) await parser.push(c);
+        assert.equal(await parser.end(), 1);
+        assert.equal(parser.getThinking(), '解读');
+        assert.match(parser.getHeart(), /我在等你。/);
+        assert.deepEqual(out, [{ role:'char', text:'好' }]);
+    }
+    assert.deepEqual(await parse('<心理话>没写完</心理'), []);
+    assert.deepEqual(await parse('<心理话>我的心声\n<msg>晚安</msg>'), [{role:'char', text:'晚安'}]);
+    assert.deepEqual(await parse('<心理话>留在心里</心理话>好。'), [{role:'char', text:'好。'}]);
+});

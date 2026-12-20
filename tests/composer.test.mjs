@@ -46,11 +46,13 @@ function setup(t) {
     return {api, type, doc, input, calls, listeners, tick:n=>t.mock.timers.tick(n)};
 }
 
-test('the composer drawer shows window and memory tools directly below the grip without a title', () => {
+test('the composer drawer puts preset and offline controls on the first of two swipeable pages', () => {
     const html = chatDrawer(walletIcon);
     const items = [...html.matchAll(/data-quick="([^"]+)"><span>/g)].map(m => m[1]);
-    assert.deepEqual(items, ['transfer','packet','packs','voice-id','wallet','new-chat','memory','toggle-multilang','chat-bg','more']);
-    assert.match(html, /class="pp-drawer-grip"[^>]*><\/button>\s*<div class="pp-drawer-grid">/);
+    assert.deepEqual(items, ['transfer','packet','packs','voice-id','new-chat','memory','preset','offline','wallet','toggle-multilang','chat-bg','more']);
+    assert.equal(html.match(/class="pp-drawer-grid"/g).length, 2);
+    assert.equal(html.match(/data-drawer-page=/g).length, 2);
+    assert.match(html, /class="pp-drawer-grip"[^>]*><\/button>\s*<div class="pp-drawer-pages">/);
     assert.match(html, /data-quick="new-chat".*?窗口管理/s);
     assert.match(html, /data-quick="memory".*?记忆管理/s);
     const src = readFileSync(new URL('../index.js', import.meta.url), 'utf8');
@@ -77,6 +79,8 @@ test('emoji and shortcuts share the keyboard area, keep drafts paused and never 
         return get(id);
     };
     input.blur = () => {};
+    const pages = find('.pp-drawer-pages');
+    pages.children = [0,1].map(() => ({append(button){this.last = button;}}));
     api.bindPanels(find('root'));
     const more = find('#pocket-phone-more');
     const drawer = find('#pp-chat-drawer');
@@ -85,6 +89,8 @@ test('emoji and shortcuts share the keyboard area, keep drafts paused and never 
     tick(4000);
     more.click();
     assert.equal(drawer.hidden,false);
+    assert.equal(find('[data-quick="offline"]').hidden, true);
+    assert.equal(pages.children[0].last, find('[data-quick="more"]'));
     assert.equal(more['aria-expanded'],'true');
     tick(6000);
     find('.pp-expression-toggle').click();

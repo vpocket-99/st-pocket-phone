@@ -212,22 +212,19 @@ test('More remembers the recall percentage per character and defaults to 50% on 
     assert.equal(ui.events.filter(e => e === 'saved').length, 2);
 });
 
-test('only SMS shows the preset shortcut, both SMS subpages have a back arrow', () => {
+test('no preset shortcut in the header, both SMS subpages retain their back arrow', () => {
     const ui = setup();
-    const shortcut = ui.node('.pp-sms-preset');
     const back = ui.node('.pocket-phone-topbar [data-tab="sms"]');
     for (const page of ['preset', 'more']) {
         ui.showView('sms');
-        assert.equal(shortcut.hidden, false);
         assert.equal(back.hidden, true);
         ui.showView(page);
-        assert.equal(shortcut.hidden, true);
         assert.equal(back.hidden, false);
     }
     ui.showView('home');
     ui.showView('preset');
     assert.equal(back.hidden, true);
     const header = phoneNavigation().split('</header>')[0];
-    assert.match(header, /pp-sms-preset" data-tab="preset"/);
+    assert.doesNotMatch(header, /pp-sms-preset|data-tab="preset"/);
     assert.ok(header.includes(penIcon('back')));
 });

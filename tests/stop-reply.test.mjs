@@ -1607,3 +1607,29 @@ test('local proxy keeps all sampling fields and OpenRouter effort independent of
     ui.requests[0].resolve(Response.json({choices:[{message:{content:'ok'}}]}));
     await done;
 });
+
+test('heart and reading have separate toggles and never enter the SMS transcript', async t => {
+    const ui = setup(t);
+    ui.type('等多久啦');
+    ui.button.click();
+    ui.tick(5000);
+    await flush();
+    ui.requests[0].resolve(new Response(sse('<thinking>解读内容</thinking><心理话>其实很想你</心理话><msg>刚到</msg>')));
+    await flush();
+    const m = ui.thread().at(-1);
+    assert.equal(m.heart,'其实很想你');
+    assert.equal(m.thinking,'解读内容');
+    assert.equal(m.text,'刚到');
+    assert.doesNotMatch(ui.formatPhoneThreadPlainTranscript(),/其实很想你|解读内容/);
+    assert.match(ui.html(),/data-think-toggle="thinking"[\s\S]*data-think-toggle="heart"/);
+    assert.doesNotMatch(ui.html(),/其实很想你|解读内容/);
+    const body={}, classList={toggle(){}};
+    const panel={classList,hidden:true,querySelector:()=>body,getBoundingClientRect:()=>({top:30,height:40})};
+    const button={classList,dataset:{thinkToggle:'heart'},closest:()=>({dataset:{idx:'1'},querySelector:s=>s.includes('heart')?panel:null}),
+        setAttribute(){},getBoundingClientRect:()=>({top:20})};
+    const box={scrollTop:100,getBoundingClientRect:()=>({bottom:600})};
+    ui.toggleMessageThinking(box,button);
+    assert.equal(body.textContent,m.heart);
+    assert(!m.thinkingOpen);
+    assert.equal(box.scrollTop,100);
+});

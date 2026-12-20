@@ -41,6 +41,7 @@ function setup(t, saved = {}, order = 100001) {
         createGenerationParameters: async (_, model, type, messages) => ({ generate_data: { messages } }),
         fetch: async (url, options) => {
             requests.push(JSON.parse(options.body));
+            if (ctx.saveFile) return ctx.saveFile(url, requests.at(-1));
             if (ctx.down) throw Error('offline');
             return new Response(JSON.stringify({ choices: [{ message: { content: '<msg>支线回复</msg>' } }] }));
         },
@@ -55,7 +56,7 @@ function setup(t, saved = {}, order = 100001) {
         mainChatExists = (ctx, id) => ctx.files?.includes(id);
         restorePhonePresetWithRetry = () => {};
         loadThread();
-        return { loadThread, openCharacterConversation, resumeWindow, deleteBubbleAt, createNewThread, currentRecord, switchToThread, persistThread,
+        return { connectBranchOffline, orderSmsInPrompt, currentBranch, onChatContextChanged, loadThread, openCharacterConversation, resumeWindow, deleteBubbleAt, createNewThread, currentRecord, switchToThread, persistThread,
             listCharacterThreads, phoneDataForTurn, generateModelReply, rerollBubbleAt, clearReplyFailures, compressBranch, prepareThreadChange,
             setPhoneMemorySummary, getPhoneMemorySummary, closePhone, mainChatPositions,
             manual: () => importPhoneThreadToMainChat({ force: true }), settings: getSettings() };`
@@ -486,4 +487,134 @@ test('a greeting is not an exchange, deleted source messages pause just their ow
     assert.equal(rec.segments[0].review, true);
     assert.equal(rec.segments[0].enabled, false);
     assert.equal(ui.phoneDataForTurn('继续', rec.messages.length).phoneMemory, '本段摘要');
+});
+
+function offlineFixture(t) {
+    const ui = setup(t);
+    const source = ui.currentRecord();
+    const rec = ui.createNewThread({title:'车站',scene:'{{user}}在车站等{{char}}\n【仅角色先发时】已过期开场',opening:''});
+    rec.segments.push({id:'one',text:'周五见面'}, {id:'two',text:'禁用记忆',enabled:false});
+    rec.pinnedMemory = '本机置顶内容';
+    rec.messages.push({role:'user', text:'早期短信',archivedIn:'one',ts:1},
+        {role:'char', text:'旧事',archivedIn:'two',ts:2},
+        {role:'user', text:'真的来吗',ts:3},
+        {role:'char', text:'不能显示',ts:4,recall:'char'},
+        {role:'char', text:'我到了',ts:5,thinking:'单独解读',heart:'未发送'});
+    ui.ctx.getRequestHeaders = () => ({});
+    ui.ctx.saveFile = async (url, payload) => {
+        ui.url = url;
+        ui.file = structuredClone(payload);
+        return {ok: !ui.ctx.down};
+    };
+    ui.ctx.openCharacterChat = async id => {
+        ui.ctx.getCurrentChatId = () => id;
+        ui.ctx.chatMetadata = ui.file.chat[0].chat_metadata;
+        ui.ctx.chat = ui.file.chat.slice(1);
+        ui.onChatContextChanged();
+    };
+    return {ui, source, rec};
+}
+
+test('offline moves only this branch to a fresh linked chat, then writes new SMS just once', async t => {
+    const {ui, source, rec} = offlineFixture(t);
+    const before = structuredClone(ui.ctx.chat);
+    const original = ui.ctx.chat;
+    await Promise.all([ui.connectBranchOffline(rec), ui.connectBranchOffline(rec)]);
+    assert.equal(ui.url, '/api/chats/save');
+    assert.equal(ui.requests.length, 1);
+    assert.deepEqual(original, before);
+    assert.equal(source.mainChatId,'main-a');
+    assert.equal(ui.currentRecord(), rec);
+    assert.equal(ui.currentBranch(), null);
+    assert.equal(rec.mainChatId,ui.file.file_name);
+    assert.equal(ui.file.avatar_url,'card.png');
+    assert.equal(ui.file.chat[0].chat_metadata.scenario, '用户甲在车站等小季');
+    assert.equal(ui.ctx.chat.length,1);
+    const text = ui.ctx.chat[0].mes;
+    assert.match(text,/周五见面[\s\S]+真的来吗[\s\S]+我到了/);
+    assert.doesNotMatch(text,/主聊短信|私密开场|本机置顶内容|禁用记忆|早期短信|旧事|不能显示|未发送|单独解读/);
+    assert.equal(ui.getPhoneMemorySummary(),'周五见面');
+    assert.equal(ui.phoneDataForTurn('',rec.messages.length).phoneHistory.includes('旧事'), false);
+    assert.equal(ui.phoneDataForTurn('',rec.messages.length).phonePinnedMemory,'本机置顶内容');
+    await ui.manual();
+    assert.equal(ui.ctx.chat.length,1);
+    rec.messages.push({role:'user',text:'你在哪儿',ts:6});
+    await ui.manual();
+    assert.equal(ui.ctx.chat.length,2);
+    assert.match(ui.ctx.chat[1].mes,/你在哪儿/);
+    assert.doesNotMatch(ui.ctx.chat[1].mes,/我到了/);
+    const payload = Branches.exportThread(rec,'小季',ui.getPhoneMemorySummary());
+    assert.equal(payload.thread.segments.length,1);
+    assert.equal(payload.thread.messages.at(-2).heart,'未发送');
+});
+
+test('save or load failure retains the branch and retry reopens the already saved file', async t => {
+    const {ui, rec} = offlineFixture(t);
+    ui.ctx.down = true;
+    await ui.connectBranchOffline(rec, true);
+    assert.equal(ui.currentBranch(),rec);
+    const open = ui.ctx.openCharacterChat;
+    ui.ctx.down = false;
+    ui.ctx.openCharacterChat = async () => {};
+    await ui.connectBranchOffline(rec, true);
+    assert.equal(rec.mainChatId,'');
+    assert.equal(ui.currentBranch(),rec);
+    ui.ctx.openCharacterChat = open;
+    await ui.connectBranchOffline(rec, true);
+    assert.equal(ui.requests.length,2);
+    assert.equal(rec.mainChatId,ui.file.file_name);
+    assert.match(ui.ctx.chat[0].mes,/本机置顶内容/);
+});
+
+test('switching chats during file creation never binds the stale branch', async t => {
+    const {ui, rec} = offlineFixture(t);
+    ui.ctx.saveFile = async () => {
+        ui.ctx.getCurrentChatId = () => 'unrelated';
+        return {ok: true};
+    };
+    await ui.connectBranchOffline(rec);
+    assert.equal(ui.currentBranch(),rec);
+    assert.equal(rec.mainChatId,'');
+    assert.equal(ui.ctx.chat[0].mes, '主聊短信');
+});
+
+test('a linked branch supplies its editable scene exactly once with either Tavern prompt order', async t => {
+    const {ui,rec} = offlineFixture(t);
+    await ui.connectBranchOffline(rec);
+    const data = () => ui.phoneDataForTurn('现在呢',rec.messages.length);
+    const scene = '用户甲在车站等小季';
+    assert.equal(data().offlineScene,scene);
+    const rendered = rows => ui.orderSmsInPrompt(rows,data()).map(x=>x.content).join('\n');
+    for (const rows of [[], [{role:'system',content:'[背景] '+scene}]]) {
+        assert.equal(rendered(rows).split(scene).length,2);
+    }
+    ui.ctx.chatMetadata.scenario = '新背景';
+    assert.match(rendered([]),/新背景/);
+    ui.ctx.chatMetadata.scenario = '';
+    assert.equal(rendered([]),'');
+});
+
+test('a group handoff creates and registers a distinct group file before opening it', async t => {
+    const ui = setup(t);
+    ui.ctx.groupId = 'room';
+    const group = {id:'room',name:'测试群聊',chats:['main-a']};
+    ui.ctx.groups = [group];
+    ui.loadThread();
+    const rec = ui.createNewThread(withGreeting(1));
+    ui.ctx.getRequestHeaders = () => ({});
+    let file, endpoint;
+    ui.ctx.saveFile = async (url, payload) => {
+        endpoint = url;
+        file = payload;
+        return {ok:true};
+    };
+    ui.ctx.openGroupChat = async (room, id) => {
+        if (room !== group.id || !group.chats.includes(id)) throw Error();
+        ui.ctx.getCurrentChatId = () => id;
+        ui.ctx.chat = file.chat.slice(1);
+    };
+    await ui.connectBranchOffline(rec);
+    assert.equal(endpoint, '/api/chats/group/save');
+    assert.equal(rec.mainChatId,file.id);
+    assert.deepEqual(group.chats,['main-a',file.id]);
 });

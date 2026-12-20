@@ -7,6 +7,15 @@ const continuity = '若已有设定与这个起点冲突，只调整两人的关
 // marked line belongs at the end of a character-initiated first turn.
 const openingMarker = '【仅角色先发时】';
 
+export function sceneBackground(scene, openingLines = []) {
+    return String(scene || '').split(/\r?\n/).filter(line => {
+        if (!line.trimStart().startsWith(openingMarker)) return true;
+        const instruction = line.trimStart().slice(openingMarker.length).trim();
+        if (instruction) openingLines.push(instruction);
+        return false;
+    }).join('\n').trimEnd();
+}
+
 export const scenes = [
     {
         title: '陌生网友', icon: 'comment-dots',
@@ -56,13 +65,7 @@ export function branchMessages({ prompts, order, card, user, data, scene, legacy
     const expandNames = text => String(text || '').replace(/{{(char|user)}}/gi, (_, k) => vars[k.toLowerCase()]);
     for (const k of ['persona', 'description', 'personality', 'mesExamples']) vars[k] = expandNames(vars[k]);
     const openingLines = [];
-    const background = String(scene || '').split(/\r?\n/).filter(line => {
-        if (!line.trimStart().startsWith(openingMarker)) return true;
-        const instruction = line.trimStart().slice(openingMarker.length).trim();
-        if (instruction) openingLines.push(instruction);
-        return false;
-    }).join('\n');
-    vars.scenario = expandNames(background.trimEnd());
+    vars.scenario = expandNames(sceneBackground(scene, openingLines));
     const markers = {
         charDescription: vars.description, charPersonality: vars.personality,
         dialogueExamples: vars.mesExamples, personaDescription: vars.persona,
@@ -125,7 +128,7 @@ function portableRecord(record) {
         if (m.quote && string(m.quote.text)) {
             row.quote = { text: m.quote.text, name: string(m.quote.name), user: string(m.quote.user), sourceId: string(m.quote.sourceId) };
         }
-        for (const key of ['replyGroupId', 'quoteId', 'thinking']) if (string(m[key])) row[key] = m[key];
+        for (const key of ['replyGroupId', 'quoteId', 'thinking', 'heart']) if (string(m[key])) row[key] = m[key];
         if (['hidden', 'seen', 'local', 'char'].includes(m.recall)) row.recall = m.recall;
         if (m.role === 'user' && m.pending === true) row.pending = true;
         if (ids.has(m.archivedIn)) row.archivedIn = m.archivedIn;
@@ -139,6 +142,15 @@ function portableRecord(record) {
 
 export function exportThread(record, name, mainMemory = '') {
     const thread = portableRecord(record);
+    // Once connected, the editable main summary supersedes the original segments.
+    if (record.kind === 'linked' && record.mainChatId && thread.segments.length) {
+        thread.segments = [];
+        for (const m of thread.messages) {
+            if (!m.archivedIn) continue;
+            if (mainMemory) m.archivedIn = 'main-summary';
+            else delete m.archivedIn;
+        }
+    }
     if (mainMemory) thread.segments.push({ id: 'main-summary', text: mainMemory, ts: 0 });
     return { type: 'st-pocket-phone-thread', version: 1, character: name, thread };
 }

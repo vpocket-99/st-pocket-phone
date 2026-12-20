@@ -93,6 +93,72 @@ test('empty and malformed backup colors fall back to the theme', () => {
         const phone = setup(saved);
         phone.edit();
         phone.save();
-        assert.deepEqual(phone.settings.bubbleColors, { version: 2 });
+        assert.deepEqual(phone.settings.bubbleColors, { version: 3, themes: {} });
+    }
+});
+
+test('the old pair stays on the initial theme, each other theme keeps a separate pair across reloads', () => {
+    const ui = setup({ version: 2, user: '#ffdddd' });
+    ui.settings.phoneTheme = 'ios';
+    ui.apply();
+    assert.equal(ui.styles.get('--pp-picked-user'), '');
+    ui.edit();
+    assert.equal(ui.read('user'), ui.theme.user);
+    ui.pick('char', '#abcdef');
+    ui.save();
+    ui.settings.phoneTheme = 'line';
+    ui.apply();
+    assert.equal(ui.styles.get('--pp-picked-char'), '');
+    const restored = setup(structuredClone(ui.settings.bubbleColors));
+    assert.equal(restored.styles.get('--pp-picked-user'), '#ffdddd');
+    restored.settings.phoneTheme = 'ios';
+    restored.apply();
+    assert.equal(restored.styles.get('--pp-picked-char'), '#abcdef');
+    assert.equal(restored.styles.get('--pp-picked-user'), '');
+});
+
+function backgrounds(items) {
+    const settings = { backgroundLibrary: items, activeBackgroundId: items[0]?.id };
+    const vars = new Map();
+    const flags = new Set();
+    const flag = (k,v) => v ? flags.add(k) : flags.delete(k);
+    const box = {
+        classList: { toggle:flag }, toggleAttribute:flag,
+        style: {setProperty:(k,v)=>vars.set(k,v), removeProperty:k=>vars.delete(k)},
+    };
+    const start = source.indexOf('function getBackgroundLibrary(');
+    const end = source.indexOf('const ST_PRESET_NODE_IDS',start);
+    const apply = new Function('getSettings','document',source.slice(start,end)+';return applyChatBackground;')(
+        ()=>settings, {getElementById:()=>box});
+    return {settings,vars,flags,apply};
+}
+
+test('new and old backgrounds show the original image without a mask by default', () => {
+    for(const maskTransparency of [undefined,100,105,null,'50',NaN]) {
+        const ui=backgrounds([{id:'sky',dataUrl:'data:image/png;base64,test',maskTransparency}]);
+        ui.apply();
+        assert(ui.flags.has('pp-has-custom-bg'));
+        assert.match(ui.vars.get('--pp-chat-bg-image'),/^url\("data:image/);
+        assert(!ui.flags.has('data-bg-masked'));
+        assert(!ui.vars.has('--pp-bg-mask-alpha'));
+    }
+});
+
+test('background masks follow the selected image, survive backup and clear completely on reset', () => {
+    const items = [{id:'blue',dataUrl:'blue',maskTransparency:62},
+        {id:'white',dataUrl:'white',maskTransparency:0},{id:'green',dataUrl:'green'}];
+    const ui=backgrounds(JSON.parse(JSON.stringify(items)));
+    for(const [id,alpha] of [['blue','0.38'],['white','1'],['green',undefined],['blue','0.38']]) {
+        ui.settings.activeBackgroundId=id;
+        ui.apply();
+        assert.equal(ui.vars.get('--pp-bg-mask-alpha'),alpha);
+        assert.equal(ui.flags.has('data-bg-masked'),alpha!==undefined);
+        assert.equal(ui.vars.get('--pp-chat-bg-image'),'url("'+id+'")');
+    }
+    for(const id of ['','removed']) {
+        ui.settings.activeBackgroundId=id;
+        ui.apply();
+        assert.equal(ui.vars.size,0);
+        assert.equal(ui.flags.size,0);
     }
 });

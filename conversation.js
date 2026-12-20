@@ -343,6 +343,7 @@ export function createTagStreamParser(onBubble, onPhoto) {
     let buf = '';
     let emitted = 0;
     let thinking = '';
+    let heart = '';
 
     async function emit(bubble) {
         if (!bubble) return;
@@ -370,6 +371,23 @@ export function createTagStreamParser(onBubble, onPhoto) {
         const extracted = extractThinkingFromText(buf, { allowUnclosed: final });
         if (extracted.thinking) thinking = mergeThinkingParts(thinking, extracted.thinking);
         buf = extracted.clean;
+        // Don't interpret an example inside an unfinished reading or monologue
+        // as a sent SMS. Only the role's separate block belongs to this panel.
+        if (!final && /<心[理里]话/.test(buf) && unclosedThinkDepth(buf)) return;
+        buf = buf.replace(/<心[理里]话\s*>([\s\S]*?)<\/心[理里]话\s*>/g, (_, text) => {
+            heart = mergeThinkingParts(heart, text);
+            return '\n';
+        });
+        const opening = /<心[理里]话\s*>/.exec(buf);
+        if (opening) {
+            if (!final) return;
+            const after = buf.slice(opening.index + opening[0].length);
+            const tail = findTrailingBubbleRegionStart(after);
+            const body = tail < 0 ? after : after.slice(0, tail);
+            heart = mergeThinkingParts(heart, body.replace(/<\/[^>]*$/, ''));
+            buf = buf.slice(0, opening.index) + '\n' + (tail < 0 ? '' : after.slice(tail));
+        }
+        buf = buf.replace(/<\/心[理里]话\s*>/g, '\n');
         // A truncated closing tag must not turn a recalled line into visible text.
         if (final) {
             buf = buf.replace(/(^|\n)[ \t]*<(撤回|recall)\s*>([^<]*)(?:<\/[^>\n]*)?$/i, '$1<$2>$3</$2>');
@@ -406,5 +424,6 @@ export function createTagStreamParser(onBubble, onPhoto) {
         },
         get emitted() { return emitted; },
         getThinking() { return thinking; },
+        getHeart() { return heart; },
     };
 }

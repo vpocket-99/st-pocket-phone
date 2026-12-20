@@ -3,6 +3,7 @@
  * Character-specific SMS with a user-editable Chat Completion preset
  */
 import { extension_settings, getContext } from '../../../extensions.js';
+import * as TavernHost from '../../../../script.js';
 import { saveSettingsDebounced, saveSettings, eventSource, event_types } from '../../../../script.js';
 import { promptManager, getChatCompletionPreset, createGenerationParameters, getChatCompletionModel, getStreamingReply, model_list as stModelList, proxies as stProxies } from '../../../openai.js';
 import { power_user } from '../../../power-user.js';
@@ -34,7 +35,7 @@ import { bindPhonePresetEdits } from './preset-sync.js';
 const MODULE_NAME = 'st-pocket-phone';
 const EXTENSION_FOLDER = `scripts/extensions/third-party/${MODULE_NAME}`;
 /** 升级 UI 结构时递增，确保旧 DOM 被重建 */
-const PP_UI_VERSION = '97';
+const PP_UI_VERSION = '99';
 const PP_EXPORT_VERSION = 2;
 /** 导入/压缩触发阈值默认值（可在总结记忆页改） */
 const DEFAULT_MEMORY_TOKEN_LIMIT = 10000;
@@ -52,6 +53,7 @@ const DEFAULT_HISTORY_COUNT = 50;
 const TRANSLATION_ENTRY = 'pp_phone_multilang';
 const STICKER_ENTRY = 'pp_phone_stickers';
 const RECALL_ENTRY = 'pp_phone_recall';
+const HEART_ENTRY = 'pp_phone_heart';
 const PINNED_MEMORY_ENTRY = 'pp_phone_pinned_memory';
 const VOICE_ENTRIES = ['sms_voice_elevenlabs', 'sms_voice_minimax'];
 // SillyTavern getStringHash of the unchanged combined v1/v1.1 entry.
@@ -123,7 +125,7 @@ const defaultSettings = Object.freeze({
     /** 小手机自有预设库存备份：name → 完整预设 JSON（扩展设置；主库另有 📱 副本文件） */
     phonePresets: {},
     /** 未指定的一侧跟随当前主题和配色。 */
-    bubbleColors: { version: 2 },
+    bubbleColors: { version: 3, themes: {} },
     /** 按角色覆盖：头像 / 音色 ID */
     characterOverrides: {},
     /** 多语言：母语 + <i18n>中文翻译</i18n> */
@@ -143,7 +145,7 @@ const defaultSettings = Object.freeze({
     activeProxyPresetName: '',
     /**
      * 对话背景图库
-     * @type {{ id: string, name: string, dataUrl: string, createdAt: number }[]}
+     * @type {{ id: string, name: string, dataUrl: string, createdAt: number, maskTransparency?: number }[]}
      */
     backgroundLibrary: [],
     /** 所有短信共用，最近导入的表情包排在前面。 */
@@ -226,6 +228,8 @@ const PHONE_LANGUAGE_OPTIONS = Object.freeze([
  *   dismissible?: boolean,
  *   thinking?: string,
  *   thinkingOpen?: boolean,
+ *   heart?: string,
+ *   heartOpen?: boolean,
  * }} PhoneMessage
  */
 /** @type {PhoneMessage[]} */
@@ -1640,6 +1644,11 @@ function ensureUi() {
                                 <label class="pp-idle-delay">停止输入 <input type="number" id="pp-auto-seconds" min="1" max="300" step="1" inputmode="numeric" aria-label="等待秒数" /> 秒后发送草稿和气泡</label>
                                 <p class="pp-voice-note" id="pp-manual-help">关闭后，点发送只添加气泡。输入框为空时再点一次发送，角色才会回复。</p>
                             </section>
+                            <button type="button" class="pp-settings-row" data-more-action="offline" aria-haspopup="dialog" hidden>
+                                <i class="fa-solid fa-location-dot pp-tint-mint"></i>
+                                <span>到线下互动</span>
+                                <i class="fa-solid fa-chevron-right"></i>
+                            </button>
                             <button type="button" class="pp-settings-row" data-more-action="new-chat">
                                 <i class="fa-solid fa-comments pp-tint-blue"></i>
                                 <span>窗口管理</span>
@@ -1843,7 +1852,6 @@ function ensureUi() {
                     </div>
                 </div>
                 <input type="file" id="pp-avatar-file" accept="image/*" hidden />
-                <input type="file" id="pp-bg-file" accept="image/*" hidden />
                 <input type="file" id="pp-import-file" accept="application/json,.json" hidden />
             </div>
         </div>
@@ -1856,6 +1864,7 @@ function ensureUi() {
     });
     bindContactPage(root);
     bindThemePage(root, getSettings, () => {
+        applyBubbleColorVars();
         refreshFab();
         saveSettingsDebounced();
     });
@@ -1958,7 +1967,6 @@ function ensureUi() {
     bindBubbleInteractions(root);
     bindWallet(root);
     root.querySelector('#pp-avatar-file')?.addEventListener('change', onAvatarFilePicked);
-    root.querySelector('#pp-bg-file')?.addEventListener('change', onBackgroundFilePicked);
     root.querySelector('#pp-import-file')?.addEventListener('change', onImportFilePicked);
     root.querySelector('#pp-modal')?.addEventListener('click', e => {
         const t = /** @type {HTMLElement} */ (e.target);
@@ -2069,7 +2077,7 @@ function showView(name, { pickFor } = {}) {
         back.setAttribute('aria-label', current === 'home' ? '返回桌面' : '返回短信');
     }
     root.querySelector('[data-action="close"]').hidden = !['home', 'sms', 'threads'].includes(name);
-    root.querySelector('.pp-sms-preset').hidden = name !== 'sms';
+    if (name === 'more') root.querySelector('[data-more-action="offline"]').hidden = !currentBranch() || !sameChat();
     root.querySelector('.pocket-phone-topbar [data-tab="sms"]').hidden =
         name !== 'more' && !(name === 'preset' && current === 'sms');
     if (name === 'stickers') {
@@ -2125,10 +2133,20 @@ function bubbleColorOverrides(saved) {
     return colors;
 }
 
+function themeColorOverrides(settings, themeId) {
+    // A legacy pair has no theme ID. Assign it once, before the first theme change.
+    if (settings.bubbleColors?.version !== 3) {
+        const legacy = bubbleColorOverrides(settings.bubbleColors);
+        settings.bubbleColors = { version: 3, themes: legacy.user || legacy.char ? { [themeId]: legacy } : {} };
+    }
+    return bubbleColorOverrides(settings.bubbleColors.themes?.[themeId]);
+}
+
 function applyBubbleColorVars() {
     const root = document.getElementById('pocket-phone-root');
     if (!root) return;
-    const colors = bubbleColorOverrides(getSettings().bubbleColors);
+    const settings = getSettings();
+    const colors = themeColorOverrides(settings, root.dataset?.theme || settings.phoneTheme || 'ink');
     for (const role of ['user', 'char']) {
         const color = colors[role];
         root.classList.toggle(`pp-custom-${role}`, !!color);
@@ -2153,19 +2171,30 @@ function getBackgroundLibrary() {
     return s.backgroundLibrary;
 }
 
+function backgroundTransparency(item) {
+    const n = item?.maskTransparency;
+    return Number.isFinite(n) ? Math.min(100, Math.max(0, Math.round(n))) : 100;
+}
+
+function paintBackgroundMask(box, percent) {
+    // Only adjust the backdrop. Text, bubbles, media and controls stay opaque.
+    if (percent === 100) box.style.removeProperty('--pp-bg-mask-alpha');
+    else box.style.setProperty('--pp-bg-mask-alpha', String((100 - percent) / 100));
+    box.toggleAttribute('data-bg-masked', percent < 100);
+}
+
+function paintChatBackground(box, item) {
+    box.classList.toggle('pp-has-custom-bg', !!item?.dataUrl);
+    if (item?.dataUrl) box.style.setProperty('--pp-chat-bg-image', 'url(' + JSON.stringify(item.dataUrl) + ')');
+    else box.style.removeProperty('--pp-chat-bg-image');
+    paintBackgroundMask(box, item?.dataUrl ? backgroundTransparency(item) : 100);
+}
+
 function applyChatBackground() {
     const box = document.getElementById('pocket-phone-messages');
     if (!box) return;
-    const s = getSettings();
-    const id = String(s.activeBackgroundId || '');
-    const item = getBackgroundLibrary().find(b => b.id === id);
-    if (item?.dataUrl) {
-        box.classList.add('pp-has-custom-bg');
-        box.style.setProperty('--pp-chat-bg-image', `url("${item.dataUrl}")`);
-    } else {
-        box.classList.remove('pp-has-custom-bg');
-        box.style.removeProperty('--pp-chat-bg-image');
-    }
+    const id = String(getSettings().activeBackgroundId || '');
+    paintChatBackground(box, id && getBackgroundLibrary().find(item => item.id === id));
 }
 
 /** 与酒馆左上角 Chat Completion 预设同一套真实 DOM（非复刻假 UI） */
@@ -2569,27 +2598,45 @@ function upgradeMemorySlots(settings) {
 
 // An older preset can lack this optional entry. Remember explicit deletion
 // in the portable preset so subsequent opens and imports respect the choice.
+const optionalPrompts = new Map([
+    [RECALL_ENTRY, 'recallPromptRemoved'],
+    [PINNED_MEMORY_ENTRY, 'pinnedMemoryPromptRemoved'],
+    [HEART_ENTRY, 'heartPromptRemoved'],
+]);
+
 function rememberRemovedPhonePrompt(settings, id) {
-    if (id !== RECALL_ENTRY && id !== PINNED_MEMORY_ENTRY) return;
+    if (!optionalPrompts.has(id)) return;
     settings.extensions ??= {};
     settings.extensions[MODULE_NAME] ??= {};
-    const key = id === PINNED_MEMORY_ENTRY ? 'pinnedMemoryPromptRemoved' : 'recallPromptRemoved';
-    settings.extensions[MODULE_NAME][key] = true;
+    settings.extensions[MODULE_NAME][optionalPrompts.get(id)] = true;
 }
 
-function addMissingRecallEntry(settings) {
-    if (settings?.extensions?.[MODULE_NAME]?.recallPromptRemoved) return false;
-    const template = bundledPhonePreset?.prompts?.find(p => p.identifier === RECALL_ENTRY);
+function addMissingPhoneEntry(settings, id) {
+    if (settings?.extensions?.[MODULE_NAME]?.[optionalPrompts.get(id)]) return false;
+    const template = bundledPhonePreset?.prompts?.find(p => p.identifier === id);
     if (!template || !Array.isArray(settings?.prompts) || !Array.isArray(settings.prompt_order)) return false;
     const prompts = settings.prompts;
-    if (prompts.some(p => p.identifier === RECALL_ENTRY) || !prompts.some(p => p.identifier === 'sms_user_input')) return false;
-    const anchor = prompts.findIndex(p => p.identifier === PINNED_MEMORY_ENTRY || p.identifier === 'sms_summary');
-    if (anchor < 0) return false;
-    prompts.splice(anchor, 0, structuredClone(template));
-    for (const { order } of settings.prompt_order) {
-        if (!Array.isArray(order) || order.some(e => e.identifier === RECALL_ENTRY)) continue;
-        const at = order.findIndex(e => [PINNED_MEMORY_ENTRY, 'sms_summary', 'chatHistory'].includes(e.identifier));
-        if (at >= 0) order.splice(at, 0, { identifier: RECALL_ENTRY, enabled: true });
+    if (prompts.some(p => p.identifier === id) || !prompts.some(p => p.identifier === 'sms_user_input')) return false;
+    function insert(rows, entry) {
+        if (!Array.isArray(rows) || rows.some(e => e.identifier === id)) return false;
+        let at;
+        if (id === HEART_ENTRY) {
+            const guide = rows.findIndex(e => e.identifier === 'sms_thinking_rules');
+            at = guide >= 0 ? guide + 1 : rows.findIndex(e => e.identifier === 'sms_user_input');
+        } else {
+            at = rows.findIndex(e => [PINNED_MEMORY_ENTRY, 'sms_summary', 'chatHistory'].includes(e.identifier));
+        }
+        if (at < 0) return false;
+        rows.splice(at, 0, entry);
+        return true;
+    }
+    if (!insert(prompts, structuredClone(template))) return false;
+    for (const { order } of settings.prompt_order) insert(order, { identifier: id, enabled: true });
+    if (id === HEART_ENTRY) {
+        // Only the unedited v1.2 guide insists on exactly two parts.
+        const guide = prompts.find(e => e.identifier === 'sms_thinking_rules');
+        const next = bundledPhonePreset.prompts.find(e => e.identifier === 'sms_thinking_rules');
+        if (guide && next && getStringHash(guide.content) === 575300975424493) guide.content = next.content;
     }
     return true;
 }
@@ -2629,11 +2676,14 @@ function syncPhonePresetEntries({ render = false, stickerList } = {}) {
     const phonePool = isPhonePoolPresetName(getSettings().phonePresetName);
     let changed = phonePool && splitLegacyVoicePrompt(settings);
     if (upgradeVoiceInstructions(settings)) changed = true;
-    if (phonePool && addMissingRecallEntry(settings)) {
-        // The native editor saves toggles against a separate copy of the preset.
-        const saved = getOpenaiPresetManager()?.getCompletionPresetByName?.(getSettings().phonePresetName);
-        if (saved && saved !== settings) addMissingRecallEntry(saved);
-        changed = true;
+    if (phonePool) {
+        for (const id of [RECALL_ENTRY, HEART_ENTRY]) {
+            if (!addMissingPhoneEntry(settings, id)) continue;
+            // The native editor saves toggles against a separate copy of the preset.
+            const saved = getOpenaiPresetManager()?.getCompletionPresetByName?.(getSettings().phonePresetName);
+            if (saved && saved !== settings) addMissingPhoneEntry(saved, id);
+            changed = true;
+        }
     }
     const activeName = getSettings().phonePresetName;
     if ((activeName?.startsWith(PREVIOUS_BUNDLED_PRESET) || activeName?.startsWith(BUNDLED_PRESET_NAME))
@@ -3460,39 +3510,45 @@ function getMessageThinking(m) {
     return String(m.thinking || '').trim();
 }
 
+function getMessageHeart(m) {
+    return isReply(m) ? String(m.heart || '').trim() : '';
+}
+
 function renderThinkChrome(m) {
-    const thinking = getMessageThinking(m);
-    if (!thinking) return '';
-    const open = !!m.thinkingOpen;
-    const label = open ? '收起思考过程' : '查看思考过程';
-    return `
-        <div class="pp-think-chrome">
-            <button type="button" class="pp-think-btn${open ? ' is-open' : ''}" data-think-toggle="1" title="${label}" aria-label="${label}" aria-expanded="${open}">
-                <i class="fa-solid fa-brain"></i>
-                <span class="pp-think-btn-label">思考</span>
-            </button>
-            <div class="pp-think-panel${open ? ' is-open' : ''}" data-think-panel="1" ${open ? '' : 'hidden'}>
-                <div class="pp-think-panel-title">思考过程</div>
-                <pre class="pp-think-panel-body">${open ? escapeHtml(thinking) : ''}</pre>
-            </div>
-        </div>
-    `;
+    const sections = [
+        ['thinking', '思考', '思考过程', 'brain', getMessageThinking(m), !!m.thinkingOpen],
+        ['heart', '心理话', '心理话', 'heart', getMessageHeart(m), !!m.heartOpen],
+    ].filter(section => section[4]);
+    if (!sections.length) return '';
+    const buttons = sections.map(([key, label, title, icon, , open]) => {
+        const hint = (open ? '收起' : '查看') + title;
+        return `<button type="button" class="pp-think-btn${open ? ' is-open' : ''}" data-think-toggle="${key}" title="${hint}" aria-label="${hint}" aria-expanded="${open}">
+            <i class="fa-solid fa-${icon}" aria-hidden="true"></i><span class="pp-think-btn-label">${label}</span></button>`;
+    });
+    const panels = sections.map(([key, , title, , text, open]) =>
+        `<div class="pp-think-panel${open ? ' is-open' : ''}" data-think-panel="${key}" ${open ? '' : 'hidden'}>
+            <div class="pp-think-panel-title">${title}</div>
+            <pre class="pp-think-panel-body">${open ? escapeHtml(text) : ''}</pre></div>`);
+    return `<div class="pp-think-chrome"><div class="pp-think-actions">${buttons.join('')}</div>${panels.join('')}</div>`;
 }
 
 function toggleMessageThinking(box, button) {
-    const bubble = button.closest('.pocket-phone-bubble');
+    const bubble = button.closest('.pocket-phone-bubble, .pp-recall');
     const message = activeThread[Number(bubble?.dataset.idx)];
-    const panel = bubble?.querySelector('[data-think-panel]');
+    const heart = button.dataset?.thinkToggle === 'heart';
+    const key = heart ? 'heart' : 'thinking';
+    const panel = bubble?.querySelector(`[data-think-panel="${key}"]`);
     if (!message || !panel) return;
     cancelSmsPin();
     const top = button.getBoundingClientRect().top;
-    const open = !message.thinkingOpen;
-    message.thinkingOpen = open;
+    const state = key + 'Open';
+    const open = !message[state];
+    message[state] = open;
     button.classList.toggle('is-open', open);
     button.setAttribute('aria-expanded', String(open));
-    button.title = open ? '收起思考过程' : '查看思考过程';
+    button.title = (open ? '收起' : '查看') + (heart ? '心理话' : '思考过程');
     button.setAttribute('aria-label', button.title);
-    panel.querySelector('.pp-think-panel-body').textContent = open ? getMessageThinking(message) : '';
+    panel.querySelector('.pp-think-panel-body').textContent = open ? (heart ? getMessageHeart(message) : getMessageThinking(message)) : '';
     panel.classList.toggle('is-open', open);
     panel.hidden = !open;
     if (open) panel.scrollTop = 0;
@@ -3930,7 +3986,7 @@ function renderRecallContent(message) {
     if (message.role === 'user') return `<span class="pp-recall-label">${label}</span>`;
     const open = peekedRecalls.has(message);
     const original = open ? `<div class="pp-recall-original">${escapeHtml(stripI18nForHistory(message.text))}</div>` : '';
-    return `<button type="button" class="pp-recall-label" data-recall-peek aria-expanded="${open}">${label}<span>${open ? '收起' : '偷看'}</span></button>${original}`;
+    return `${renderThinkChrome(message)}<button type="button" class="pp-recall-label" data-recall-peek aria-expanded="${open}">${label}<span>${open ? '收起' : '偷看'}</span></button>${original}`;
 }
 
 function renderTypingBubbleHtml() {
@@ -4051,7 +4107,7 @@ function renderMessages(opts = {}) {
         if (m.recall) {
             return divider + `<div class="pp-recall ${enter}" data-idx="${idx}" data-role="${escapeHtml(m.role)}">${renderRecallContent(m)}</div>`;
         }
-        const hasThink = !!getMessageThinking(m);
+        const hasThink = !!(getMessageThinking(m) || getMessageHeart(m));
         const next = ios && activeThread[idx + 1];
         const joined = next && !next.recall && next.role !== 'meta' && (next.role === 'user') === (m.role === 'user')
             && !breaks.has(next) && !(replaceEnd > writeAt && idx + 1 === writeAt);
@@ -4838,6 +4894,12 @@ function closeMoreSheet() {
 
 function handleMoreAction(action) {
     switch (action) {
+        case 'offline':
+            offerOfflineChat();
+            break;
+        case 'preset':
+            showView('preset');
+            break;
         case 'new-chat':
             openThreadSwitcher();
             break;
@@ -5138,6 +5200,17 @@ function bindComposerPanels(root) {
     const more = root.querySelector('#pocket-phone-more');
     const drawer = root.querySelector('#pp-chat-drawer');
     const toolsOpen = () => !drawer.hidden || !panel.hidden;
+    const pages = drawer.querySelector('.pp-drawer-pages');
+    const dots = drawer.querySelectorAll('[data-drawer-page]');
+    function markPage(index) {
+        dots.forEach((dot, i) => dot.setAttribute('aria-current', String(index === i)));
+    }
+    pages.addEventListener('scroll', () => {
+        if (pages.clientWidth) markPage(Math.round(pages.scrollLeft / pages.clientWidth));
+    }, { passive: true });
+    dots.forEach((dot, i) => dot.addEventListener('click', () => {
+        pages.scrollTo({ left: i * pages.clientWidth, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+    }));
 
     function hideDrawers() {
         drawer.hidden = panel.hidden = true;
@@ -5172,7 +5245,14 @@ function bindComposerPanels(root) {
             showKind(packs.length ? 'stickers' : 'emoji');
         } else {
             more.setAttribute('aria-expanded', 'true');
-            drawer.querySelector('.pp-drawer-grid').scrollTop = 0;
+            const offline = drawer.querySelector('[data-quick="offline"]');
+            offline.hidden = !currentBranch();
+            // On a linked chat fill the eighth spot with the settings shortcut.
+            const moreButton = drawer.querySelector('[data-quick="more"]');
+            pages.children[offline.hidden ? 0 : 1].append(moreButton);
+            pages.scrollLeft = 0;
+            for (const page of pages.children) page.scrollTop = 0;
+            markPage(0);
         }
         if (pinned) scrollMessagesToBottom();
     }
@@ -6248,6 +6328,125 @@ async function resumeWindow(rec) {
     });
 }
 
+// A new file must already contain the branch when Tavern opens it. Opening an
+// empty chat first would generate (and save) the card's unrelated greeting.
+let connectingBranch = false;
+const pendingOfflineChats = new WeakMap();
+
+function offerOfflineChat() {
+    const rec = currentBranch();
+    if (!rec || !sameChat()) return;
+    if (activeReply || branchJobs.has(rec)) return toastr?.info?.('请等本轮回复或记忆压缩完成');
+    const count = rec.messages.filter(m => isSms(m) && !m.archivedIn).length;
+    const segments = rec.segments.filter(s => s.enabled !== false).length;
+    openModal({
+        title: '到线下互动',
+        okLabel: '新建并进入',
+        bodyHtml: '<p>将在酒馆为「' + escapeHtml(rec.title) + '」新建主对话，带入支线背景、' + segments
+            + ' 段记忆和 ' + count + ' 条未压缩的短信。原主对话保持不变。</p>'
+            + '<p>此窗口将与新主对话连接，之后可来回切换。思考和心理话只留在小手机里。</p>'
+            + (pinText(rec.pinnedMemory) ? '<label class="pp-offline-pin"><input id="pp-offline-pin" type="checkbox">同时写入此窗口的置顶记忆</label>' : ''),
+        onOk: () => { void connectBranchOffline(rec, !!field('pp-offline-pin')?.checked); },
+    });
+}
+
+function offlineSnapshot(rec, includePin) {
+    const ch = getActiveCharacter(), user = getActiveUserInfo();
+    const scene = Branches.sceneBackground(rec.scene).replace(/{{(char|user)}}/gi,
+        (_, k) => k.toLowerCase() === 'char' ? ch.name : user.name);
+    const summary = Branches.memoryText(rec);
+    const pin = includePin ? pinText(rec.pinnedMemory) : '';
+    const messages = rec.messages.filter(isSms);
+    const raw = phoneTranscript(messages.filter(m => !m.archivedIn).map(visibleImportMessage));
+    const inner = [pin && '【置顶记忆】\n' + pin, summary && '【短信摘要】\n' + summary,
+        raw && '【最近短信原文】\n' + raw].filter(Boolean).join('\n\n') || '此前暂无短信。';
+    const until = messages.reduce((latest, m) => Math.max(latest, Number(m.ts) || 0), 0);
+    // Imported text is data. Do not run arbitrary Tavern macros from a transcript.
+    const literal = text => text.replaceAll('{{', '{\u200B{');
+    return { summary, until, inner: literal(inner), scenario: literal(scene) };
+}
+
+async function connectBranchOffline(rec, includePin = false) {
+    const root = field('pocket-phone-root');
+    if (!rec || rec !== currentBranch() || !sameChat() || !phoneSessionActive || connectingBranch || closingPhone || root.inert) return;
+    const busy = () => activeReply || branchJobs.has(rec) || (typeof TavernHost !== 'undefined' && TavernHost.isGenerating?.());
+    if (busy()) return toastr?.info?.('请等当前回复或记忆压缩完成');
+    const ctx = getContext(), key = threadKey(), original = getMainChatId();
+    const group = ctx.groupId && ctx.groups?.find(g => g.id === ctx.groupId);
+    const card = ctx.characters?.[ctx.characterId];
+    if (!original || !ctx.getRequestHeaders || (ctx.groupId ? !group?.chats || !ctx.openGroupChat : !card?.avatar || !ctx.openCharacterChat)) {
+        return toastr?.warning?.('请先等酒馆载入当前角色和主对话');
+    }
+    connectingBranch = root.inert = true;
+    idleReply.cancel();
+    const current = () => phoneSessionActive && !closingPhone && key === threadKey() && currentBranch() === rec;
+    let connected = false;
+    try {
+        const snapshot = offlineSnapshot(rec, includePin);
+        const { summary, until, inner, scenario } = snapshot;
+        const sameSource = () => current() && !busy() && getMainChatId() === original
+            && JSON.stringify(offlineSnapshot(rec, includePin)) === JSON.stringify(snapshot);
+        await ctx.saveChat?.();
+        if (!sameSource()) throw new Error('changed');
+        let pending = pendingOfflineChats.get(rec);
+        if (!pending || pending.inner !== inner || pending.scenario !== scenario || pending.until !== until) {
+            const title = rec.title.replace(/[^\p{L}\p{N} _-]/gu, '').trim().slice(0, 28);
+            const id = newLocalId('小手机-' + (title || '线下互动'));
+            if (id === original || group?.chats.includes(id) || findThreadByMainChat(key, id)) throw new Error('collision');
+            const metadata = { integrity: newLocalId('pp'), scenario };
+            const chat = [
+                { chat_metadata: metadata, user_name: 'unused', character_name: 'unused' },
+                { name: 'Phone', is_user: false, is_system: false, send_date: Date.now(), mes: wrapPhoneBlockForMainChat(inner),
+                    extra: { pocket_phone: true, pocket_phone_import: true, pocket_phone_import_mode: 'branch',
+                        pocket_phone_thread: rec.id, pocket_phone_until: until, pocket_phone_round: true } },
+            ];
+            const result = await fetch(group ? '/api/chats/group/save' : '/api/chats/save', {
+                method: 'POST', headers: ctx.getRequestHeaders(), cache: 'no-store',
+                body: JSON.stringify(group ? { id, chat } : { ch_name: card.name, avatar_url: card.avatar, file_name: id, chat }),
+            });
+            if (!result.ok) throw new Error('save');
+            pending = { id, inner, scenario, until };
+            pendingOfflineChats.set(rec, pending);
+        }
+        if (!sameSource()) throw new Error('changed');
+        const { id } = pending;
+        if (group) {
+            // openGroupChat checks membership and persists this list via editGroup.
+            if (!group.chats.includes(id)) group.chats.push(id);
+            await ctx.openGroupChat(ctx.groupId, id);
+        } else await ctx.openCharacterChat(id);
+        const loaded = getContext().chat?.some(m => m.extra?.pocket_phone_thread === rec.id
+            && m.extra?.pocket_phone_import_mode === 'branch');
+        if (!current() || getMainChatId() !== id || !loaded || findThreadByMainChat(key, id)) throw new Error('open');
+
+        // Commit only after the correct chat has loaded. Keep the same SMS array,
+        // message IDs, drafts, wallet and notes. Mark the entire snapshot as sent.
+        const bag = ensureThreadStore(key);
+        rec.kind = 'linked';
+        rec.mainChatId = id;
+        rec.renamed = true;
+        phoneVisits.delete(rec.messages);
+        bindThread(key, bag, rec);
+        const ov = getCharacterOverride(key);
+        (ov.memoryByChat ??= {})[id] = summary;
+        (ov.importStateByChat ??= {})[id] = {
+            lastMemoryFp: fingerprintText(summary), lastMsgTs: until, lastSessionFp: fingerprintText(inner),
+        };
+        pendingOfflineChats.delete(rec);
+        persistSettingsNow();
+        connected = true;
+    } catch {
+        if (current()) composerChatId = getMainChatId();
+        toastr?.error?.('未能连接新的酒馆对话，原支线仍保留。请检查酒馆连接后重试。');
+    } finally {
+        connectingBranch = root.inert = false;
+    }
+    if (connected) {
+        await closePhone();
+        toastr?.success?.('已连接新的主对话，可以继续线下互动了');
+    } else if (!current()) onChatContextChanged();
+}
+
 function newBranchDialog() {
     const ch = getActiveCharacter();
     const bag = ensureThreadStore(ch.key);
@@ -6675,7 +6874,9 @@ function themeBubbleColors() {
 
 function openBubbleColorEditor() {
     const theme = themeBubbleColors();
-    const draft = bubbleColorOverrides(getSettings().bubbleColors);
+    const settings = getSettings();
+    const themeId = document.getElementById('pocket-phone-root').dataset?.theme || settings.phoneTheme || 'ink';
+    const draft = themeColorOverrides(settings, themeId);
     const labels = { user: '我方气泡', char: '对方气泡' };
     openModal({
         title: '编辑气泡颜色',
@@ -6690,7 +6891,10 @@ function openBubbleColorEditor() {
                 </div>
             </div>`).join(''),
         onOk: () => {
-            getSettings().bubbleColors = { ...draft };
+            const themes = { ...settings.bubbleColors.themes };
+            if (draft.user || draft.char) themes[themeId] = { ...draft };
+            else delete themes[themeId];
+            settings.bubbleColors = { version: 3, themes };
             applyBubbleColorVars();
             persistSettingsNow();
             toastr?.success?.('气泡颜色已保存');
@@ -8289,9 +8493,10 @@ function smsPromptParts(historyEnd) {
     const branch = currentBranch();
     // A replay inside a segment cannot use that summary (it knows the
     // future). Supply the earlier raw messages of that segment instead.
-    const replaySegment = branch && activeThread[historyEnd]?.archivedIn;
+    const segmented = branch || currentRecord()?.kind === 'linked';
+    const replaySegment = segmented && activeThread[historyEnd]?.archivedIn;
     const recent = limit ? activeThread.slice(0, historyEnd)
-        .filter(m => isSms(m) && (!branch || !m.archivedIn || m.archivedIn === replaySegment)).slice(-limit) : [];
+        .filter(m => isSms(m) && (!segmented || !m.archivedIn || m.archivedIn === replaySegment)).slice(-limit) : [];
     const replay = activeThread.slice(historyEnd).some(isReply);
     const cutoff = replay ? Number(activeThread[historyEnd]?.ts) : 0;
     const positions = recent.length || cutoff ? mainChatPositions() : [];
@@ -8383,6 +8588,12 @@ function orderSmsInPrompt(messages, data) {
         if (sms) ordered.push({ role: 'system', content: '<phone>\n' + phoneTranscript(sms) + '\n</phone>' });
         if (!skip.has(i)) ordered.push(message);
     }
+    // The alternate phone preset omits Tavern's scenario marker. Use the live
+    // override so edits (including clearing it) take effect after the transition.
+    const scene = data?.offlineScene;
+    if (scene && !ordered.some(m => typeof m.content === 'string' && m.content.includes(scene))) {
+        ordered.unshift({ role: 'system', content: '【相识背景，以后续实际互动为准】\n' + scene });
+    }
     return ordered;
 }
 
@@ -8418,6 +8629,7 @@ function phoneDataForTurn(userBundle, historyEnd, stickers = characterStickerCat
         futureMainRows: parts.future,
         phonePinnedMemory: pinText(currentRecord()?.pinnedMemory),
         phoneMemory: summary,
+        offlineScene: currentRecord()?.kind === 'linked' ? getContext().chatMetadata?.scenario?.trim() : '',
         branch,
         Language: getLanguageMacroValue(),
         voiceEntry: selectedVoiceEntry(),
@@ -9071,6 +9283,10 @@ function phoneTailStart(messages) {
     return cursor;
 }
 
+function visibleImportMessage(m) {
+    return m.recall === 'char' ? { role: 'char', text: '[撤回了一条消息]' } : m;
+}
+
 function phoneBatch(since = getPhoneImportState().lastMsgTs) {
     const visit = phoneVisits.get(activeThread);
     const messages = activeThread.filter(m => isSms(m) && (visit
@@ -9078,7 +9294,7 @@ function phoneBatch(since = getPhoneImportState().lastMsgTs) {
     const cut = phoneTailStart(messages);
     // The main chat is visible without tapping "偷看". Keep the character's
     // original in phone history only, even when older turns are summarized.
-    const exported = messages.map(m => m.recall === 'char' ? { role: 'char', text: '[撤回了一条消息]' } : m);
+    const exported = messages.map(visibleImportMessage);
     const prefix = phoneTranscript(exported.slice(0, cut));
     // Never count the preset, old memory, generated translations, thought or delivery UI.
     const tokenText = exported.map(m => splitTranslation(messageContent(m)).original).join('\n');
@@ -9525,11 +9741,13 @@ async function generateModelReply(userTexts, opts = {}) {
         if (!isCurrent()) return;
         const presetThinking = String(parserSerial.getThinking() || '').trim();
         const thinking = presetThinking || stripPhotoMemories(String(apiNativeReasoning || '')).trim();
-        if (thinking) {
-            const first = activeThread.find(m =>
-                m.replyGroupId === replyGroupId && (isReply(m)));
+        const heart = parserSerial.getHeart();
+        if (thinking || heart) {
+            const replies = activeThread.filter(m => m.replyGroupId === replyGroupId && isReply(m));
+            const first = replies.find(m => !m.recall) || replies[0];
             if (first) {
-                first.thinking = thinking;
+                if (thinking) first.thinking = thinking;
+                if (heart) first.heart = heart;
                 persistThread();
                 renderMessages();
             }
@@ -9538,7 +9756,7 @@ async function generateModelReply(userTexts, opts = {}) {
         }
 
         if (!activeThread.some(m => m.replyGroupId === replyGroupId && (isReply(m)))) {
-            throw emptyReplyError(info?.finishReason, thinking);
+            throw emptyReplyError(info?.finishReason, thinking || heart);
         }
         if (photos.some(photo => !photo.summary)) {
             toastr?.info?.('模型未写全照片描述，可长按照片编辑记忆。后续不会自动重发图片。');
@@ -10255,99 +10473,128 @@ async function onImportFilePicked(e) {
 }
 
 function openChatBackgroundEditor() {
-    const lib = getBackgroundLibrary();
-    const active = String(getSettings().activeBackgroundId || '');
+    // The preview never mutates saved items. Closing through any path restores
+    // the saved image, including after uploading or deleting in the gallery.
+    const library = getBackgroundLibrary().map(item => ({ ...item }));
+    let selected = library.find(item => item.id === getSettings().activeBackgroundId);
+    let closed = false;
+    const box = field('pocket-phone-messages');
     openModal({
-        chatTool: 'background', title: '对话背景',
-        bodyHtml: `
-            <p class="pp-help">可上传并保存多张背景图，点选一张应用到短信页；选「默认」可恢复。</p>
-            <div class="pp-bg-grid" id="pp-bg-grid">
-                <button type="button" class="pp-bg-item ${!active ? 'is-active' : ''}" data-bg-id="">
-                    <span class="pp-bg-item-default">默认</span>
-                </button>
-                ${lib.map(b => `
-                    <button type="button" class="pp-bg-item ${b.id === active ? 'is-active' : ''}" data-bg-id="${escapeHtml(b.id)}" title="${escapeHtml(b.name || '')}">
-                        <img src="${escapeHtml(b.dataUrl)}" alt="" />
-                        <span class="pp-bg-item-del" data-bg-del="${escapeHtml(b.id)}" title="删除">×</span>
-                    </button>
-                `).join('')}
-            </div>
-            <button type="button" class="pp-secondary-btn" id="pp-bg-upload">上传背景图</button>
-        `,
+        chatTool: 'background', title: '对话背景', okLabel: '保存',
+        bodyHtml: '<div class="pp-bg-preview" id="pp-bg-preview" aria-hidden="true" hidden></div>'
+            + '<div class="pp-bg-summary"><span role="status"><i class="fa-solid fa-circle-check" aria-hidden="true"></i>'
+            + '<span id="pp-bg-selection"></span></span>'
+            + '<button type="button" id="pp-bg-delete" aria-label="删除所选背景" title="删除所选背景" hidden><i class="fa-solid fa-trash-can" aria-hidden="true"></i></button>'
+            + '<button type="button" id="pp-bg-upload"><i class="fa-solid fa-plus" aria-hidden="true"></i>上传图片</button></div>'
+            + '<input type="file" id="pp-bg-file" accept="image/*" hidden />'
+            + '<div class="pp-bg-grid" id="pp-bg-grid" role="group" aria-label="选择背景"></div>'
+            + '<div class="pp-bg-controls" id="pp-bg-controls" hidden>'
+            + '<label for="pp-bg-transparency">遮罩透明度</label>'
+            + '<output for="pp-bg-transparency" id="pp-bg-value"></output>'
+            + '<input type="range" id="pp-bg-transparency" min="0" max="100" step="1" />'
+            + '<button type="button" id="pp-bg-original">原图</button></div>',
         onOk: () => {
-            const picked = /** @type {HTMLElement|null} */ (document.querySelector('#pp-bg-grid .pp-bg-item.is-active'));
-            const id = picked?.getAttribute('data-bg-id') || '';
-            getSettings().activeBackgroundId = id;
+            const s = getSettings();
+            s.backgroundLibrary = library;
+            s.activeBackgroundId = selected?.id || '';
             persistSettingsNow();
+            toastr?.success?.(selected ? '背景已保存' : '已恢复默认背景');
+        },
+        onClose: () => {
+            closed = true;
+            field('pp-modal-ok').disabled = false;
             applyChatBackground();
-            toastr?.success?.(id ? '背景已应用' : '已恢复默认背景');
+            field('pp-modal-body').replaceChildren();
         },
     });
+    const grid = field('pp-bg-grid'), slider = field('pp-bg-transparency');
+    const preview = field('pp-bg-preview'), upload = field('pp-bg-file');
+    const original = field('pp-bg-original'), value = field('pp-bg-value');
+    const inChat = field('pocket-phone-root').dataset.screen === 'sms';
 
-    setTimeout(() => {
-        const grid = document.getElementById('pp-bg-grid');
-        grid?.addEventListener('click', ev => {
-            const t = /** @type {HTMLElement} */ (ev.target);
-            const del = t.closest('[data-bg-del]');
-            if (del) {
-                ev.preventDefault();
-                ev.stopPropagation();
-                const id = del.getAttribute('data-bg-del');
-                const arr = getBackgroundLibrary();
-                const idx = arr.findIndex(b => b.id === id);
-                if (idx < 0) return;
-                if (!window.confirm('删除这张背景？')) return;
-                arr.splice(idx, 1);
-                if (getSettings().activeBackgroundId === id) getSettings().activeBackgroundId = '';
-                persistSettingsNow();
-                applyChatBackground();
-                openChatBackgroundEditor();
-                return;
-            }
-            const item = t.closest('.pp-bg-item');
-            if (!item || !grid) return;
-            grid.querySelectorAll('.pp-bg-item').forEach(el => el.classList.remove('is-active'));
-            item.classList.add('is-active');
-        });
-        document.getElementById('pp-bg-upload')?.addEventListener('click', () => {
-            document.getElementById('pp-bg-file')?.click();
-        });
-    }, 0);
-}
+    function showTransparency() {
+        const percent = backgroundTransparency(selected);
+        slider.value = String(percent);
+        slider.setAttribute('aria-valuetext', percent === 100 ? '100%，显示原图' : percent + '%');
+        value.textContent = percent + '%';
+        original.disabled = percent === 100;
+    }
 
-async function onBackgroundFilePicked(e) {
-    const input = /** @type {HTMLInputElement} */ (e.target);
-    const file = input.files?.[0];
-    input.value = '';
-    if (!file) return;
-    if (!file.type.startsWith('image/')) {
-        toastr?.warning?.('请选择图片文件');
-        return;
-    }
-    if (file.size > 4.5 * 1024 * 1024) {
-        toastr?.warning?.('背景图请小于 4.5MB');
-        return;
-    }
-    try {
-        const dataUrl = await readFileAsDataUrl(file);
-        const item = {
-            id: newLocalId('bg'),
-            name: file.name || '背景',
-            dataUrl,
-            createdAt: Date.now(),
-        };
-        getBackgroundLibrary().push(item);
-        getSettings().activeBackgroundId = item.id;
-        persistSettingsNow();
-        applyChatBackground();
-        toastr?.success?.('背景已添加并应用');
-        if (document.getElementById('pp-modal')?.classList.contains('pp-modal-open')) {
-            openChatBackgroundEditor();
+    function select(item) {
+        selected = item;
+        const id = item?.id || '';
+        for (const button of grid.querySelectorAll('[data-bg-id]')) {
+            const checked = button.dataset.bgId === id;
+            button.setAttribute('aria-pressed', String(checked));
+            button.classList.toggle('is-active', checked);
         }
-    } catch (err) {
-        console.warn('[st-pocket-phone] bg upload failed', err);
-        toastr?.error?.('背景读取失败');
+        const name = item ? item.name || '自定义背景' : '默认背景';
+        field('pp-bg-selection').textContent = '已选 · ' + name;
+        field('pp-bg-controls').hidden = !item;
+        field('pp-bg-delete').hidden = !item;
+        preview.hidden = inChat || !item;
+        paintChatBackground(box, item);
+        if (!inChat) paintChatBackground(preview, item);
+        showTransparency();
     }
+
+    function renderGallery() {
+        grid.innerHTML = [null, ...library].map(item => {
+            const id = escapeHtml(item?.id || '');
+            const name = escapeHtml(item ? item.name || '自定义背景' : '默认背景');
+            const art = item ? '<img loading="lazy" alt="" draggable="false" src="' + escapeHtml(item.dataUrl) + '">'
+                : '<span class="pp-bg-item-default"><i class="fa-solid fa-image" aria-hidden="true"></i>默认</span>';
+            return '<div class="pp-bg-tile"><button type="button" class="pp-bg-item" data-bg-id="' + id
+                + '" title="' + name + '" aria-label="' + name + '">' + art
+                + '<span class="pp-bg-check" aria-hidden="true"><i class="fa-solid fa-check"></i></span></button></div>';
+        }).join('');
+        select(selected);
+        // Only scroll the gallery, never the conversation behind the sheet.
+        const tile = grid.querySelector('.is-active').parentElement;
+        grid.scrollTop = tile.offsetTop - (grid.clientHeight - tile.offsetHeight) / 2;
+    }
+
+    function setTransparency(percent) {
+        if (!selected) return;
+        selected.maskTransparency = percent;
+        paintBackgroundMask(box, percent);
+        if (!inChat) paintBackgroundMask(preview, percent);
+        showTransparency();
+    }
+    slider.addEventListener('input', () => setTransparency(slider.valueAsNumber));
+    original.addEventListener('click', () => setTransparency(100));
+    field('pp-bg-delete').addEventListener('click', () => {
+        if (!selected || !window.confirm('删除选中的背景图？保存后生效。')) return;
+        library.splice(library.indexOf(selected), 1);
+        selected = undefined;
+        renderGallery();
+    });
+    grid.addEventListener('click', event => {
+        const tile = event.target.closest('[data-bg-id]');
+        if (tile) select(library.find(item => item.id === tile.dataset.bgId));
+    });
+    field('pp-bg-upload').addEventListener('click', () => upload.click());
+    upload.addEventListener('change', async () => {
+        const file = upload.files?.[0];
+        upload.value = '';
+        if (!file) return;
+        if (!file.type.startsWith('image/')) return toastr?.warning?.('请选择图片文件');
+        if (file.size > 4.5 * 1024 * 1024) return toastr?.warning?.('背景图请小于 4.5MB');
+        const save = field('pp-modal-ok');
+        save.disabled = true;
+        try {
+            const dataUrl = await readFileAsDataUrl(file);
+            if (closed) return;
+            selected = { id: newLocalId('bg'), name: file.name || '背景', dataUrl, createdAt: Date.now() };
+            library.push(selected);
+            renderGallery();
+        } catch {
+            if (!closed) toastr?.error?.('背景读取失败');
+        } finally {
+            if (!closed) save.disabled = false;
+        }
+    });
+    renderGallery();
 }
 
 
@@ -10392,6 +10639,7 @@ function bindSettingsUi() {
  * 选角时按该角色最近一条短信进入。等待酒馆加载完成，不抢占手动切换或预设页。
  */
 function onChatContextChanged() {
+    if (connectingBranch) return;
     refreshFab();
     const ch = getActiveCharacter();
     if (!ch || boundCharacterKey !== ch.key || composerChatId !== getMainChatId()) {

@@ -499,7 +499,20 @@
       "injection_order": 100,
       "injection_trigger": [],
       "forbid_overrides": true,
-      "content": "每轮完整回复都包含「Venus 短信解读」和「角色短信」，即使只回一句话、语音或照片，也要按此顺序写出两部分。\n请将下面方括号中的提示替换为本轮内容，保留解读标签。\n<thinking>我是 Venus。[参考下面的思维引导，用中文为读者解读这轮短信。结合来信中的具体细节、{{char}} 的性格和两人的相处经历，点明这次回话的语气和分寸。]</thinking>\n[从这里开始，按气泡格式写出 {{char}} 给 {{user}} 的短信。]"
+      "content": "每轮先写「Venus 短信解读」，最后写「角色短信」，即使只回一句话、语音或照片也按此顺序。\n请将下面方括号中的提示替换为本轮内容，保留解读标签。\n<thinking>我是 Venus。[参考下面的思维引导，用中文为读者解读这轮短信。结合来信中的具体细节、{{char}} 的性格和两人的相处经历，点明这次回话的语气和分寸。]</thinking>\n[最后按气泡格式写出 {{char}} 给 {{user}} 的短信。]"
+    },
+    {
+      "identifier": "pp_phone_heart",
+      "name": "💗 心理话",
+      "role": "system",
+      "system_prompt": false,
+      "marker": false,
+      "injection_position": 0,
+      "injection_depth": 4,
+      "injection_order": 100,
+      "injection_trigger": [],
+      "forbid_overrides": true,
+      "content": "【心理话】\n每轮在短信解读结束后、第一条短信正文之前，单独写一次 <心理话>此刻没发出去的心声</心理话>。如果本轮没有解读，就写在正文最前。\n用 {{char}} 自己的口吻和第一人称，贴着这次来信或此刻想主动开口的原因，写下最真实的念头、欲望和那些想对 {{user}} 说却不会发出去的话。哪怕自私、矛盾、难堪，甚至违背角色平日的道德标准，也照实写，别替自己辩解或美化。平淡的时候也可以只是一点小心思。\n用中文，约 50～100 字，随情绪自然收放。只写心声，省去旁白、分析和写作说明。对方看不到这段话，短信中别假定对方听见了。"
     },
     {
       "identifier": "personaDescription",
@@ -707,6 +720,10 @@
           "enabled": true
         },
         {
+          "identifier": "pp_phone_heart",
+          "enabled": true
+        },
+        {
           "identifier": "personaDescription",
           "enabled": false
         },
@@ -849,6 +866,10 @@
         },
         {
           "identifier": "sms_thinking_rules",
+          "enabled": true
+        },
+        {
+          "identifier": "pp_phone_heart",
           "enabled": true
         },
         {

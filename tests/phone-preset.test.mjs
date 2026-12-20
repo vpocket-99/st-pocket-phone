@@ -192,7 +192,7 @@ test('phoneStickers is opt-in and only exposes enabled meanings during the phone
 
 test('v1.2 places payments between stickers and recall above history in both orders', () => {
     const names = v12.prompts.map(p => p.name);
-    assert.equal(names.length, 41);
+    assert.equal(names.length, 42);
     assert.equal(new Set(names.filter(n => n !== '📱不使用')).size, names.length - 3);
     for (const name of names) assert.match(name, /^\p{Extended_Pictographic}\uFE0F?\s*.+/u);
     const ids = v12.prompts.map(p => p.identifier);
@@ -441,8 +441,8 @@ test('v1.2 preserves the two saved orders for Venus and the four checks', () => 
     for (const group of [100000, 100001]) {
         const p = setup({}, v12, group);
         const active = p.order.filter(e => e.enabled).map(e => e.identifier);
-        if (group === 100000) assert.deepEqual(active.slice(-5), [...checks, start.identifier]);
-        else assert.deepEqual(active.slice(-7), [start.identifier, 'sms_memory', ...checks, 'sms_user_input']);
+        if (group === 100000) assert.deepEqual(active.slice(-6), [...checks, start.identifier, 'pp_phone_heart']);
+        else assert.deepEqual(active.slice(-8), [start.identifier, 'pp_phone_heart', 'sms_memory', ...checks, 'sms_user_input']);
         const text = p.render();
         assert.deepEqual(text.match(/^［.+］$/gm), headings);
         assert.equal(text.split('<思维引导>').length, text.split('</思维引导>').length);
@@ -477,7 +477,7 @@ test('v1.2 sticker instructions follow available packs per character, independen
             return p.render();
         });
         assert.equal(p.cfg.prompts.filter(e => e.content?.includes('{{phoneStickers}}')).length, 1);
-        assert.equal(order.filter(e=>e.enabled).at(-1).identifier, group === 100000 ? 'sms_thinking_rules' : 'sms_user_input');
+        assert.equal(order.filter(e=>e.enabled).at(-1).identifier, group === 100000 ? 'pp_phone_heart' : 'sms_user_input');
         assert.equal(slot.enabled, group === 100001);
         slot.enabled = true; // stale persisted preset switch
         assert.doesNotMatch(await assemble(),/可用表情|<表情>|表情包 ·/);
@@ -860,4 +860,35 @@ test('phone history keeps the character’s own recall, respects user visibility
     );
     const data = p.phoneDataForTurn('早', 4);
     assert.equal(data.phoneHistory, '用户甲: 用户撤回了一条消息\n用户甲: 用户撤回了一条消息：看见了\n用户甲回复「先前的原话」：普通回复\n甲: [已撤回] 只有角色知道');
+});
+
+test('heart prompt migrates once after the reading without overriding personal wording or switches', () => {
+    const old = structuredClone(v12);
+    const id = 'pp_phone_heart';
+    const guide = 'sms_thinking_rules';
+    old.prompts.find(p => p.identifier === guide).content = '保留我的解读';
+    for (const rows of [old.prompts, ...old.prompt_order.map(g => g.order)]) {
+        rows.splice(rows.findIndex(row => row.identifier === id), 1);
+    }
+    const saved = structuredClone(old);
+    const p = setup({}, old);
+    p.context.getPresetManager = () => ({getSelectedPresetName: () => name, getCompletionPresetByName: () => saved});
+    p.loadBundle(v12);
+    p.syncPhonePresetEntries();
+    for (const cfg of [p.cfg, saved]) {
+        assert.equal(cfg.prompts.find(e => e.identifier === guide).content, '保留我的解读');
+        assert.match(cfg.prompts.find(e => e.identifier === id).content, /<心理话>.+<\/心理话>/);
+        for (const {order} of cfg.prompt_order) {
+            const at = order.findIndex(e => e.identifier === guide);
+            assert.deepEqual(order[at+1], {identifier:id, enabled:true});
+        }
+    }
+    p.order.find(e => e.identifier === id).enabled = false;
+    p.syncPhonePresetEntries();
+    assert.doesNotMatch(p.render(), /<心理话>/);
+    p.rememberRemovedPhonePrompt(old, id);
+    const fresh = setup({}, old);
+    fresh.loadBundle(v12);
+    fresh.syncPhonePresetEntries();
+    assert(!fresh.cfg.prompts.some(e => e.identifier === id));
 });
