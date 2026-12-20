@@ -18,7 +18,7 @@ import {
     disabledStickerPacks, enabledStickerPacks, mergeStickerPacks, parseStickerImport, removeStickerPack, restoreStickerPacks,
     setStickerPackEnabled, stickerCatalog, stickerMeaning, stickerUrl,
 } from './stickers.js';
-import { characterVoiceIds, saveCharacterVoiceIds, compatibleVoice, fetchVoiceAudio, fetchVoiceModels, voiceApiBase, resolveVoiceId, voiceDefaults, voiceParts, voiceScript } from './voice-api.js';
+import { characterVoiceIds, saveCharacterVoiceIds, compatibleVoice, fetchVoiceAudio, fetchVoiceModels, voiceApiBase, resolveVoiceId, voiceDefaults, voiceParts, voiceScript, checkElevenVoices, voicePluginOrigin } from './voice-api.js';
 
 import { createVoiceCache } from './voice-cache.js';
 import { createVoiceKeyStore } from './voice-keys.js';
@@ -34,7 +34,7 @@ import { bindPhonePresetEdits } from './preset-sync.js';
 const MODULE_NAME = 'st-pocket-phone';
 const EXTENSION_FOLDER = `scripts/extensions/third-party/${MODULE_NAME}`;
 /** 升级 UI 结构时递增，确保旧 DOM 被重建 */
-const PP_UI_VERSION = '96';
+const PP_UI_VERSION = '97';
 const PP_EXPORT_VERSION = 2;
 /** 导入/压缩触发阈值默认值（可在总结记忆页改） */
 const DEFAULT_MEMORY_TOKEN_LIMIT = 10000;
@@ -1470,9 +1470,13 @@ function ensureUi() {
                                             <summary>高级设置<span id="pp-voice-site"></span></summary>
                                             <button type="button" id="pp-voice-switch-site" class="pp-secondary-btn"></button>
                                             <div id="pp-voice-address">
-                                                <label for="pp-voice-api-url">API 地址</label>
+                                                <div class="pp-api-heading">
+                                                    <label for="pp-voice-api-url">API 地址</label>
+                                                    <button type="button" id="pp-voice-relay" aria-pressed="false" hidden>通过酒馆转发</button>
+                                                </div>
                                                 <input id="pp-voice-api-url" type="text" inputmode="url" placeholder="服务商的 API 地址" autocomplete="off" autocapitalize="off" spellcheck="false" />
                                                 <p class="pp-help" id="pp-voice-url-hint" hidden>支持 OpenAI 兼容的语音合成接口，可填基础地址或完整的 /audio/speech 地址。</p>
+                                                <p class="pp-help" id="pp-voice-relay-note" hidden>已选择酒馆转发。语音密钥和合成台词会经过当前酒馆服务器。</p>
                                             </div>
                                             <p class="pp-help">已合成的语音保存在本机浏览器，最多 64 MB。清空后再播放需要重新合成。</p>
                                             <button type="button" class="pp-secondary-btn" id="pp-voice-cache-clear">清空语音缓存</button>
@@ -1486,7 +1490,7 @@ function ensureUi() {
                                     </div>
                                     <div class="pp-api-heading">
                                         <label for="pp-voice-model-select">语音模型</label>
-                                        <button type="button" id="pp-voice-refresh" hidden><i class="fa-solid fa-rotate" aria-hidden="true"></i> 测试连接并拉取模型</button>
+                                        <button type="button" id="pp-voice-refresh" hidden><i class="fa-solid fa-rotate" aria-hidden="true"></i> <span>测试连接并拉取模型</span></button>
                                     </div>
                                     <div id="pp-voice-checks" role="status" hidden>
                                         <span id="pp-voice-model-status"></span>
@@ -3663,7 +3667,7 @@ function playSelectedVoice(message) {
 function playCloudVoice(message, options, preview) {
     stopVoice();
     const compatible = options.family === 'openai';
-    const testing = compatible && preview?.id === 'pp-voice-preview';
+    const testing = (compatible || options.family === 'elevenlabs') && preview?.id === 'pp-voice-preview';
     const { text, emotion } = voiceScript(message.text, compatible ? options.promptFamily : options.family, options.model);
     if (compatible && !options.voiceId) {
         options = { ...options, voiceId: compatibleVoice(options.model, options.defaultVoice) };
@@ -3726,7 +3730,7 @@ function playCloudVoice(message, options, preview) {
                 const key = options.key || (options.url && await localVoiceKeys().read(account, options.id, options.url));
                 signal.throwIfAborted();
                 if (account !== getCurrentUserHandle()) throw new Error('酒馆账号已切换，请重新播放');
-                return fetchVoiceAudio({ ...options, key }, part.value, emotion, signal);
+                return fetchVoiceAudio({ ...options, key, relayHeaders: voiceRelayHeaders(options) }, part.value, emotion, signal);
             };
             segment = JSON.stringify([...settings, part.value]);
             const blob = cache
@@ -6758,7 +6762,35 @@ function ensureVoiceSettingsShape() {
     return s;
 }
 
+// Keep permission to relay a credential local to the browser, account,
+// connector and endpoint. A settings sync or backup must never opt a device in.
+function voiceRelayPreference(meta, enabled) {
+    if (!['openai','elevenlabs'].includes(meta.family) || !meta.url) return false;
+    try {
+        const name = 'pp-speech-relay:' + JSON.stringify([getCurrentUserHandle(), meta.id, meta.family, meta.url]);
+        if (enabled === true) localStorage.setItem(name, '1');
+        if (enabled === false) localStorage.removeItem(name);
+        return localStorage.getItem(name) === '1';
+    } catch {
+        if (enabled != null) throw new Error('浏览器无法保存语音转发选项，请检查本机存储权限');
+        return false;
+    }
+}
+
+function voiceRelayHeaders(meta) {
+    if (!meta.viaTavern) return undefined;
+    if (!window.isSecureContext) throw new Error('通过酒馆转发密钥请使用 HTTPS 或本机回环地址访问酒馆');
+    const headers = getContext().getRequestHeaders();
+    return { 'X-CSRF-Token': headers['X-CSRF-Token'] || headers['x-csrf-token'] || '' };
+}
+
 function getActiveVoiceProviderMeta(provider) {
+    const meta = savedVoiceProvider(provider);
+    meta.viaTavern = voiceRelayPreference(meta);
+    return meta;
+}
+
+function savedVoiceProvider(provider) {
     ensureVoiceSettingsShape();
     const s = getSettings();
     const id = String(provider || s.activeVoiceProviderId || 'minimax');
@@ -6801,7 +6833,7 @@ function getActiveVoiceProviderMeta(provider) {
             builtin: false,
         };
     }
-    return getActiveVoiceProviderMeta('minimax');
+    return savedVoiceProvider('minimax');
 }
 
 // Voice IDs belong to character cards, independently of chats and API settings.
@@ -7096,7 +7128,7 @@ function editVoiceAddress(event) {
         commitVoiceAddress();
     } else if (meta.url && !sameVoiceAddress(meta.family, meta.url, url)) {
         if (!draft.addressEdit) {
-            draft.addressEdit = { key: input.value, model: field('pp-voice-model').value,
+            draft.addressEdit = { key: input.value, model: field('pp-voice-model').value, viaTavern: meta.viaTavern,
                 prompt: field('pp-voice-prompt-family').value, models: meta.models,
                 defaultVoices: meta.defaultVoices, defaultVoice: meta.defaultVoice };
             input.value = '';
@@ -7108,10 +7140,12 @@ function editVoiceAddress(event) {
                 fillVoiceModels([], '');
             }
         }
+        meta.viaTavern = url === draft.saved.url && draft.saved.viaTavern;
     } else if (draft.addressEdit) {
         // Editing /v1 into /v1/audio/speech passes through incomplete URLs.
         const original = draft.addressEdit;
         input.value = original.key;
+        meta.viaTavern = original.viaTavern;
         if (meta.family === 'openai') {
             meta.defaultVoices = original.defaultVoices;
             meta.defaultVoice = original.defaultVoice;
@@ -7142,14 +7176,14 @@ function voiceNeedsSaving(form) {
     const s = getSettings();
     const saved = voiceDraft.saved;
     return Boolean(form.key) || s.voiceConnection !== form.connection || s.activeVoiceProviderId !== form.id
-        || ['url', 'family', 'model', 'promptFamily', 'defaultVoice'].some(k => form[k] !== saved[k]);
+        || ['url', 'family', 'model', 'promptFamily', 'defaultVoice', 'viaTavern'].some(k => form[k] !== saved[k]);
 }
 
 function promptToSaveVoice(leave) {
     const draft = voiceDraft;
     if (!draft || draft.account !== getCurrentUserHandle()) return false;
     if (field('pp-voice-save').closest('[data-api-panel="voice"]').inert) return true;
-    if (!draft.previewed && !field('pp-voice-api-key').value.trim()) return false;
+    if (!draft.previewed && !field('pp-voice-api-key').value.trim() && draft.meta.viaTavern === draft.saved.viaTavern) return false;
     if (!voiceNeedsSaving(readVoiceFormMeta())) return false;
     stopVoice();
     openModal({
@@ -7190,11 +7224,11 @@ async function showVoiceKeyState() {
     const clear = field('pp-voice-key-clear');
     const indicator = field('pp-voice-key-state');
     const changed = Boolean((draft.saved.url && url !== draft.saved.url) || draft.addressEdit);
-    indicator.hidden = connection !== 'custom' || (draft.meta.family !== 'openai' && !changed);
+    indicator.hidden = connection !== 'custom' || (!['openai','elevenlabs'].includes(draft.meta.family) && !changed);
     draft.keyHint = url ? '正在检查本机密钥…' : '未填写地址';
     updateVoiceKeyHint();
     clear.hidden = true;
-    input.placeholder = draft.meta.family === 'openai' ? '无需鉴权时可留空' : '填写密钥，保存后本机记住';
+    input.placeholder = draft.meta.family === 'openai' && !draft.meta.viaTavern ? '无需鉴权时可留空' : '填写密钥，保存后本机记住';
     if (connection !== 'custom' || !url) return;
     const state = await localVoiceKeys().status(draft.account, id, url);
     if (voiceDraft !== draft || draft.meta.id !== id || draft.meta.connection !== connection
@@ -7243,11 +7277,19 @@ async function forgetVoiceKey() {
 
 function syncVoiceSite(reset = false) {
     const mini = voiceDraft.meta.id === 'minimax';
+    const { family, viaTavern } = voiceDraft.meta;
+    const relay = field('pp-voice-relay');
+    relay.hidden = !['openai','elevenlabs'].includes(family);
+    relay.textContent = viaTavern ? '切回浏览器直连' : '通过酒馆转发';
+    relay.setAttribute('aria-pressed', String(!!viaTavern));
+    field('pp-voice-relay-note').hidden = !viaTavern;
+    field('pp-voice-custom-family').disabled = !!viaTavern;
+    if (viaTavern) field('pp-voice-custom-family').value = family;
     const url = field('pp-voice-api-url').value.trim().replace(/\/+$/, '').replace(/\/v1(?:\/t2a_v2)?$/, '');
     const china = url === BUILTIN_VOICE_PROVIDERS.minimax.url || url === 'https://api.minimaxi.com';
     const site = china ? '中国站' : url === 'https://api.minimax.io' ? '国际站' : '';
     // Show nonstandard destinations before asking for a credential.
-    if (reset) field('pp-voice-advanced').open = voiceDraft.meta.family !== 'openai' && (!mini || !site);
+    if (reset) field('pp-voice-advanced').open = relay.hidden && (!mini || !site);
     field('pp-voice-site').textContent = mini ? ' · ' + (site || '自定义地址') : '';
     const btn = field('pp-voice-switch-site');
     btn.hidden = !mini;
@@ -7255,11 +7297,49 @@ function syncVoiceSite(reset = false) {
     btn.dataset.url = china ? 'https://api.minimax.io' : BUILTIN_VOICE_PROVIDERS.minimax.url;
 }
 
+async function toggleVoiceRelay() {
+    const draft = voiceDraft;
+    const meta = draft.meta;
+    if (!['openai', 'elevenlabs'].includes(meta.family)) return;
+    cancelVoiceModels();
+    stopVoice();
+    if (!meta.viaTavern) {
+        if (!window.isSecureContext) return setVoiceCheck('model', 'error', '请使用 HTTPS 或本机回环地址访问酒馆，再启用语音转发');
+        setVoiceCheck('model', 'busy', '正在检查酒馆语音插件…');
+        let origin;
+        try {
+            origin = await voicePluginOrigin(AbortSignal.timeout(8000));
+        } catch (error) {
+            if (draft === voiceDraft) setVoiceCheck('model', 'error', error.message);
+            return;
+        }
+        if (draft !== voiceDraft || draft.account !== getCurrentUserHandle()) return;
+        const url = origin + (meta.family === 'elevenlabs' ? '/elevenlabs' : '/openrouter/api/v1');
+        setVoiceCheck('model');
+        if (!window.confirm('启用后，语音密钥和合成台词会经过当前酒馆服务器，发往以下地址。请仅在信任这台服务器时继续。\n\n' + url)) return;
+        if (!sameVoiceAddress(meta.family, voiceFormUrl(), url)) {
+            const input = field('pp-voice-api-url');
+            input.value = url;
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            commitVoiceAddress();
+        }
+        meta.viaTavern = true;
+    } else {
+        meta.viaTavern = false;
+    }
+    syncVoiceSite();
+    showVoiceKeyState();
+    setVoiceCheck('model');
+    setVoiceCheck('audio');
+    showVoiceStatus('连接方式已修改，保存语音设置后应用到聊天');
+}
+
 // Results belong to the current draft only. Model discovery alone cannot
 // verify synthesis, and saving a configuration never implies either succeeded.
 function setVoiceCheck(part, state = 'idle', message = '') {
     const status = field('pp-voice-' + part + '-status');
-    status.textContent = message || (part === 'model' ? '模型接口未测试' : '语音未试听');
+    const idle = voiceDraft.meta.family === 'elevenlabs' ? '音色接口未测试' : '模型接口未测试';
+    status.textContent = message || (part === 'model' ? idle : '语音未试听');
     status.dataset.state = state;
     voiceDraft.checks[part] = { state, message };
 }
@@ -7287,7 +7367,7 @@ async function refreshVoiceModels() {
     const draft = voiceDraft;
     if (!draft || draft.account !== getCurrentUserHandle()) return syncVoicePage();
     const form = readVoiceFormMeta();
-    if (form.connection !== 'custom' || form.family !== 'openai' || draft.modelRequest) return;
+    if (form.connection !== 'custom' || !['openai','elevenlabs'].includes(form.family) || draft.modelRequest) return;
     if (!form.url) {
         field('pp-voice-api-url').focus();
         return setVoiceCheck('model', 'error', '请先填写 API 地址');
@@ -7308,14 +7388,19 @@ async function refreshVoiceModels() {
         const key = form.key || await localVoiceKeys().read(draft.account, form.id, form.url);
         if (!current()) return;
         controller.signal.throwIfAborted();
+        if (form.family === 'elevenlabs') {
+            const count = await checkElevenVoices(form.url, key, controller.signal, voiceRelayHeaders(form));
+            if (current()) setVoiceCheck('model', 'ok', `音色接口已连通 · 本页 ${count} 个音色`);
+            return;
+        }
         const defaultVoices = new Map();
-        const models = await fetchVoiceModels(form.url, key, controller.signal, defaultVoices, form.requiresKey);
+        const models = await fetchVoiceModels(form.url, key, controller.signal, defaultVoices, form.requiresKey, voiceRelayHeaders(form));
         if (!current()) return;
         draft.meta.defaultVoices = defaultVoices;
         fillVoiceModels(models, field('pp-voice-model').value.trim());
         setVoiceCheck('model', 'ok', `模型接口已连通 · 已拉取 ${models.length} 个`);
     } catch (error) {
-        if (current()) setVoiceCheck('model', 'error', controller.signal.aborted ? '模型列表请求超时，请稍后重试' : error.message);
+        if (current()) setVoiceCheck('model', 'error', controller.signal.aborted ? '连接测试超时，请稍后重试' : error.message);
     } finally {
         clearTimeout(timeout);
         if (voiceDraft === draft && draft.modelRequest === controller) cancelVoiceModels();
@@ -7351,24 +7436,29 @@ function renderVoiceForm(connection, provider, catalog) {
     field('pp-voice-custom-name').value = meta.builtin ? '' : meta.name;
     field('pp-voice-custom-family').value = meta.family;
     const compatible = meta.family === 'openai';
+    const eleven = meta.family === 'elevenlabs';
     const advanced = field('pp-voice-advanced');
     const address = field('pp-voice-address');
     // A custom URL is required, so keep it in the main form, above the key.
-    if (compatible) {
+    if (compatible || eleven) {
         field('pp-voice-fields').prepend(address);
         field('pp-voice-prompt-choice').after(advanced);
     } else {
         field('pp-voice-fields').prepend(advanced);
         field('pp-voice-switch-site').after(address);
     }
-    field('pp-voice-refresh').hidden = !compatible;
-    field('pp-voice-checks').hidden = !compatible;
+    field('pp-voice-refresh').hidden = !compatible && !eleven;
+    field('pp-voice-refresh').querySelector('span').textContent = eleven ? '测试音色连接' : '测试连接并拉取模型';
+    field('pp-voice-checks').hidden = !compatible && !eleven;
     for (const part of ['model', 'audio']) {
         const check = catalog?.checks?.[part];
         if (!check || check.state === 'busy') setVoiceCheck(part);
         else setVoiceCheck(part, check.state, check.message);
     }
-    field('pp-voice-url-hint').hidden = !compatible;
+    field('pp-voice-url-hint').hidden = !compatible && !eleven;
+    field('pp-voice-url-hint').textContent = eleven
+        ? '使用 ElevenLabs 原生接口。中转地址以 /elevenlabs 结尾，使用克隆音色请在「音色 ID」填写 ElevenLabs 的 ID。'
+        : '支持 OpenAI 兼容的语音合成接口，可填基础地址或完整的 /audio/speech 地址。';
     field('pp-voice-api-url').placeholder = compatible ? 'https://example.com/v1' : '服务商的 API 地址';
     field('pp-voice-api-url').value = custom ? meta.url : '';
     field('pp-voice-api-key').value = custom ? meta.key : '';
@@ -7381,6 +7471,7 @@ function renderVoiceForm(connection, provider, catalog) {
     fillVoiceModels(catalog?.models || meta.models, meta.model);
     field('pp-voice-help').textContent = device
         ? '使用设备自带的声音朗读，不调用语音 API。'
+        : eleven ? '测试只查询音色，不需要模型列表权限。可先选 eleven_multilingual_v2 试听默认音色，可能产生费用。'
         : compatible ? '测试连接只读取模型列表。点「试听」验证合成和播放，可能产生费用。手机和电脑需分别保存密钥。'
         : '保存后，本机浏览器会按酒馆账号和服务地址记住密钥。新合成和试听可能产生费用。角色音色请在「更多」中设置。';
     field('pp-voice-preview').hidden = device;
@@ -7452,6 +7543,7 @@ function bindVoicePageEvents(root) {
         }
     });
     for (const [button, action] of [
+        ['pp-voice-relay', toggleVoiceRelay],
         ['pp-voice-save', saveVoicePageForm], ['pp-voice-key-clear', forgetVoiceKey],
         ['pp-voice-custom-save', saveCurrentVoiceAsCustomProvider], ['pp-voice-custom-delete', deleteActiveCustomVoiceProvider],
     ]) {
@@ -7494,7 +7586,9 @@ async function saveVoicePageForm() {
         if (form.family === 'openai') voiceApiBase(url);
         state = await saveVoiceKey(draft.account, id, url, key);
         if (voiceDraft !== draft || draft.account !== getCurrentUserHandle()) return;
+        if (form.viaTavern && state === 'empty') throw new Error('通过酒馆转发需要填写中转的 API Key');
         if (!confirmVoiceKeyState(state, form.family, form.requiresKey)) return;
+        if (form.viaTavern || draft.saved.viaTavern) voiceRelayPreference(form, !!form.viaTavern);
         const config = voiceProviderConfig(form, form.family, state);
         if (form.builtin) s.voiceProviderConfigs[id] = config;
         else Object.assign(s.voiceCustomProviders.find(p => p.id === id), config, { family: form.family });
@@ -7504,7 +7598,7 @@ async function saveVoicePageForm() {
     syncPhonePresetEntries({ render: true });
     persistSettingsNow();
     if (voiceDraft !== draft) return;
-    syncVoicePage(form.family === 'openai' ? { ...form, checks: draft.checks } : undefined);
+    syncVoicePage(['openai','elevenlabs'].includes(form.family) ? { ...form, checks: draft.checks } : undefined);
     showVoiceStatus(state === 'session' ? '设置已保存，密钥仅本次页面可用。刷新后将恢复上次保存的状态。'
         : state === 'empty' && form.family === 'openai' ? '已按免密连接保存语音设置'
         : state === 'empty' ? '已保存地址和模型，合成新语音前请填写密钥并保存'
@@ -7521,6 +7615,7 @@ async function saveCurrentVoiceAsCustomProvider() {
     const name = field('pp-voice-custom-name').value.trim();
     const family = field('pp-voice-custom-family').value;
     if (!name || !url || !model) return showVoiceStatus('请填写连接名称、地址和模型', true);
+    if (form.viaTavern && family !== draft.meta.family) throw new Error('请按当前服务商的接口格式收藏转发连接');
     if (family === 'openai') voiceApiBase(url);
     const existing = s.voiceCustomProviders.find(p => p.name === name);
     if (existing && !window.confirm('覆盖同名语音收藏？')) return;
@@ -7530,8 +7625,10 @@ async function saveCurrentVoiceAsCustomProvider() {
     if (!input && !existing) input = await localVoiceKeys().read(draft.account, source, url);
     const state = await saveVoiceKey(draft.account, id, url, input);
     if (voiceDraft !== draft || draft.account !== getCurrentUserHandle()) return;
+    if (form.viaTavern && state === 'empty') throw new Error('通过酒馆转发需要填写中转的 API Key');
     if (!confirmVoiceKeyState(state, family, existing?.url === url ? existing.requiresKey : undefined)) return;
     const data = { id, name, ...voiceProviderConfig(form, family, state), family, updatedAt: Date.now() };
+    if (form.viaTavern || voiceRelayPreference(data)) voiceRelayPreference(data, !!form.viaTavern);
     if (existing) Object.assign(existing, data);
     else s.voiceCustomProviders.push(data);
     if (id === s.activeVoiceProviderId) syncPhonePresetEntries({ render: true });

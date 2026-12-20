@@ -12,7 +12,7 @@ https://github.com/vpocket-99/st-pocket-phone
 
 或 symlink 到 `SillyTavern/public/scripts/extensions/third-party/st-pocket-phone/`。
 
-## 更新到 0.9.16
+## 更新到 0.9.17
 
 更新小手机后刷新酒馆。手动安装请合并整个扩展文件夹，包含新增的 `generation.js`。无需重新导入个人预设。请使用酒馆的「聊天补全」模式。
 
@@ -153,7 +153,16 @@ https://github.com/vpocket-99/st-pocket-phone
 
 打开「API 设置 → 语音」就能直接选择 MiniMax、ElevenLabs、自定义 URL 或设备朗读。已收藏的连接在下方单独选择。点「保存语音设置」后生效。
 
-MiniMax 和 ElevenLabs 分别保留官方地址和内置模型列表。选择服务商，填写自己的 API Key，选好模型再保存。设备朗读无需密钥。浏览器直接请求服务商，需要服务端支持跨域访问。试听采用默认音色。
+MiniMax 和 ElevenLabs 分别保留官方地址和内置模型列表。选择服务商，填写自己的 API Key，选好模型再保存。设备朗读无需密钥。默认由浏览器直接请求服务商，需要服务端支持跨域访问。试听采用默认音色。
+
+**ElevenLabs 原生连接**　使用原生 Voice ID 时选「ElevenLabs」。点「测试音色连接」会查询一页音色，无需读取模型列表的权限。可先用 `eleven_multilingual_v2` 试听。保存后，在聊天「＋ → 音色 ID → ElevenLabs」填入角色的 Voice ID 并试听。音色查询成功仅说明接口可读，实际合成还需要音色和模型权限。
+
+**可选的酒馆语音转发**　如果中转拒绝浏览器跨域预检，可让自己信任的酒馆服务器转发。仅支持提供 `/elevenlabs` 原生接口或 `/openrouter/api/v1` 兼容接口的中转。语音密钥及台词会经过酒馆服务器。插件不保存密钥，不跟随重定向，不自动重试。
+
+1. 在实际运行酒馆的主机上，将扩展目录的 `server/pocket-phone-speech.mjs` 复制到酒馆根目录的 `plugins/`。在该目录新建 `pocket-phone-speech.json`，写入 `{"origin":"https://gateway.example.org"}`，把示例域名换成中转域名。仅填 HTTPS 来源，不带末尾斜杠、接口路径或密钥。
+2. 检查 `plugins/` 内的其他插件是否可信。在酒馆根目录的 `config.yaml` 将 `enableServerPlugins` 设为 `true`，重启酒馆。此开关作用于所有服务端插件。无需启用通用 CORS 代理。
+3. 通过 HTTPS 或本机回环地址打开酒馆并刷新。到「API 设置 → 语音」，原生音色选「ElevenLabs」，OpenRouter 选「自定义 URL」。点「通过酒馆转发」，核对弹窗中的地址再确认。切换服务地址后重新填写对应密钥。测试并试听后点「保存语音设置」。
+4. 转发选择只在当前浏览器、账号和连接地址生效。其他浏览器需要单独开启。要停用，点「切回浏览器直连」并保存。若无法管理服务器，请联系管理员开放相应的浏览器跨域预检。
 
 **自定义 URL**　点「自定义 URL」，填写 OpenAI 兼容的语音服务地址和密钥。首次设置可先填密钥再填地址。服务无需鉴权时可以留空密钥，保存时确认免密访问。支持 HTTPS 和本机 localhost、127.0.0.1 的 HTTP 地址。
 
@@ -191,7 +200,7 @@ MiniMax 和 ElevenLabs 分别保留官方地址和内置模型列表。选择服
 
 本机回环地址和 HTTPS 页面使用浏览器的 Web Crypto 和 IndexedDB 加密保存。普通 HTTP 局域网页面如果无法加密，会在保存前询问是否接受本机明文存储。取消或浏览器限制存储时只在当前页面生效。同一酒馆页面的脚本仍可访问本站存储，请只安装可信扩展。语音密钥不写入酒馆配置。
 
-旧版如果安装过 `plugins/pocket-phone-voice.mjs`，请从酒馆插件目录移出该文件并重启酒馆，以停用旧的语音接口。新版无需服务器插件。旧的内置中转选项会切回设备朗读。
+旧版如果安装过 `plugins/pocket-phone-voice.mjs`，请从酒馆插件目录移出该文件并重启酒馆，以停用旧的语音接口。浏览器直连和设备朗读无需服务器插件。旧的内置中转选项会切回设备朗读。
 
 ## 备份与换设备
 

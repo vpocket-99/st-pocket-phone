@@ -131,10 +131,74 @@ export function compatibleVoice(model, suggested) {
 function unreadableVoiceResponse(action, hasKey) {
     if (globalThis.navigator?.onLine === false) return new Error('设备已离线，请联网后重试');
     if (!hasKey) return new Error('浏览器未能读取' + action + '结果。本次请求未带密钥，请在此设备填写语音 API Key。免密服务请检查地址、网络和跨域设置。');
-    return new Error('浏览器未能读取' + action + '结果。请求已带密钥，请检查地址、密钥权限、网络和跨域设置。');
+    return new Error('浏览器未能读取' + action + '结果。已填写密钥，跨域预检失败时正式请求可能未发出。请检查地址和网络，或使用酒馆语音插件转发。');
 }
 
-export async function fetchVoiceModels(url, key, signal, defaultVoices, requiresKey) {
+const speechPlugin = '/api/plugins/pocket-phone-speech';
+const pluginMissing = '未连接到酒馆语音插件，请在运行酒馆的服务器安装并启用插件后重启酒馆';
+
+// Discover the administrator's single configured host without transmitting
+// the voice key. Only an explicit user action switches the request path.
+export async function voicePluginOrigin(signal) {
+    let res;
+    try {
+        res = await fetch(speechPlugin + '/status', {
+            signal, redirect: 'error', credentials: 'same-origin', cache: 'no-store',
+        });
+    } catch { throw new Error(pluginMissing); }
+    const data = res.ok && await res.json().catch(() => null);
+    if (data?.version !== 1 || !/^https:\/\//.test(data.origin) || new URL(data.origin).origin !== data.origin) {
+        throw new Error(pluginMissing);
+    }
+    return data.origin;
+}
+
+async function viaVoicePlugin(url, token, body, signal, headers) {
+    if (!token) throw new Error('请先填写当前中转的语音 API Key');
+    let response;
+    try {
+        response = await fetch(speechPlugin + '/request', {
+            method: 'POST', credentials: 'same-origin', redirect: 'error', cache: 'no-store', signal,
+            headers: { ...headers, 'Content-Type': 'application/json', 'X-Pocket-Voice-Key': token },
+            body: JSON.stringify({ url, body }),
+        });
+    } catch {
+        if (signal?.aborted) throw signal.reason;
+        throw new Error('连接酒馆语音插件失败，请检查酒馆网络。未自动重试');
+    }
+    if (response.headers.get('X-Pocket-Speech') !== '1') throw new Error(pluginMissing);
+    if (response.status === 403) {
+        const data = await response.clone().json().catch(() => null);
+        if (data?.error === 'address_mismatch') throw new Error('当前地址与酒馆语音插件配置不符，请重新选择「通过酒馆转发」');
+    }
+    if (response.status === 502 || response.status === 504) throw new Error('酒馆语音插件未能取得有效响应，请检查中转服务。未自动重试');
+    return response;
+}
+
+export async function checkElevenVoices(url, key, signal, relayHeaders) {
+    const token = voiceToken(key, true);
+    const endpoint = voiceAddress(url).replace(/\/v[12]$/, '') + '/v2/voices?page_size=10';
+    let res;
+    if (relayHeaders) res = await viaVoicePlugin(endpoint, token, undefined, signal, relayHeaders);
+    else {
+        try {
+            res = await fetch(endpoint, {
+                headers: { 'xi-api-key': token }, signal, credentials: 'omit', redirect: 'error',
+                cache: 'no-store', referrerPolicy: 'no-referrer',
+            });
+        } catch {
+            if (signal?.aborted) throw signal.reason;
+            throw new Error('浏览器无法读取音色列表，请检查地址、网络和跨域权限。中转用户可选择「通过酒馆转发」');
+        }
+    }
+    if (!res.ok) throw new Error(`音色查询失败（HTTP ${res.status}），请检查地址、密钥和音色读取权限`);
+    const data = await res.json().catch(() => null);
+    const count = relayHeaders ? data?.count : Array.isArray(data?.voices) ? data.voices.length : null;
+    if (!Number.isSafeInteger(count) || count < 0) throw new Error('音色查询未返回有效列表');
+    return count;
+}
+
+export async function fetchVoiceModels(url, key, signal, defaultVoices, requiresKey, relayHeaders) {
     const base = voiceApiBase(url);
     // OpenRouter's unfiltered catalog omits speech synthesis models.
     const endpoint = new URL(base + '/models');
@@ -145,7 +209,8 @@ export async function fetchVoiceModels(url, key, signal, defaultVoices, requires
     const headers = { Accept: 'application/json' };
     if (token) headers.Authorization = 'Bearer ' + token;
     let res;
-    try {
+    if (relayHeaders) res = await viaVoicePlugin(endpoint.href, token, undefined, signal, relayHeaders);
+    else try {
         res = await fetch(endpoint.href, {
             method: 'GET', headers, signal, cache: 'no-store',
             credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
@@ -198,7 +263,8 @@ function directRequest({ family, url, key, ...request }) {
     }
     if (!/^[a-zA-Z0-9_-]+$/.test(voiceId)) throw new Error('请检查 ElevenLabs 的 Voice ID');
     return {
-        url: base + '/v1/text-to-speech/' + voiceId + '/stream',
+        url: base.replace(/\/v2$/, '') + '/v1/text-to-speech/' + voiceId + '/stream'
+            + (base.endsWith('/elevenlabs') || request.relayHeaders ? '?output_format=mp3_44100_128' : ''),
         headers: { 'Content-Type': 'application/json', 'xi-api-key': key },
         body: { model_id: model, text },
     };
@@ -251,7 +317,9 @@ export async function fetchVoiceAudio(options, text, emotion, signal) {
     const voiceId = options.voiceId || (family === 'openai' ? compatibleVoice(model, options.defaultVoice) : voiceDefaults[family].id);
     const { url, headers, body } = directRequest({ ...options, text, voiceId, emotion });
     let response;
-    try {
+    if (options.relayHeaders) {
+        response = await viaVoicePlugin(url, voiceToken(options.key, true), body, signal, options.relayHeaders);
+    } else try {
         response = await fetch(url, {
             method: 'POST', headers, body: JSON.stringify(body), signal,
             credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',

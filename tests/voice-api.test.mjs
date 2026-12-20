@@ -281,7 +281,7 @@ test('blocked custom voice responses distinguish a missing local key without ass
     const url='https://example.org/api/v1';
     for (const key of ['', 'test-credential']) {
         const validate=error=>{
-            assert.match(error.message,key ? /请求已带密钥/ : /请求未带密钥/);
+            assert.match(error.message,key ? /已填写密钥.*预检/ : /请求未带密钥/);
             assert.doesNotMatch(error.message,/private detail|test-credential|test-speech|401|403/);
             return true;
         };
