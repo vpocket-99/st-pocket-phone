@@ -34,7 +34,7 @@ import { bindPhonePresetEdits } from './preset-sync.js';
 const MODULE_NAME = 'st-pocket-phone';
 const EXTENSION_FOLDER = `scripts/extensions/third-party/${MODULE_NAME}`;
 /** 升级 UI 结构时递增，确保旧 DOM 被重建 */
-const PP_UI_VERSION = '95';
+const PP_UI_VERSION = '96';
 const PP_EXPORT_VERSION = 2;
 /** 导入/压缩触发阈值默认值（可在总结记忆页改） */
 const DEFAULT_MEMORY_TOKEN_LIMIT = 10000;
@@ -230,6 +230,9 @@ const PHONE_LANGUAGE_OPTIONS = Object.freeze([
  */
 /** @type {PhoneMessage[]} */
 let activeThread = [];
+// Display only. The full array and its absolute indices belong to the thread.
+const SMS_PAGE_SIZE = 20;
+let visibleSmsCount = SMS_PAGE_SIZE;
 /** Only this turn may update the conversation or release the composer. */
 let activeReply = null;
 let boundCharacterKey = '';
@@ -588,6 +591,7 @@ function latestSmsThread(bag) {
 }
 
 function showConversation(forceBottom = true) {
+    if (forceBottom) visibleSmsCount = SMS_PAGE_SIZE;
     showView('sms');
     renderMessages({ forceBottom });
     applyChatBackground();
@@ -3456,18 +3460,47 @@ function renderThinkChrome(m) {
     const thinking = getMessageThinking(m);
     if (!thinking) return '';
     const open = !!m.thinkingOpen;
+    const label = open ? '收起思考过程' : '查看思考过程';
     return `
         <div class="pp-think-chrome">
-            <button type="button" class="pp-think-btn${open ? ' is-open' : ''}" data-think-toggle="1" title="查看思考过程" aria-label="查看思考过程">
+            <button type="button" class="pp-think-btn${open ? ' is-open' : ''}" data-think-toggle="1" title="${label}" aria-label="${label}" aria-expanded="${open}">
                 <i class="fa-solid fa-brain"></i>
                 <span class="pp-think-btn-label">思考</span>
             </button>
             <div class="pp-think-panel${open ? ' is-open' : ''}" data-think-panel="1" ${open ? '' : 'hidden'}>
                 <div class="pp-think-panel-title">思考过程</div>
-                <pre class="pp-think-panel-body">${escapeHtml(thinking)}</pre>
+                <pre class="pp-think-panel-body">${open ? escapeHtml(thinking) : ''}</pre>
             </div>
         </div>
     `;
+}
+
+function toggleMessageThinking(box, button) {
+    const bubble = button.closest('.pocket-phone-bubble');
+    const message = activeThread[Number(bubble?.dataset.idx)];
+    const panel = bubble?.querySelector('[data-think-panel]');
+    if (!message || !panel) return;
+    cancelSmsPin();
+    const top = button.getBoundingClientRect().top;
+    const open = !message.thinkingOpen;
+    message.thinkingOpen = open;
+    button.classList.toggle('is-open', open);
+    button.setAttribute('aria-expanded', String(open));
+    button.title = open ? '收起思考过程' : '查看思考过程';
+    button.setAttribute('aria-label', button.title);
+    panel.querySelector('.pp-think-panel-body').textContent = open ? getMessageThinking(message) : '';
+    panel.classList.toggle('is-open', open);
+    panel.hidden = !open;
+    if (open) panel.scrollTop = 0;
+    // Keep the button in place. At the bottom edge reveal just the first
+    // lines, leaving a long panel scrollable from its beginning.
+    box.scrollTop += button.getBoundingClientRect().top - top;
+    if (open) {
+        const rect = panel.getBoundingClientRect();
+        const bottom = box.getBoundingClientRect().bottom;
+        box.scrollTop += Math.max(0, rect.top + Math.min(rect.height, 80) + 6 - bottom);
+    }
+    saveSettingsDebounced();
 }
 
 /**
@@ -3930,12 +3963,50 @@ function replaceMessagesHtml(box, html) {
     for (const [placeholder, existing] of retained) placeholder.replaceWith(existing);
 }
 
+// Insert only the earlier bubbles. Keep the first old bubble at the same
+// viewport position, including when an earlier photo finishes loading late.
+function prependSmsPage(box, button, html, boundaryTime) {
+    const anchor = box.querySelector('[data-idx], .pp-typing');
+    const top = anchor?.getBoundingClientRect().top;
+    const template = document.createElement('template');
+    template.innerHTML = html;
+    let scrollTop;
+    const restore = () => {
+        if (!anchor?.isConnected || (scrollTop != null && Math.abs(box.scrollTop - scrollTop) > 1)) return;
+        box.scrollTop += anchor.getBoundingClientRect().top - top;
+        scrollTop = box.scrollTop;
+    };
+    for (const image of template.content.querySelectorAll('img.pp-sticker-image, img.pp-user-photo')) {
+        const settled = () => {
+            image.removeEventListener('load', settled);
+            image.removeEventListener('error', settled);
+            restore();
+        };
+        image.addEventListener('load', settled);
+        image.addEventListener('error', settled);
+    }
+    // The former first timestamp may now belong to the preceding group.
+    const time = box.querySelector(':scope > time');
+    if (time) time.outerHTML = boundaryTime;
+    button.replaceWith(template.content);
+    restore();
+}
+
 /**
- * @param {{ animateIdx?: number|null, forceBottom?: boolean }} [opts]
+ * @param {{ animateIdx?: number|null, forceBottom?: boolean, older?: HTMLButtonElement }} [opts]
  */
 function renderMessages(opts = {}) {
     const box = document.getElementById('pocket-phone-messages');
     if (!box) return;
+    const before = Math.max(0, activeThread.length - visibleSmsCount);
+    if (opts.older) {
+        if (!before || !box.contains(opts.older)) return;
+        visibleSmsCount += Math.min(SMS_PAGE_SIZE, before);
+    }
+    cancelSmsPin();
+    const start = Math.max(0, activeThread.length - visibleSmsCount);
+    const visible = activeThread.slice(start);
+    const rows = opts.older ? visible.slice(0, before - start) : visible;
     const animateIdx = Number.isFinite(opts.animateIdx) ? Number(opts.animateIdx) : null;
     const forceBottom = !!opts.forceBottom;
     const stickBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
@@ -3947,12 +4018,23 @@ function renderMessages(opts = {}) {
     const line = theme === 'line';
     const ios = theme === 'ios';
     const today = new Date();
-    const breaks = smsTimeBreaks(activeThread);
-    const lastReply = line || ios ? activeThread.findLastIndex(isReply) : -1;
-    const lastUser = ios ? activeThread.findLastIndex(m => m.role === 'user') : -1;
+    const replaced = idx => idx >= writeAt && idx < replaceEnd;
+    const boundary = opts.older && visible.find((m, i) => i >= rows.length && !replaced(start + i) && isSms(m) && m.ts > 0);
+    const timed = replaceEnd > writeAt ? rows.filter((_, i) => !replaced(start + i)) : rows;
+    const breaks = smsTimeBreaks(boundary ? [...timed, boundary] : timed);
+    const lastReply = line || ios ? visible.findLastIndex(isReply) : -1;
+    const lastUser = ios ? visible.findLastIndex(m => m.role === 'user') : -1;
     let lastDay = '';
-    const parts = activeThread.map((m, idx) => {
-        if (idx >= writeAt && idx < replaceEnd) return '';
+    function timeDivider(m, stamp) {
+        if (!stamp || !breaks.has(m)) return '';
+        const label = ios ? stamp.day + ' ' + stamp.time : line && stamp.day !== lastDay ? stamp.day
+            : (stamp.day === '今天' ? stamp.time : stamp.day + ' ' + stamp.time);
+        lastDay = stamp.day;
+        return `<time class="${ios ? 'pp-ios-time' : line ? 'pp-line-day' : 'pp-sms-time'}">${label}</time>`;
+    }
+    const parts = rows.map((m, offset) => {
+        const idx = start + offset;
+        if (replaced(idx)) return '';
         const enter = animateIdx === idx ? 'pp-bubble-enter' : '';
         if (m.role === 'meta') {
             if (m.paymentNotice) return `<div class="pp-role-meta pp-pay-notice ${enter}" data-idx="${idx}">${escapeHtml(m.text)}</div>`;
@@ -3961,13 +4043,7 @@ function renderMessages(opts = {}) {
             return `<div class="pocket-phone-bubble pp-role-meta ${enter}" data-idx="${idx}">${escapeHtml(m.text)}${dismiss}</div>`;
         }
         const stamp = (line || breaks.has(m)) && lineStamp(m.ts, today);
-        let divider = '';
-        if (stamp && breaks.has(m)) {
-            const label = ios ? stamp.day + ' ' + stamp.time : line && stamp.day !== lastDay ? stamp.day
-                : (stamp.day === '今天' ? stamp.time : stamp.day + ' ' + stamp.time);
-            divider = `<time class="${ios ? 'pp-ios-time' : line ? 'pp-line-day' : 'pp-sms-time'}">${label}</time>`;
-            lastDay = stamp.day;
-        }
+        const divider = timeDivider(m, stamp);
         if (m.recall) {
             return divider + `<div class="pp-recall ${enter}" data-idx="${idx}" data-role="${escapeHtml(m.role)}">${renderRecallContent(m)}</div>`;
         }
@@ -3988,19 +4064,27 @@ function renderMessages(opts = {}) {
         ].filter(Boolean).join(' ');
         const bubble = `<div class="${cls}" data-idx="${idx}" data-role="${escapeHtml(m.role)}">${renderBubbleInnerHtml(m)}</div>`;
         if (ios) {
-            const status = idx === lastUser ? `<span class="pp-ios-status">${!m.pending && idx < lastReply ? '已读' : '已发送'}</span>` : '';
+            const status = offset === lastUser ? `<span class="pp-ios-status">${!m.pending && offset < lastReply ? '已读' : '已发送'}</span>` : '';
             const side = m.role === 'user' ? 'user' : 'char';
             const group = `<div class="pp-bubble-with-receipt ${side}">${bubble}</div>`;
             return divider + wrapMessageRow(side, group, enter) + status;
         }
-        const receipt = line ? lineReceipt(m, stamp, idx < lastReply) : renderReadReceipt(m);
+        const receipt = line ? lineReceipt(m, stamp, offset < lastReply) : renderReadReceipt(m);
         const withReceipt = wrapBubbleWithReceipt(m.role, bubble, receipt);
         return divider + wrapMessageRow(isReply(m) ? 'char' : m.role, withReceipt, enter);
     });
+    if (!opts.older && phoneTyping) parts.splice(Math.max(0, writeAt - start), 0, renderTypingBubbleHtml());
+    if (start > 0) {
+        parts.unshift(`<button type="button" class="pp-earlier-sms" aria-label="查看更早消息，加载前 ${Math.min(start, SMS_PAGE_SIZE)} 条"><i class="fa-solid fa-chevron-up" aria-hidden="true"></i>查看更早消息</button>`);
+    }
+    if (opts.older) {
+        prependSmsPage(box, opts.older, parts.join(''), boundary ? timeDivider(boundary, lineStamp(boundary.ts, today)) : '');
+        syncVoiceControls();
+        return;
+    }
     if (!activeReply && currentBranch() && activeThread.every(isReplyFailure)) {
         parts.push('<button type="button" class="pp-branch-start" title="使用当前聊天模型生成第一条短信"><i class="fa-solid fa-comment-dots" aria-hidden="true"></i>让对方先发</button>');
     }
-    if (phoneTyping) parts.splice(writeAt, 0, renderTypingBubbleHtml());
     replaceMessagesHtml(box, parts.join(''));
     if (idleTypingRow && !activeReply) box.append(idleTypingRow);
     syncVoiceControls();
@@ -4009,18 +4093,26 @@ function renderMessages(opts = {}) {
         const selector = phoneTyping ? '.pp-typing' : animateIdx != null ? `[data-idx="${animateIdx}"]` : null;
         if (selector) box.querySelector(selector)?.scrollIntoView({ block: 'nearest' });
     } else if (forceBottom || stickBottom || phoneTyping || animateIdx != null) {
-        const pin = () => { box.scrollTop = box.scrollHeight; };
-        pin();
-        requestAnimationFrame(pin);
+        scrollMessagesToBottom();
     }
+}
+
+let pendingSmsPin = 0;
+function cancelSmsPin() {
+    if (pendingSmsPin) cancelAnimationFrame(pendingSmsPin);
+    pendingSmsPin = 0;
 }
 
 function scrollMessagesToBottom() {
     const box = document.getElementById('pocket-phone-messages');
     if (!box) return;
-    const pin = () => { box.scrollTop = box.scrollHeight; };
-    pin();
-    requestAnimationFrame(pin);
+    cancelSmsPin();
+    box.scrollTop = box.scrollHeight;
+    const pinned = box.scrollTop;
+    pendingSmsPin = requestAnimationFrame(() => {
+        pendingSmsPin = 0;
+        if (Math.abs(box.scrollTop - pinned) <= 1) box.scrollTop = box.scrollHeight;
+    });
 }
 
 function setTypingIndicator(on) {
@@ -4555,6 +4647,7 @@ function useThread(messages) {
     closeModal();
     phoneTyping = false;
     activeThread = messages;
+    visibleSmsCount = SMS_PAGE_SIZE;
     syncComposerHint();
     const saved = drafts.get(messages);
     if (input && saved) {
@@ -7743,6 +7836,8 @@ function bindBubbleInteractions(root) {
     });
 
     box.addEventListener('click', e => {
+        const older = e.target.closest('.pp-earlier-sms');
+        if (older) return renderMessages({ older });
         if (e.target.closest('.pp-branch-start')) {
             if (!activeReply && currentBranch() && sameChat() && activeThread.every(isReplyFailure)) {
                 clearReplyFailures();
@@ -7788,12 +7883,7 @@ function bindBubbleInteractions(root) {
         if (thinkToggle) {
             e.preventDefault();
             e.stopPropagation();
-            const bubble = thinkToggle.closest('.pocket-phone-bubble');
-            const idx = Number(bubble?.getAttribute('data-idx'));
-            if (!Number.isFinite(idx) || !activeThread[idx]) return;
-            activeThread[idx].thinkingOpen = !activeThread[idx].thinkingOpen;
-            persistThread();
-            renderMessages();
+            toggleMessageThinking(box, thinkToggle);
             return;
         }
 

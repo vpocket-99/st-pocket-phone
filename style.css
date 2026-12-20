@@ -772,6 +772,27 @@ body.pocket-phone-open #pocket-phone-fab { display: none !important; }
     max-width: 92%;
 }
 
+#pocket-phone-root .pocket-phone-messages .pp-earlier-sms {
+    display: inline-flex;
+    flex: none;
+    align-self: center;
+    align-items: center;
+    gap: 7px;
+    min-height: 36px;
+    padding: 6px 15px;
+    border: 1px solid var(--pp-preset-border);
+    border-radius: 999px;
+    color: var(--pp-text);
+    background: var(--pp-panel);
+    font: inherit;
+    font-size: var(--pp-fs-sm);
+    line-height: 1.4;
+    box-shadow: none;
+    cursor: pointer;
+}
+#pocket-phone-root .pp-earlier-sms i { color: var(--pp-preset-accent); font-size: .85em; }
+#pocket-phone-root .pocket-phone-messages .pp-earlier-sms:active { background: var(--pp-preset-accent-soft); }
+
 #pocket-phone-root .pp-sms-time {
     align-self: center;
     flex: none;

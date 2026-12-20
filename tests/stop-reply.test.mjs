@@ -87,6 +87,7 @@ function setup(t, mode = 'st') {
         useThread([]);
         readFileAsDataUrl = async image => 'data:image/jpeg;base64,' + await image.text();
         return {requestModelReply, generateViaMemoryModel, rerollBubbleAt, deleteBubbleAt, renderMessages, useThread, settings:getSettings(),
+          smsPromptParts, toggleMessageThinking,
           queuePhoto, editBubbleAt, sendUserSticker, recallBubbleAt, quoteMessage, getThreadPreview, formatPhoneThreadPlainTranscript, turnInput:()=>phoneTurnData.phoneInput,
           thread:()=>activeThread, typing:()=>phoneTyping, busy:()=>!!activeReply};
     `);
@@ -101,6 +102,87 @@ function setup(t, mode = 'st') {
         html:()=>element('pocket-phone-messages').innerHTML,
         button:element('pocket-phone-reply'), tick:ms=>t.mock.timers.tick(ms) };
 }
+
+test('the display window does not format hidden bubbles, trim the transcript or change model history', t=>{
+    const ui=setup(t);
+    const messages=Array.from({length:103},(_,i)=>({role:i%2?'char':'user',text:'row '+i}));
+    ui.settings.smsHistoryCount=80;
+    ui.useThread(messages);
+    const original=Object.getOwnPropertyDescriptor(messages[30],'text');
+    Object.defineProperty(messages[30],'text',{get(){ throw new Error('formatted a hidden row'); }});
+    ui.renderMessages();
+    Object.defineProperty(messages[30],'text',original);
+    assert.deepEqual(ui.visible(),Array.from({length:20},(_,i)=>i+83));
+    assert.match(ui.html(),/pp-earlier-sms/);
+    assert.equal(ui.thread().length,103);
+    assert.deepEqual(ui.smsPromptParts(103).tail,messages.slice(23));
+    messages.push({role:'user',text:'newest'});
+    ui.renderMessages();
+    assert.deepEqual(ui.visible(),Array.from({length:20},(_,i)=>i+84));
+    assert.match(ui.html(),/newest/);
+});
+
+test('earlier pages prepend at most 20 rows, stop at the beginning and reset for another thread', t=>{
+    const ui=setup(t);
+    const box=ui.doc.getElementById('pocket-phone-messages');
+    box.querySelector=()=>null;
+    box.contains=button=>button===older;
+    ui.doc.createElement=()=>({set innerHTML(html){this.content={html,querySelectorAll:()=>[]};}});
+    const older={replaceWith(page){
+        box.innerHTML=page.html+box.innerHTML.replace(/^<button[^>]*class="pp-earlier-sms"[^>]*>.*?<\/button>/,'');
+    }};
+    const messages=Array.from({length:43},(_,i)=>({role:'char',text:'row '+i}));
+    ui.useThread(messages);
+    ui.renderMessages();
+    for(const start of [3,0]){
+        ui.renderMessages({older});
+        assert.deepEqual(ui.visible(),Array.from({length:43-start},(_,i)=>i+start));
+        assert.equal(ui.html().includes('pp-earlier-sms'),start>0);
+    }
+    ui.useThread(messages.slice(0,21));
+    ui.renderMessages();
+    assert.equal(ui.visible().length,20);
+    assert.match(ui.html(),/加载前 1 条/);
+    ui.useThread(messages.slice(0,20));
+    ui.renderMessages();
+    assert.equal(ui.visible().length,20);
+    assert.doesNotMatch(ui.html(),/pp-earlier-sms/);
+});
+
+test('a historical reroll keeps its absolute index and typing position in a paged thread', async t=>{
+    const ui=setup(t);
+    const messages=Array.from({length:100},(_,i)=>({role:i%2?'char':'user',text:'row '+i}));
+    ui.useThread(messages);
+    const done=ui.rerollBubbleAt(85);
+    assert.deepEqual(ui.visible().slice(0,7),[80,81,82,83,84,'typing',86]);
+    await flush();
+    ui.requests[0].resolve(new Response(sse('<msg>updated</msg>')));
+    await done;
+    assert.equal(ui.thread()[85].text,'updated');
+    assert.equal(ui.thread()[5].text,'row 5');
+    assert.deepEqual(ui.visible(),Array.from({length:20},(_,i)=>i+80));
+});
+
+test('opening a thought updates just the panel and never pins the chat to its end', t=>{
+    const ui=setup(t);
+    ui.useThread([{role:'char',text:'hello',thinking:'first line <sample>'}]);
+    ui.renderMessages();
+    assert.doesNotMatch(ui.html(),/first line/);
+    const body={}, classList={toggle(){}};
+    const panel={classList,hidden:true,scrollTop:50,querySelector:()=>body,getBoundingClientRect:()=>({top:210,height:400})};
+    const button={classList,closest:()=>({dataset:{idx:'0'},querySelector:()=>panel}),
+        setAttribute(k,v){this[k]=v;},getBoundingClientRect:()=>({top:180})};
+    const box={scrollTop:320,scrollHeight:920,getBoundingClientRect:()=>({bottom:600})};
+    ui.toggleMessageThinking(box,button);
+    assert.equal(body.textContent,'first line <sample>');
+    assert.equal(button['aria-expanded'],'true');
+    assert.equal(panel.scrollTop,0);
+    assert.equal(box.scrollTop,320);
+    ui.toggleMessageThinking(box,button);
+    assert.equal(panel.hidden,true);
+    assert.equal(body.textContent,'');
+    assert.equal(box.scrollTop,320);
+});
 
 test('every bubble previews the last two seconds without submitting the turn early', async t=>{
     const ui=setup(t);
