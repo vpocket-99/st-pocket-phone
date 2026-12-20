@@ -21,6 +21,32 @@ test('global voice settings have no ID input or writes to the active character',
     assert.doesNotMatch(save,/getCharacterOverride|voiceId|characterOverrides/);
 });
 
+test('the voice page offers both direct providers and custom URL even in device mode',()=>{
+    const section=source.slice(source.indexOf('<section data-api-panel="voice"'),source.indexOf('<section data-api-panel="image"'));
+    const markup=new Function(source.slice(source.indexOf('const BUILTIN_VOICE_PROVIDERS'),source.indexOf('const defaultSettings'))+
+        'return `'+section+'`;')();
+    const always=markup.slice(0,markup.indexOf('<div id="pp-voice-network"'));
+    assert.doesNotMatch(always,/id="pp-voice-connection"/);
+    assert.match(always,/<div id="pp-voice-provider-select" role="radiogroup"[^>]*>/);
+    assert.deepEqual([...always.matchAll(/name="pp_voice_provider" value="([^"]+)"\s*\/?>([^<]+)/g)].map(m=>m.slice(1)),
+        [['minimax','MiniMax'],['elevenlabs','ElevenLabs'],['openai','自定义 URL'],['device','设备朗读']]);
+    assert.match(always,/id="pp-voice-favorite-select"/);
+});
+
+test('custom URL and favorites keep the built-in endpoints, model lists and identifiers independent',()=>{
+    const ctx={characters:[{avatar:'a',name:'A'}],characterId:0};
+    const ui=load(ctx,{voiceConnection:'custom',activeVoiceProviderId:'openai',
+        voiceProviderConfigs:{openai:{url:'https://test.invalid/v1',model:'voice-1'}},
+        voiceCustomProviders:[{id:'favorite',name:'MiniMax',family:'openai',url:'https://other.invalid/v1',model:'voice-2'}]});
+    const mini=ui.voiceConfig('minimax','custom'), eleven=ui.voiceConfig('elevenlabs','custom');
+    assert.equal(mini.url,'https://api.minimax.cn');
+    assert.ok(mini.models.includes('speech-2.8-hd'));
+    assert.equal(eleven.url,'https://api.elevenlabs.io');
+    assert.ok(eleven.models.includes('eleven_v4'));
+    assert.equal(ui.voiceConfig('openai','custom').model,'voice-1');
+    assert.equal(ui.voiceConfig('favorite','custom').model,'voice-2');
+});
+
 test('two suppliers are scoped to the card even when names match, across threads and reloads',()=>{
     const ctx={characters:[{avatar:'one',name:'Alex'},{avatar:'two',name:'Alex'}],characterId:0};
     const settings={voiceConnection:'custom',activeVoiceProviderId:'minimax',characterOverrides:{'char:one':{phoneLanguage:'ja'}}};

@@ -34,7 +34,7 @@ import { bindPhonePresetEdits } from './preset-sync.js';
 const MODULE_NAME = 'st-pocket-phone';
 const EXTENSION_FOLDER = `scripts/extensions/third-party/${MODULE_NAME}`;
 /** 升级 UI 结构时递增，确保旧 DOM 被重建 */
-const PP_UI_VERSION = '92';
+const PP_UI_VERSION = '95';
 const PP_EXPORT_VERSION = 2;
 /** 导入/压缩触发阈值默认值（可在总结记忆页改） */
 const DEFAULT_MEMORY_TOKEN_LIMIT = 10000;
@@ -166,8 +166,8 @@ const defaultSettings = Object.freeze({
     /**
      * 音色服务
      * activeVoiceProviderId: minimax | elevenlabs | openai | custom_*
-     * voiceProviderConfigs: id → { model, url?, promptFamily?, defaultVoice? }
-     * voiceCustomProviders: [{ id, name, url, model, family }]
+     * voiceProviderConfigs: id → { model, url?, promptFamily?, defaultVoice?, requiresKey? }
+     * voiceCustomProviders: [{ id, name, url, model, family, requiresKey? }]
      * voicePromptOverrides: promptKey → 自定义提示词
      */
     voiceConnection: 'device',
@@ -1452,14 +1452,15 @@ function ensureUi() {
                         </section>
                         <section data-api-panel="voice" aria-label="语音模型" hidden>
                             <div class="pp-api-card">
-                                <label for="pp-voice-connection">语音连接</label>
-                                <select id="pp-voice-connection" class="pp-select">
-                                    <option value="custom">自定义连接</option>
-                                    <option value="device">设备朗读</option>
-                                </select>
+                                <div id="pp-voice-provider-title">语音服务商</div>
+                                <div id="pp-voice-provider-select" role="radiogroup" aria-labelledby="pp-voice-provider-title">
+                                    ${Object.values(BUILTIN_VOICE_PROVIDERS).map(p => `
+                                        <label><input type="radio" name="pp_voice_provider" value="${p.id}" />${p.name}</label>
+                                    `).join('')}
+                                    <label><input type="radio" name="pp_voice_provider" value="device" />设备朗读</label>
+                                </div>
+                                <select id="pp-voice-favorite-select" class="pp-select" aria-label="使用收藏的语音连接" hidden></select>
                                 <div id="pp-voice-network">
-                                    <label for="pp-voice-provider-select">服务商</label>
-                                    <select id="pp-voice-provider-select" class="pp-select"></select>
                                     <div id="pp-voice-fields" hidden>
                                         <details id="pp-voice-advanced">
                                             <summary>高级设置<span id="pp-voice-site"></span></summary>
@@ -1473,19 +1474,25 @@ function ensureUi() {
                                             <button type="button" class="pp-secondary-btn" id="pp-voice-cache-clear">清空语音缓存</button>
                                             <button type="button" class="pp-secondary-btn" id="pp-voice-key-clear" hidden>忘记当前地址的密钥</button>
                                         </details>
-                                        <label for="pp-voice-api-key">API Key</label>
+                                        <div class="pp-api-heading">
+                                            <label for="pp-voice-api-key">API Key</label>
+                                            <span id="pp-voice-key-state" hidden></span>
+                                        </div>
                                         <input id="pp-voice-api-key" type="password" placeholder="填写该服务商的密钥" autocomplete="off" autocapitalize="off" spellcheck="false" />
                                     </div>
                                     <div class="pp-api-heading">
                                         <label for="pp-voice-model-select">语音模型</label>
-                                        <button type="button" id="pp-voice-refresh" hidden><i class="fa-solid fa-rotate" aria-hidden="true"></i> 拉取模型</button>
+                                        <button type="button" id="pp-voice-refresh" hidden><i class="fa-solid fa-rotate" aria-hidden="true"></i> 测试连接并拉取模型</button>
+                                    </div>
+                                    <div id="pp-voice-checks" role="status" hidden>
+                                        <span id="pp-voice-model-status"></span>
+                                        <span id="pp-voice-audio-status"></span>
                                     </div>
                                     <select id="pp-voice-model-select" class="pp-select"></select>
                                     <div class="pp-manual-model" hidden>
                                         <input id="pp-voice-model" type="text" aria-label="手动填写语音模型" placeholder="输入模型 ID" />
                                         <button type="button" data-list="pp-voice-model">列表</button>
                                     </div>
-                                    <p id="pp-voice-model-status" class="pp-help" role="status" hidden></p>
                                     <div id="pp-voice-prompt-choice" hidden>
                                         <label for="pp-voice-prompt-family">语音提示词</label>
                                         <select id="pp-voice-prompt-family" class="pp-select">
@@ -1991,6 +1998,8 @@ function scheduleUiWork(fn) {
 }
 
 function showView(name, { pickFor } = {}) {
+    const current = document.querySelector('#pocket-phone-root .pocket-phone-view.active')?.getAttribute('data-view');
+    if (current === 'api' && name !== 'api' && promptToSaveVoice(() => showView(name, { pickFor }))) return;
     if (name !== 'sms') {
         composerPanels?.close(false);
         idleReply.cancel();
@@ -2003,7 +2012,6 @@ function showView(name, { pickFor } = {}) {
         syncMoreVoiceSummary();
     }
     // 保存记忆设置，离开语音页时结束试听。
-    const current = document.querySelector('#pocket-phone-root .pocket-phone-view.active')?.getAttribute('data-view');
     if (current === 'memory' && name !== 'memory') {
         try { saveMemoryPageForm(); } catch (_) { /* ignore */ }
     }
@@ -3582,6 +3590,9 @@ function stopVoice() {
         old.audio.removeAttribute('src');
         if (old.url) URL.revokeObjectURL(old.url);
         if (old.preview) showVoiceStatus('', false, old.preview);
+        if (old.preview?.id === 'pp-voice-preview' && voiceDraft?.checks?.audio?.state === 'busy') {
+            setVoiceCheck('audio');
+        }
     } else {
         window.speechSynthesis?.cancel();
         if (old.paused) window.speechSynthesis?.resume();
@@ -3619,6 +3630,7 @@ function playSelectedVoice(message) {
 function playCloudVoice(message, options, preview) {
     stopVoice();
     const compatible = options.family === 'openai';
+    const testing = compatible && preview?.id === 'pp-voice-preview';
     const { text, emotion } = voiceScript(message.text, compatible ? options.promptFamily : options.family, options.model);
     if (compatible && !options.voiceId) {
         options = { ...options, voiceId: compatibleVoice(options.model, options.defaultVoice) };
@@ -3639,11 +3651,13 @@ function playCloudVoice(message, options, preview) {
     const audio = new Audio();
     const playback = { message, audio, controller, preview, loading: true, paused: false, failed };
     voicePlayback = playback;
+    if (testing) setVoiceCheck('audio', 'busy', '正在合成…');
     let segment;
     function failed(error) {
         if (voicePlayback !== playback) return;
         const corrupt = audio.error?.code === 3 || audio.error?.code === 4 || error?.name === 'NotSupportedError';
         if (corrupt && cache && segment) void cache.remove(segment);
+        if (testing) setVoiceCheck('audio', 'error', playback.url ? '已收到音频，播放失败' : '合成未通过');
         stopVoice();
         const reason = error?.name === 'NotAllowedError'
             ? '浏览器阻止了自动播放，请再次点按语音条'
@@ -3663,8 +3677,12 @@ function playCloudVoice(message, options, preview) {
         let part = parts.next();
         while (!part.done && !part.value.trim()) part = parts.next();
         if (part.done) {
+            if (testing) setVoiceCheck('audio', 'ok', '合成和播放成功');
             stopVoice();
-            if (preview) showVoiceStatus(options.name + ' 试听完成', false, preview);
+            if (preview) {
+                const pending = preview.id === 'pp-voice-preview' && voiceDraft && voiceNeedsSaving(options);
+                showVoiceStatus(options.name + ' 试听完成' + (pending ? '，点「保存语音设置」后应用到聊天' : ''), false, preview);
+            }
             return;
         }
         playback.loading = true;
@@ -3687,6 +3705,7 @@ function playCloudVoice(message, options, preview) {
             await audio.play();
             if (voicePlayback !== playback) return;
             playback.loading = false;
+            if (testing) setVoiceCheck('audio', 'busy', '合成成功，播放中');
             if (preview) showVoiceStatus('正在播放', false, preview);
             syncVoiceControls();
         } catch (error) { failed(error); }
@@ -4075,6 +4094,7 @@ let closingPhone = false;
 
 function requestClosePhone() {
     if (closingPhone) return;
+    if (promptToSaveVoice(requestClosePhone)) return;
     const s = getSettings();
     if (s.skipExitConfirm) return void closePhone();
     const note = !currentRecord() ? '退出后将回到酒馆主对话。'
@@ -6645,22 +6665,6 @@ function ensureVoiceSettingsShape() {
     return s;
 }
 
-function listVoiceProviderOptions() {
-    ensureVoiceSettingsShape();
-    const s = getSettings();
-    const builtins = Object.values(BUILTIN_VOICE_PROVIDERS).map(p => ({
-        id: p.id,
-        name: p.name,
-        builtin: true,
-    }));
-    const customs = (s.voiceCustomProviders || []).map(p => ({
-        id: p.id,
-        name: p.name || p.id,
-        builtin: false,
-    }));
-    return [...builtins, ...customs];
-}
-
 function getActiveVoiceProviderMeta(provider) {
     ensureVoiceSettingsShape();
     const s = getSettings();
@@ -6679,6 +6683,7 @@ function getActiveVoiceProviderMeta(provider) {
             name: b.name,
             url,
             key: '',
+            requiresKey: cfg.requiresKey,
             model: cfg.model || b.defaultModel,
             promptFamily: cfg.promptFamily || '',
             defaultVoice: cfg.defaultVoice || '',
@@ -6694,6 +6699,7 @@ function getActiveVoiceProviderMeta(provider) {
             name: custom.name || custom.id,
             url: custom.url || '',
             key: '',
+            requiresKey: custom.requiresKey,
             model: custom.model || '',
             promptFamily: custom.promptFamily || '',
             defaultVoice: custom.defaultVoice || '',
@@ -6962,17 +6968,118 @@ function showVoiceStatus(message = '', error = false, source = null) {
     status.classList.toggle('pp-error', error);
 }
 
+// Use the same endpoint rules as the request. A different gateway path, even
+// on the same host, must never inherit a credential.
+function sameVoiceAddress(family, a, b) {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    if (family !== 'openai') return a.replace(/\/+$/, '') === b.replace(/\/+$/, '');
+    try { return voiceApiBase(a) === voiceApiBase(b); }
+    catch { return false; }
+}
+
+function voiceFormUrl() {
+    const url = field('pp-voice-api-url').value.trim();
+    const { saved, meta } = voiceDraft;
+    // Retain the original spelling for existing browser storage records.
+    return saved.family === meta.family && sameVoiceAddress(meta.family, url, saved.url) ? saved.url : url;
+}
+
+function commitVoiceAddress() {
+    if (!voiceDraft) return;
+    voiceDraft.meta.url = voiceFormUrl();
+    voiceDraft.addressEdit = null;
+}
+
+function editVoiceAddress(event) {
+    const draft = voiceDraft;
+    const meta = draft.meta;
+    const url = voiceFormUrl();
+    const input = field('pp-voice-api-key');
+    // A key typed before the first address is unbound until the user finishes
+    // entering that address. Keep partial URLs out of the credential store.
+    if (!meta.url && input.value && event.data?.trim() === url && /^https?:\/\//i.test(url)) {
+        // A whole address was pasted. A second paste can replace it before blur.
+        commitVoiceAddress();
+    } else if (meta.url && !sameVoiceAddress(meta.family, meta.url, url)) {
+        if (!draft.addressEdit) {
+            draft.addressEdit = { key: input.value, model: field('pp-voice-model').value,
+                prompt: field('pp-voice-prompt-family').value, models: meta.models,
+                defaultVoices: meta.defaultVoices, defaultVoice: meta.defaultVoice };
+            input.value = '';
+            meta.key = '';
+            if (meta.family === 'openai') {
+                meta.defaultVoices = null;
+                meta.defaultVoice = '';
+                field('pp-voice-prompt-family').value = '';
+                fillVoiceModels([], '');
+            }
+        }
+    } else if (draft.addressEdit) {
+        // Editing /v1 into /v1/audio/speech passes through incomplete URLs.
+        const original = draft.addressEdit;
+        input.value = original.key;
+        if (meta.family === 'openai') {
+            meta.defaultVoices = original.defaultVoices;
+            meta.defaultVoice = original.defaultVoice;
+            field('pp-voice-prompt-family').value = original.prompt;
+            fillVoiceModels(original.models, original.model);
+        }
+        draft.addressEdit = null;
+    }
+    syncVoiceSite();
+    showVoiceKeyState();
+}
+
 function readVoiceFormMeta() {
+    commitVoiceAddress();
     const meta = voiceDraft.meta;
     const model = field('pp-voice-model').value.trim();
     const family = meta.builtin ? meta.family : field('pp-voice-custom-family').value;
     return {
         ...meta, model, family,
-        url: field('pp-voice-api-url').value.trim(),
+        requiresKey: family === voiceDraft.saved.family && meta.url === voiceDraft.saved.url ? voiceDraft.saved.requiresKey : undefined,
         key: field('pp-voice-api-key').value.trim(),
         promptFamily: family === 'openai' ? field('pp-voice-prompt-family').value : '',
         defaultVoice: meta.defaultVoices?.get(model) || (model === meta.model ? meta.defaultVoice : ''),
     };
+}
+
+function voiceNeedsSaving(form) {
+    const s = getSettings();
+    const saved = voiceDraft.saved;
+    return Boolean(form.key) || s.voiceConnection !== form.connection || s.activeVoiceProviderId !== form.id
+        || ['url', 'family', 'model', 'promptFamily', 'defaultVoice'].some(k => form[k] !== saved[k]);
+}
+
+function promptToSaveVoice(leave) {
+    const draft = voiceDraft;
+    if (!draft || draft.account !== getCurrentUserHandle()) return false;
+    if (field('pp-voice-save').closest('[data-api-panel="voice"]').inert) return true;
+    if (!draft.previewed && !field('pp-voice-api-key').value.trim()) return false;
+    if (!voiceNeedsSaving(readVoiceFormMeta())) return false;
+    stopVoice();
+    openModal({
+        title: '保存语音设置？',
+        bodyHtml: '<p class="pp-exit-note">保存后，聊天将使用当前语音设置。放弃修改会保留上次的设置。</p>',
+        okLabel: '保存并继续',
+        alternate: { label: '放弃修改', run: () => {
+            if (voiceDraft !== draft) return;
+            syncVoicePage();
+            leave();
+        } },
+        onOk: () => {
+            if (voiceDraft !== draft) return;
+            showApiTab('voice');
+            void runVoiceAction(saveVoicePageForm).then(saved => {
+                const status = field('pp-voice-status');
+                if (!saved) return status.scrollIntoView({ block: 'nearest' });
+                if (status.classList.contains('pp-error')) toastr?.warning?.(status.textContent);
+                leave();
+            });
+        },
+    });
+    return true;
 }
 
 function syncVoicePage(catalog) {
@@ -6984,19 +7091,33 @@ function syncVoicePage(catalog) {
 
 async function showVoiceKeyState() {
     const draft = voiceDraft;
-    const { id, url, connection } = readVoiceFormMeta();
+    const { id, connection } = draft.meta;
+    const url = voiceFormUrl();
     const input = field('pp-voice-api-key');
     const clear = field('pp-voice-key-clear');
+    const indicator = field('pp-voice-key-state');
+    const changed = Boolean((draft.saved.url && url !== draft.saved.url) || draft.addressEdit);
+    indicator.hidden = connection !== 'custom' || (draft.meta.family !== 'openai' && !changed);
+    draft.keyHint = url ? '正在检查本机密钥…' : '未填写地址';
+    updateVoiceKeyHint();
     clear.hidden = true;
     input.placeholder = draft.meta.family === 'openai' ? '无需鉴权时可留空' : '填写密钥，保存后本机记住';
     if (connection !== 'custom' || !url) return;
     const state = await localVoiceKeys().status(draft.account, id, url);
     if (voiceDraft !== draft || draft.meta.id !== id || draft.meta.connection !== connection
-        || field('pp-voice-api-url').value.trim() !== url) return;
+        || voiceFormUrl() !== url) return;
     clear.hidden = !['saved', 'session'].includes(state);
+    draft.keyHint = { saved: '本机已存密钥', empty: '本机未存密钥', session: '仅本次页面可用', unavailable: '本机存储不可用' }[state];
+    if (state === 'empty' && changed) draft.keyHint = '地址已更换 · 未沿用旧密钥';
+    else if (state === 'empty' && draft.saved.requiresKey) draft.keyHint = '此浏览器需重新填写密钥';
+    updateVoiceKeyHint();
     if (state === 'saved') input.placeholder = '本机已保存 · 留空沿用，输入新密钥替换';
     if (state === 'session') input.placeholder = '仅本次页面可用 · 留空沿用';
     if (state === 'unavailable') input.placeholder = '本机存储不可用，仅本次页面有效';
+}
+
+function updateVoiceKeyHint() {
+    field('pp-voice-key-state').textContent = field('pp-voice-api-key').value.trim() ? '已填写 · 待保存' : voiceDraft.keyHint;
 }
 
 async function saveVoiceKey(account, id, url, key) {
@@ -7007,7 +7128,6 @@ async function saveVoiceKey(account, id, url, key) {
 
 async function forgetVoiceKey() {
     cancelVoiceModels();
-    showVoiceModelsStatus();
     const draft = voiceDraft;
     const { id, url } = readVoiceFormMeta();
     if (draft.account !== getCurrentUserHandle()) return syncVoicePage();
@@ -7016,9 +7136,11 @@ async function forgetVoiceKey() {
     try {
         await localVoiceKeys().remove(draft.account, id, url);
         draft.entries.delete('custom/' + id);
-        if (voiceDraft !== draft || draft.meta.id !== id || field('pp-voice-api-url').value.trim() !== url) return;
+        if (voiceDraft !== draft || draft.meta.id !== id || voiceFormUrl() !== url) return;
         field('pp-voice-api-key').value = '';
         draft.meta.key = '';
+        setVoiceCheck('model');
+        setVoiceCheck('audio');
         showVoiceKeyState();
         showVoiceStatus('已忘记当前地址的密钥');
     } catch {
@@ -7040,11 +7162,13 @@ function syncVoiceSite(reset = false) {
     btn.dataset.url = china ? 'https://api.minimax.io' : BUILTIN_VOICE_PROVIDERS.minimax.url;
 }
 
-function showVoiceModelsStatus(message = '', error = false) {
-    const status = field('pp-voice-model-status');
-    status.textContent = message;
-    status.hidden = !message;
-    status.classList.toggle('pp-error', error);
+// Results belong to the current draft only. Model discovery alone cannot
+// verify synthesis, and saving a configuration never implies either succeeded.
+function setVoiceCheck(part, state = 'idle', message = '') {
+    const status = field('pp-voice-' + part + '-status');
+    status.textContent = message || (part === 'model' ? '模型接口未测试' : '语音未试听');
+    status.dataset.state = state;
+    voiceDraft.checks[part] = { state, message };
 }
 
 function cancelVoiceModels() {
@@ -7052,6 +7176,7 @@ function cancelVoiceModels() {
     if (!controller) return;
     voiceDraft.modelRequest = null;
     controller.abort();
+    if (voiceDraft.checks.model?.state === 'busy') setVoiceCheck('model');
     const button = field('pp-voice-refresh');
     button.disabled = false;
     button.removeAttribute('aria-busy');
@@ -7072,7 +7197,7 @@ async function refreshVoiceModels() {
     if (form.connection !== 'custom' || form.family !== 'openai' || draft.modelRequest) return;
     if (!form.url) {
         field('pp-voice-api-url').focus();
-        return showVoiceModelsStatus('请先填写 API 地址', true);
+        return setVoiceCheck('model', 'error', '请先填写 API 地址');
     }
     const button = field('pp-voice-refresh');
     const controller = new AbortController();
@@ -7080,24 +7205,24 @@ async function refreshVoiceModels() {
     const timeout = setTimeout(() => controller.abort(), 20000);
     const current = () => voiceDraft === draft && draft.modelRequest === controller
         && draft.account === getCurrentUserHandle() && draft.meta.id === form.id
-        && field('pp-voice-api-url').value.trim() === form.url && field('pp-voice-api-key').value.trim() === form.key;
+        && voiceFormUrl() === form.url && field('pp-voice-api-key').value.trim() === form.key;
     button.disabled = true;
     button.setAttribute('aria-busy', 'true');
     button.querySelector('i').classList.add('fa-spin');
     showVoiceStatus();
-    showVoiceModelsStatus('正在拉取模型…');
+    setVoiceCheck('model', 'busy', '正在测试连接…');
     try {
         const key = form.key || await localVoiceKeys().read(draft.account, form.id, form.url);
         if (!current()) return;
         controller.signal.throwIfAborted();
         const defaultVoices = new Map();
-        const models = await fetchVoiceModels(form.url, key, controller.signal, defaultVoices);
+        const models = await fetchVoiceModels(form.url, key, controller.signal, defaultVoices, form.requiresKey);
         if (!current()) return;
         draft.meta.defaultVoices = defaultVoices;
         fillVoiceModels(models, field('pp-voice-model').value.trim());
-        showVoiceModelsStatus(`已拉取 ${models.length} 个模型，请选择支持语音合成的模型。`);
+        setVoiceCheck('model', 'ok', `模型接口已连通 · 已拉取 ${models.length} 个`);
     } catch (error) {
-        if (current()) showVoiceModelsStatus(controller.signal.aborted ? '拉取超时，请稍后重试' : error.message, true);
+        if (current()) setVoiceCheck('model', 'error', controller.signal.aborted ? '模型列表请求超时，请稍后重试' : error.message);
     } finally {
         clearTimeout(timeout);
         if (voiceDraft === draft && draft.modelRequest === controller) cancelVoiceModels();
@@ -7108,16 +7233,25 @@ function renderVoiceForm(connection, provider, catalog) {
     cancelVoiceModels();
     stopVoice();
     showVoiceStatus();
-    showVoiceModelsStatus();
+    voiceDraft.checks = {};
     const device = connection === 'device';
     const custom = connection === 'custom';
-    const options = listVoiceProviderOptions();
-    const select = field('pp-voice-provider-select');
-    select.replaceChildren(...options.map(p => new Option(p.name, p.id)));
-    select.value = options.some(p => p.id === provider) ? provider : 'elevenlabs';
-    const meta = voiceDraft.entries.get(connection + '/' + select.value) || { ...getActiveVoiceProviderMeta(select.value), connection };
+    voiceDraft.saved = getActiveVoiceProviderMeta(provider);
+    voiceDraft.addressEdit = null;
+    voiceDraft.previewed = false;
+    const meta = voiceDraft.entries.get(connection + '/' + provider) || { ...voiceDraft.saved, connection };
     voiceDraft.meta = meta;
-    field('pp-voice-connection').value = connection;
+    // Provider choices remain visible even when the last saved mode is device speech.
+    for (const radio of field('pp-voice-provider-select').querySelectorAll('input')) {
+        radio.checked = radio.value === (device ? 'device' : meta.id);
+    }
+    const favorites = getSettings().voiceCustomProviders;
+    const picker = field('pp-voice-favorite-select');
+    const placeholder = new Option('使用收藏的语音连接…', '');
+    placeholder.disabled = true;
+    picker.replaceChildren(placeholder, ...favorites.map(p => new Option(p.name || p.id, p.id)));
+    picker.value = custom && !meta.builtin ? meta.id : '';
+    picker.hidden = !favorites.length;
     field('pp-voice-fields').hidden = !custom;
     field('pp-voice-custom').hidden = !custom;
     field('pp-voice-custom-delete').hidden = meta.builtin;
@@ -7135,6 +7269,12 @@ function renderVoiceForm(connection, provider, catalog) {
         field('pp-voice-switch-site').after(address);
     }
     field('pp-voice-refresh').hidden = !compatible;
+    field('pp-voice-checks').hidden = !compatible;
+    for (const part of ['model', 'audio']) {
+        const check = catalog?.checks?.[part];
+        if (!check || check.state === 'busy') setVoiceCheck(part);
+        else setVoiceCheck(part, check.state, check.message);
+    }
     field('pp-voice-url-hint').hidden = !compatible;
     field('pp-voice-api-url').placeholder = compatible ? 'https://example.com/v1' : '服务商的 API 地址';
     field('pp-voice-api-url').value = custom ? meta.url : '';
@@ -7148,35 +7288,34 @@ function renderVoiceForm(connection, provider, catalog) {
     fillVoiceModels(catalog?.models || meta.models, meta.model);
     field('pp-voice-help').textContent = device
         ? '使用设备自带的声音朗读，不调用语音 API。'
+        : compatible ? '测试连接只读取模型列表。点「试听」验证合成和播放，可能产生费用。手机和电脑需分别保存密钥。'
         : '保存后，本机浏览器会按酒馆账号和服务地址记住密钥。新合成和试听可能产生费用。角色音色请在「更多」中设置。';
     field('pp-voice-preview').hidden = device;
 }
 
 function bindVoicePageEvents(root) {
-    const switchVoice = () => {
+    const switchVoice = event => {
         const previous = readVoiceFormMeta();
-        voiceDraft.entries.set(previous.connection + '/' + previous.id, previous);
-        renderVoiceForm(field('pp-voice-connection').value, field('pp-voice-provider-select').value);
+        if (previous.connection === 'custom') voiceDraft.entries.set('custom/' + previous.id, previous);
+        const id = event.target.value;
+        if (id === 'device') renderVoiceForm('device', previous.id);
+        else renderVoiceForm('custom', id);
     };
-    field('pp-voice-api-url').addEventListener('input', () => {
-        field('pp-voice-api-key').value = '';
-        if (voiceDraft.meta.family === 'openai') {
-            voiceDraft.meta.defaultVoices = null;
-            voiceDraft.meta.defaultVoice = '';
-            field('pp-voice-prompt-family').value = '';
-            fillVoiceModels([], '');
-        }
-        syncVoiceSite();
-        showVoiceKeyState();
-    });
+    field('pp-voice-api-url').addEventListener('input', editVoiceAddress);
+    field('pp-voice-api-url').addEventListener('blur', commitVoiceAddress);
     field('pp-voice-switch-site').addEventListener('click', event => {
         const url = field('pp-voice-api-url');
         url.value = event.currentTarget.dataset.url;
         url.dispatchEvent(new Event('input', { bubbles: true }));
+        commitVoiceAddress();
         showVoiceStatus('已切换站点，只会使用该站点的密钥');
     });
     field('pp-voice-provider-select').addEventListener('change', switchVoice);
-    field('pp-voice-connection').addEventListener('change', switchVoice);
+    field('pp-voice-favorite-select').addEventListener('change', switchVoice);
+    field('pp-voice-api-key').addEventListener('input', () => {
+        commitVoiceAddress();
+        updateVoiceKeyHint();
+    });
     field('pp-voice-refresh').addEventListener('click', refreshVoiceModels);
     bindModelPicker(root, 'pp-voice-model');
     root.querySelector('[data-api-panel="voice"]').addEventListener('input', event => {
@@ -7184,9 +7323,13 @@ function bindVoicePageEvents(root) {
         // the user has already selected the new prompt.
         if (voiceDraft.meta.family === 'openai' && event.target.matches('#pp-voice-model, #pp-voice-model-select')
             && event.target.value !== '__manual__') field('pp-voice-prompt-family').value = '';
-        if (event.target.matches('#pp-voice-api-url, #pp-voice-api-key, #pp-voice-custom-family, #pp-voice-model, #pp-voice-model-select')) {
+        if (event.target.matches('#pp-voice-api-url, #pp-voice-api-key, #pp-voice-custom-family')) {
             cancelVoiceModels();
-            showVoiceModelsStatus();
+            setVoiceCheck('model');
+            setVoiceCheck('audio');
+        } else if (event.target.matches('#pp-voice-model, #pp-voice-model-select, #pp-voice-prompt-family')) {
+            cancelVoiceModels();
+            setVoiceCheck('audio');
         }
         stopVoice();
         showVoiceStatus();
@@ -7198,6 +7341,7 @@ function bindVoicePageEvents(root) {
             showVoiceStatus();
             return;
         }
+        voiceDraft.previewed = true;
         playCloudVoice({ text: '你好，听得到我的声音吗？' }, readVoiceFormMeta(), event.currentTarget);
     });
     field('pp-voice-cache-clear').addEventListener('click', async event => {
@@ -7218,22 +7362,32 @@ function bindVoicePageEvents(root) {
         ['pp-voice-save', saveVoicePageForm], ['pp-voice-key-clear', forgetVoiceKey],
         ['pp-voice-custom-save', saveCurrentVoiceAsCustomProvider], ['pp-voice-custom-delete', deleteActiveCustomVoiceProvider],
     ]) {
-        field(button).addEventListener('click', async () => {
-            if (voiceDraft?.account !== getCurrentUserHandle()) return syncVoicePage();
-            const panel = root.querySelector('[data-api-panel="voice"]');
-            if (panel.inert) return;
-            panel.inert = true;
-            try { await action(); }
-            catch (error) { showVoiceStatus(error.message || '保存语音设置失败', true); }
-            finally { panel.inert = false; }
-        });
+        field(button).addEventListener('click', () => runVoiceAction(action));
     }
 }
 
+async function runVoiceAction(action) {
+    if (voiceDraft?.account !== getCurrentUserHandle()) return syncVoicePage();
+    const panel = document.querySelector('#pocket-phone-root [data-api-panel="voice"]');
+    if (panel.inert) return;
+    panel.inert = true;
+    try { return await action(); }
+    catch (error) { showVoiceStatus(error.message || '保存语音设置失败', true); }
+    finally { panel.inert = false; }
+}
+
+function confirmVoiceKeyState(state, family, requiresKey) {
+    if (state === 'unavailable') throw new Error('无法检查本机密钥，请检查浏览器存储权限或重新填写密钥');
+    if (state !== 'empty' || family !== 'openai' || requiresKey === false) return true;
+    if (window.confirm('此浏览器没有当前地址的语音密钥。仅当服务支持免密访问时，才可留空。确定按免密连接保存吗？')) return true;
+    showVoiceStatus('尚未保存，请填写此地址的 API Key', true);
+    return false;
+}
+
 // Persist only the selected model's suggested voice, never the whole catalog.
-function voiceProviderConfig(form, family) {
+function voiceProviderConfig(form, family, state) {
     const { url, model, promptFamily, defaultVoice } = form;
-    return family === 'openai' ? { url, model, promptFamily, defaultVoice } : { url, model };
+    return family === 'openai' ? { url, model, promptFamily, defaultVoice, requiresKey: state !== 'empty' } : { url, model };
 }
 
 async function saveVoicePageForm() {
@@ -7246,8 +7400,9 @@ async function saveVoicePageForm() {
         if (!url || !model) return showVoiceStatus('请填好地址和模型', true);
         if (form.family === 'openai') voiceApiBase(url);
         state = await saveVoiceKey(draft.account, id, url, key);
-        if (draft.account !== getCurrentUserHandle()) return;
-        const config = voiceProviderConfig(form, form.family);
+        if (voiceDraft !== draft || draft.account !== getCurrentUserHandle()) return;
+        if (!confirmVoiceKeyState(state, form.family, form.requiresKey)) return;
+        const config = voiceProviderConfig(form, form.family, state);
         if (form.builtin) s.voiceProviderConfigs[id] = config;
         else Object.assign(s.voiceCustomProviders.find(p => p.id === id), config, { family: form.family });
     }
@@ -7256,12 +7411,13 @@ async function saveVoicePageForm() {
     syncPhonePresetEntries({ render: true });
     persistSettingsNow();
     if (voiceDraft !== draft) return;
-    syncVoicePage(form.family === 'openai' ? form : undefined);
-    if (state === 'session' || state === 'unavailable') {
-        return showVoiceStatus('设置已保存，密钥未写入本机。刷新后将恢复上次保存的状态。', true);
-    }
-    showVoiceStatus(state === 'empty' && form.family !== 'openai' ? '已保存地址和模型，合成新语音前请填写密钥并保存'
-        : state === 'saved' ? '语音设置已保存，密钥已保存在本机' : '语音设置已保存');
+    syncVoicePage(form.family === 'openai' ? { ...form, checks: draft.checks } : undefined);
+    showVoiceStatus(state === 'session' ? '设置已保存，密钥仅本次页面可用。刷新后将恢复上次保存的状态。'
+        : state === 'empty' && form.family === 'openai' ? '已按免密连接保存语音设置'
+        : state === 'empty' ? '已保存地址和模型，合成新语音前请填写密钥并保存'
+        : state === 'saved' ? '语音设置已保存，密钥已保存在本机' : '语音设置已保存',
+        state === 'session' || (state === 'empty' && form.family !== 'openai'));
+    return true;
 }
 
 async function saveCurrentVoiceAsCustomProvider() {
@@ -7276,12 +7432,13 @@ async function saveCurrentVoiceAsCustomProvider() {
     const existing = s.voiceCustomProviders.find(p => p.name === name);
     if (existing && !window.confirm('覆盖同名语音收藏？')) return;
     const id = existing?.id || newLocalId('voice');
-    const data = { id, name, ...voiceProviderConfig(form, family), family, updatedAt: Date.now() };
     // A new favorite may copy a saved key only from this exact address.
     let input = key;
     if (!input && !existing) input = await localVoiceKeys().read(draft.account, source, url);
     const state = await saveVoiceKey(draft.account, id, url, input);
-    if (draft.account !== getCurrentUserHandle()) return;
+    if (voiceDraft !== draft || draft.account !== getCurrentUserHandle()) return;
+    if (!confirmVoiceKeyState(state, family, existing?.url === url ? existing.requiresKey : undefined)) return;
+    const data = { id, name, ...voiceProviderConfig(form, family, state), family, updatedAt: Date.now() };
     if (existing) Object.assign(existing, data);
     else s.voiceCustomProviders.push(data);
     if (id === s.activeVoiceProviderId) syncPhonePresetEntries({ render: true });
@@ -9289,10 +9446,7 @@ const field = id => document.getElementById(id);
 
 function showApiTab(tab) {
     stopVoice();
-    if (tab !== 'voice' && voiceDraft?.modelRequest) {
-        cancelVoiceModels();
-        showVoiceModelsStatus();
-    }
+    if (tab !== 'voice' && voiceDraft?.modelRequest) cancelVoiceModels();
     const panel = document.querySelector('#pocket-phone-root [data-view="api"]');
     for (const btn of panel.querySelectorAll('[data-api-tab]')) {
         btn.setAttribute('aria-pressed', String(btn.dataset.apiTab === tab));

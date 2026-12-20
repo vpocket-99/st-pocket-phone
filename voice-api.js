@@ -110,8 +110,11 @@ export function voiceApiBase(url) {
     return base !== address || base.endsWith('/v1') ? base : base + '/v1';
 }
 
-function voiceToken(value) {
+function voiceToken(value, requiresKey) {
     const key = String(value || '').trim().replace(/^Bearer\s+/i, '').trim();
+    if (!key && requiresKey === true) {
+        throw new Error('此浏览器没有这条连接的语音密钥，请在「API 设置 → 语音」重新填写 API Key 并保存');
+    }
     if (/[^\x21-\x7e]/.test(key)) throw new Error('语音密钥里有空格、换行或其他异常字符，请重新粘贴纯密钥');
     return key;
 }
@@ -123,14 +126,22 @@ export function compatibleVoice(model, suggested) {
     return voiceDefaults.openai.id;
 }
 
-export async function fetchVoiceModels(url, key, signal, defaultVoices) {
+// A browser may hide an HTTP error if the gateway omits CORS headers on
+// rejected requests. Only report the credential state we actually observed.
+function unreadableVoiceResponse(action, hasKey) {
+    if (globalThis.navigator?.onLine === false) return new Error('设备已离线，请联网后重试');
+    if (!hasKey) return new Error('浏览器未能读取' + action + '结果。本次请求未带密钥，请在此设备填写语音 API Key。免密服务请检查地址、网络和跨域设置。');
+    return new Error('浏览器未能读取' + action + '结果。请求已带密钥，请检查地址、密钥权限、网络和跨域设置。');
+}
+
+export async function fetchVoiceModels(url, key, signal, defaultVoices, requiresKey) {
     const base = voiceApiBase(url);
     // OpenRouter's unfiltered catalog omits speech synthesis models.
     const endpoint = new URL(base + '/models');
     if (endpoint.hostname === 'openrouter.ai' || /\/openrouter\//i.test(endpoint.pathname)) {
         endpoint.searchParams.set('output_modalities', 'speech');
     }
-    const token = voiceToken(key);
+    const token = voiceToken(key, requiresKey);
     const headers = { Accept: 'application/json' };
     if (token) headers.Authorization = 'Bearer ' + token;
     let res;
@@ -141,10 +152,14 @@ export async function fetchVoiceModels(url, key, signal, defaultVoices) {
         });
     } catch {
         if (signal?.aborted) throw signal.reason;
-        throw new Error('无法连接模型列表，请检查地址、网络和跨域权限');
+        throw unreadableVoiceResponse('模型列表', Boolean(token));
     }
-    if (res.status === 401 || res.status === 403) throw new Error('无法访问模型列表，请检查语音密钥和权限');
-    if (!res.ok) throw new Error(`拉取失败（HTTP ${res.status}），可手动填写模型 ID`);
+    if (res.status === 401 || res.status === 403) {
+        const hint = token ? '请检查密钥和访问权限' : '本次未带密钥，请在此设备填写 API Key 并检查权限';
+        throw new Error(`模型列表鉴权失败（HTTP ${res.status}），${hint}`);
+    }
+    if (res.status === 404 || res.status === 405) throw new Error(`模型列表不可用（HTTP ${res.status}），请核对地址或手动填写模型 ID 后试听`);
+    if (!res.ok) throw new Error(`模型列表请求失败（HTTP ${res.status}），请稍后重试或手动填写模型 ID`);
     const data = await res.json().catch(() => null);
     const list = Array.isArray(data) ? data : data?.data ?? data?.models;
     const ids = new Set();
@@ -158,14 +173,14 @@ export async function fetchVoiceModels(url, key, signal, defaultVoices) {
             defaultVoices?.set(id, first.trim());
         }
     }
-    if (!ids.size) throw new Error('未获取到模型，可选择「手动填写」输入模型 ID');
+    if (!ids.size) throw new Error('接口已响应，但没有可读的模型列表。请核对地址或手动填写模型 ID 后试听');
     // Keep unknown IDs selectable. Many gateways list chat and voice together.
     const speech = id => /tts|speech|voice|audio|语音/i.test(id);
     return [...ids].sort((a, b) => Number(speech(b)) - Number(speech(a)));
 }
 
 function directRequest({ family, url, key, ...request }) {
-    key = voiceToken(key);
+    key = voiceToken(key, request.requiresKey);
     if (!key && family !== 'openai') throw new Error('本机没有这段语音，请在「API 设置 → 语音」填写自己的 API Key');
     const { model, text, voiceId, emotion } = request;
     const headers = { 'Content-Type': 'application/json' };
@@ -193,17 +208,19 @@ function audioError(status, code) {
     if (code === 'unknown_voice') return '此账号无法使用该音色，请检查 Voice ID 或留空试用默认音色';
     if (code === 'invalid_voice_request') return '请检查模型和 Voice ID';
     if (code === 'permission') return '当前账号没有访问这个语音资源的权限';
-    if (status === 401) return '语音服务鉴权失败，请检查所选连接';
-    if (status === 429) return '语音请求过于频繁，请稍后再试';
+    if (status === 401 || status === 403) return `语音合成鉴权失败（HTTP ${status}），请检查本机密钥和模型权限`;
+    if (status === 404) return '语音合成请求返回 HTTP 404，请核对接口地址、模型和音色';
+    if (status === 429) return '语音请求过于频繁（HTTP 429），请稍后再试';
     return '语音请求失败（' + status + '），请检查模型和音色';
 }
 
-async function voiceConnectionError(url, signal) {
+async function voiceConnectionError(url, signal, compatibleKey) {
     if (signal?.aborted) {
         if (signal.reason?.name === 'TimeoutError') return new Error('语音合成超时，未自动重试。请稍后再播放');
         return signal.reason || new DOMException('Cancelled', 'AbortError');
     }
     if (globalThis.navigator?.onLine === false) return new Error('设备已离线，联网后才能合成新语音');
+    if (compatibleKey !== undefined) return unreadableVoiceResponse('语音合成', compatibleKey);
     // Probe only the selected official host, without any headers, credentials
     // or speech. Even a 404 on HEAD proves that this browser reached the host.
     const site = {
@@ -228,7 +245,7 @@ async function voiceConnectionError(url, signal) {
 
 export async function fetchVoiceAudio(options, text, emotion, signal) {
     const { family, model, connection } = options;
-    if (connection !== 'custom') throw new Error('请先配置自定义语音连接和 API Key');
+    if (connection !== 'custom') throw new Error('请先在「API 设置 → 语音」选择服务商，按需填写 API Key 并保存');
     if (!Object.hasOwn(voiceDefaults, family)) throw new Error('请选择支持的语音接口格式');
     if (!model) throw new Error('请选择语音模型');
     const voiceId = options.voiceId || (family === 'openai' ? compatibleVoice(model, options.defaultVoice) : voiceDefaults[family].id);
@@ -240,7 +257,7 @@ export async function fetchVoiceAudio(options, text, emotion, signal) {
             credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
         });
     } catch {
-        throw await voiceConnectionError(url, signal);
+        throw await voiceConnectionError(url, signal, family === 'openai' ? Boolean(headers.Authorization) : undefined);
     }
     if (family === 'minimax') {
         // MiniMax reports business errors in the JSON body even on HTTP 200.

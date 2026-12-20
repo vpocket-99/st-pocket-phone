@@ -276,6 +276,50 @@ test('voice list failures leave a manual fallback without exposing provider erro
     assert.equal(spy.mock.callCount(),5);
 });
 
+test('blocked custom voice responses distinguish a missing local key without assuming an HTTP status',async t=>{
+    const mock=t.mock.method(globalThis,'fetch',async()=>{throw new TypeError('private detail')});
+    const url='https://example.org/api/v1';
+    for (const key of ['', 'test-credential']) {
+        const validate=error=>{
+            assert.match(error.message,key ? /请求已带密钥/ : /请求未带密钥/);
+            assert.doesNotMatch(error.message,/private detail|test-credential|test-speech|401|403/);
+            return true;
+        };
+        await assert.rejects(api.fetchVoiceModels(url,key),validate);
+        await assert.rejects(api.fetchVoiceAudio({url,key,family:'openai',connection:'custom',model:'tts-demo'},'test-speech'),validate);
+    }
+    assert.deepEqual(mock.mock.calls.map(c=>c.arguments[1].method),['GET','POST','GET','POST']);
+});
+
+test('a successful model check does not synthesize or imply speech permissions',async t=>{
+    const url='https://example.org/api/v1';
+    const mock=t.mock.method(globalThis,'fetch',async(_,request)=> request.method==='GET'
+        ? Response.json({data:[{id:'tts-demo'}]}) : Response.json({error:'secret detail'},{status:403}));
+    assert.deepEqual(await api.fetchVoiceModels(url,'test-credential'),['tts-demo']);
+    assert.equal(mock.mock.callCount(),1);
+    assert.equal(mock.mock.calls[0].arguments[1].body,undefined);
+    await assert.rejects(api.fetchVoiceAudio({url,key:'test-credential',family:'openai',connection:'custom',model:'tts-demo'},'example'),error=>{
+        assert.match(error.message,/合成.*403/);
+        assert.doesNotMatch(error.message,/secret detail|test-credential/);
+        return true;
+    });
+    assert.equal(mock.mock.callCount(),2);
+});
+
+test('model test separates authorization, missing list endpoints, and a cancelled request',async t=>{
+    const url='https://example.org/api/v1';
+    const statuses=[401,403,404,405];
+    t.mock.method(globalThis,'fetch',async(_,request)=>{
+        request.signal?.throwIfAborted();
+        return Response.json({message:'secret detail'},{status:statuses.shift()});
+    });
+    await assert.rejects(api.fetchVoiceModels(url,''),/401.*未带密钥/);
+    await assert.rejects(api.fetchVoiceModels(url,'sample'),/403.*权限/);
+    await assert.rejects(api.fetchVoiceModels(url,''),/404.*手动/);
+    await assert.rejects(api.fetchVoiceModels(url,''),/405.*手动/);
+    await assert.rejects(api.fetchVoiceModels(url,'',AbortSignal.abort()),{name:'AbortError'});
+});
+
 test('compatible speech sends just the selected model, original speech and provider voice', async t => {
     const requests=[];
     t.mock.method(globalThis,'fetch',async (url,init)=>{
@@ -340,4 +384,90 @@ test('choosing a compatible prompt changes cues without changing the speech API 
         ['Hello','george'],['[softly]Hello','george'],['Hello(chuckle)','English_expressive_narrator'],
         ['Hello(chuckle)','suggested'],['Hello(chuckle)','character'],
     ]);
+});
+
+function voiceFormFixture(url = '') {
+    const src = readFileSync(new URL('../index.js', import.meta.url), 'utf8');
+    const fields = {};
+    const field = id => fields[id] ??= {value: ''};
+    const saved = {id:'openai', family:'openai', builtin:true, url, model:'speech', models:['speech'],
+        defaultVoice:'speaker', promptFamily:'minimax', requiresKey: url ? true : undefined};
+    const draft = {saved, meta:{...saved, connection:'custom'}};
+    field('pp-voice-api-url').value = url;
+    field('pp-voice-model').value = saved.model;
+    field('pp-voice-prompt-family').value = saved.promptFamily;
+    const config = {activeVoiceProviderId:saved.id, voiceConnection:'custom'};
+    const deps = {voiceApiBase:api.voiceApiBase, field, voiceDraft:draft, getSettings:()=>config,
+        showVoiceKeyState(){}, syncVoiceSite(){},
+        fillVoiceModels(models, selected) {
+            draft.meta.models=models;
+            field('pp-voice-model').value=selected;
+        }};
+    const ui = new Function(...Object.keys(deps),
+        src.slice(src.indexOf('function sameVoiceAddress('),src.indexOf('function promptToSaveVoice(')) +
+        'return {editVoiceAddress,readVoiceFormMeta,voiceNeedsSaving};')(...Object.values(deps));
+    return {
+        key:field('pp-voice-api-key'),
+        input(value, data=value) {
+            field('pp-voice-api-url').value=value;
+            ui.editVoiceAddress({data});
+        },
+        read:ui.readVoiceFormMeta,
+        pending:()=>ui.voiceNeedsSaving(ui.readVoiceFormMeta()),
+    };
+}
+
+test('a key entered first survives typing the first address and editing an equivalent endpoint',()=>{
+    const ui=voiceFormFixture();
+    ui.key.value='draft';
+    let url='';
+    for(const char of 'https://example.org/relay/v1') ui.input(url+=char,char);
+    assert.equal(ui.read().key,'draft');
+    assert.ok(ui.pending());
+    for(const char of '/audio/speech') ui.input(url+=char,char);
+    const form=ui.read();
+    assert.equal(form.key,'draft');
+    assert.equal(form.model,'speech');
+    assert.equal(form.defaultVoice,'speaker');
+    assert.equal(form.promptFamily,'minimax');
+});
+
+test('a second paste into the same field cannot forward a pending key to a different host or path',()=>{
+    for (const destination of ['https://b.example.org/v1','https://a.example.org/other/v1']) {
+        const ui=voiceFormFixture();
+        ui.key.value='draft';
+        ui.input('https://a.example.org/v1');
+        assert.equal(ui.key.value,'draft');
+        ui.input(destination);
+        const form=ui.read();
+        assert.equal(form.key,'');
+        assert.equal(form.model,'');
+        assert.equal(form.promptFamily,'');
+        assert.equal(form.defaultVoice,'');
+    }
+});
+
+test('existing endpoint aliases use the saved key slot and do not create a spurious unsaved draft',()=>{
+    const saved='https://example.org/relay/v1/audio/speech';
+    const ui=voiceFormFixture(saved);
+    for(const endpoint of ['/v1/','/v1/models','/v1/chat/completions','']) {
+        ui.input('https://example.org/relay'+endpoint);
+        assert.equal(ui.read().url,saved);
+        assert.equal(ui.read().requiresKey,true);
+        assert.equal(ui.pending(),false);
+    }
+    ui.input('https://example.org/unrelated/v1');
+    assert.equal(ui.read().requiresKey,undefined);
+    assert.ok(ui.pending());
+});
+
+test('a missing local credential blocks model discovery and synthesis before sending anything',async t=>{
+    const fetch=t.mock.method(globalThis,'fetch',async()=>Response.json({data:['tts-demo']}));
+    const url='https://example.org/v1';
+    const options={family:'openai',connection:'custom',model:'tts-demo',url,requiresKey:true};
+    await assert.rejects(api.fetchVoiceModels(url,'',undefined,undefined,true),/此浏览器.*API Key/);
+    await assert.rejects(api.fetchVoiceAudio(options,'hello'),/此浏览器.*API Key/);
+    assert.equal(fetch.mock.callCount(),0);
+    assert.deepEqual(await api.fetchVoiceModels(url,'',undefined,undefined,false),['tts-demo']);
+    assert.equal(fetch.mock.calls[0].arguments[1].headers.Authorization,undefined);
 });
