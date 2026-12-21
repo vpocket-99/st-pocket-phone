@@ -61,7 +61,7 @@ export function createVoiceKeyStore(storage = browserStorage(), webCrypto = glob
     const temporary = new Map();
     function identity(account, provider, url) {
         if (!account || !provider) throw new Error('请先登录酒馆');
-        return [account, provider, String(url || '').trim().replace(/\/+$/, '')];
+        return [account, provider === 'customEleven' ? 'elevenlabs' : provider, String(url || '').trim().replace(/\/+$/, '')];
     }
     function params(id, iv) {
         return { name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(JSON.stringify(id)) };
