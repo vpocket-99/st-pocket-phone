@@ -82,7 +82,7 @@ async function install() {
         source = cloned;
         collect(source, target, plan);
     }
-    const upstream = git(source, 'remote', 'get-url', 'origin');
+    const upstream = git(source, 'config', '--local', '--get', 'remote.origin.url');
     if (![repository, repository + '.git', 'git@github.com:vpocket-99/st-pocket-phone.git'].includes(upstream)) {
         throw Error('当前小手机的 Git 来源与原发布仓库不符。');
     }
