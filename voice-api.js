@@ -145,7 +145,10 @@ export async function voicePluginOrigin(signal) {
         res = await fetch(speechPlugin + '/status', {
             signal, redirect: 'error', credentials: 'same-origin', cache: 'no-store',
         });
-    } catch { throw new Error(pluginMissing); }
+    } catch { throw new Error('没有收到当前酒馆的转发状态响应，请检查酒馆连接'); }
+    if (res.status === 404) throw new Error('当前酒馆没有注册语音转发接口（HTTP 404）');
+    if (res.status === 401 || res.status === 403) throw new Error('当前酒馆拒绝读取转发状态（HTTP ' + res.status + '）');
+    if (res.status === 503) throw new Error('当前酒馆的转发模块尚未就绪（HTTP 503）');
     const data = res.ok && await res.json().catch(() => null);
     if (data?.version !== 1 || !/^https:\/\//.test(data.origin) || new URL(data.origin).origin !== data.origin) {
         throw new Error(pluginMissing);

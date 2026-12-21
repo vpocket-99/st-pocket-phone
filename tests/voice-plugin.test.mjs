@@ -107,3 +107,11 @@ test('direct ElevenLabs voice connection test sends only the native key and neve
     assert.deepEqual(opts.headers,{'xi-api-key':'mock-key'});
     assert.equal(request.mock.callCount(),1);
 });
+
+test('relay discovery distinguishes a missing route, denied status and unavailable release', async t => {
+    for (const status of [404, 401, 403, 503]) {
+        const mock = t.mock.method(globalThis, 'fetch', async () => new Response('', { status }));
+        await assert.rejects(voicePluginOrigin(), new RegExp('HTTP ' + status));
+        mock.mock.restore();
+    }
+});

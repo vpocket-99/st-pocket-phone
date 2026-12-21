@@ -1495,6 +1495,7 @@ function ensureUi() {
                                                 <p class="pp-help" id="pp-voice-url-hint" hidden>支持 OpenAI 兼容的语音合成接口，可填基础地址或完整的 /audio/speech 地址。</p>
                                                 <p class="pp-help" id="pp-voice-relay-note" hidden>已选择酒馆转发。语音密钥和合成台词会经过当前酒馆服务器。</p>
                                             </div>
+                                            <p class="pp-help" id="pp-voice-relay-info" hidden></p>
                                             <p class="pp-help">已合成的语音保存在本机浏览器，最多 64 MB。清空后再播放需要重新合成。</p>
                                             <button type="button" class="pp-secondary-btn" id="pp-voice-cache-clear">清空语音缓存</button>
                                             <button type="button" class="pp-secondary-btn" id="pp-voice-key-clear" hidden>忘记当前地址的密钥</button>
@@ -7442,7 +7443,12 @@ function syncVoicePage(catalog) {
             draft.relayOrigin = origin;
             syncVoiceSite();
         }
-    }).catch(() => {});
+    }).catch(error => {
+        if (draft === voiceDraft) {
+            draft.relayFailure = error.message;
+            syncVoiceSite();
+        }
+    });
 }
 
 async function showVoiceKeyState() {
@@ -7509,6 +7515,9 @@ function syncVoiceSite(reset = false) {
     const { family, viaTavern } = voiceDraft.meta;
     const relay = field('pp-voice-relay');
     relay.hidden = !viaTavern && (!voiceDraft.relayOrigin || voiceDraft.meta.id === 'elevenlabs' || !['openai','elevenlabs'].includes(family));
+    const info = field('pp-voice-relay-info');
+    info.hidden = voiceDraft.meta.id === 'elevenlabs' || !['openai','elevenlabs'].includes(family) || !voiceDraft.relayFailure;
+    info.textContent = voiceDraft.relayFailure || '';
     relay.textContent = viaTavern ? '切回浏览器直连' : '通过酒馆转发';
     relay.setAttribute('aria-pressed', String(!!viaTavern));
     field('pp-voice-relay-note').hidden = !viaTavern;
