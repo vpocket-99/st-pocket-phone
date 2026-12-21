@@ -94,7 +94,7 @@ test('the plugin does not retry speech, disclose upstream messages or fall back 
     assert.equal(request.mock.callCount(),1);
     browser.mock.restore();
     const missing=t.mock.method(globalThis,'fetch',async()=>new Response('not installed',{status:404}));
-    await assert.rejects(fetchVoiceAudio(native,'hello'),/安装/);
+    await assert.rejects(fetchVoiceAudio(native,'hello'),/当前酒馆未提供/);
     assert.equal(missing.mock.callCount(),1);
 });
 

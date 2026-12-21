@@ -12,7 +12,7 @@ https://github.com/vpocket-99/st-pocket-phone
 
 或 symlink 到 `SillyTavern/public/scripts/extensions/third-party/st-pocket-phone/`。
 
-## 更新到 0.9.19
+## 更新到 0.9.21
 
 更新小手机后刷新酒馆。手动安装请合并整个扩展文件夹，包括 `预设` 文件夹。无需重新导入个人预设。请使用酒馆的「聊天补全」模式。
 
@@ -157,14 +157,17 @@ https://github.com/vpocket-99/st-pocket-phone
 
 MiniMax 和 ElevenLabs 分别保留官方地址和内置模型列表。选择服务商，填写自己的 API Key，选好模型再保存。设备朗读无需密钥。默认由浏览器直接请求服务商，需要服务端支持跨域访问。试听采用默认音色。
 
-**ElevenLabs 原生连接**　使用原生 Voice ID 时选「ElevenLabs」。点「测试音色连接」会查询一页音色，无需读取模型列表的权限。可先用 `eleven_multilingual_v2` 试听。保存后，在聊天「＋ → 音色 ID → ElevenLabs」填入角色的 Voice ID 并试听。音色查询成功仅说明接口可读，实际合成还需要音色和模型权限。
+**ElevenLabs 原生连接**　官网用户选「ElevenLabs」，地址固定为 https://api.elevenlabs.io。使用中转的原生 Voice ID 时选「自定义 URL → ElevenLabs 原生中转」，填写中转提供的地址。点「测试音色连接」会查询一页音色，无需读取模型列表的权限。可先用 `eleven_multilingual_v2` 试听。保存后，在聊天「＋ → 音色 ID → ElevenLabs」填入角色的 Voice ID 并试听。音色查询成功仅说明接口可读，实际合成还需要音色和模型权限。
 
 **可选的酒馆语音转发**　如果中转拒绝浏览器跨域预检，可让自己信任的酒馆服务器转发。仅支持提供 `/elevenlabs` 原生接口或 `/openrouter/api/v1` 兼容接口的中转。语音密钥及台词会经过酒馆服务器。插件不保存密钥，不跟随重定向，不自动重试。
 
-1. 在实际运行酒馆的主机上，将扩展目录的 `server/pocket-phone-speech.mjs` 复制到酒馆根目录的 `plugins/`。在该目录新建 `pocket-phone-speech.json`，写入 `{"origin":"https://gateway.example.org"}`，把示例域名换成中转域名。仅填 HTTPS 来源，不带末尾斜杠、接口路径或密钥。
-2. 检查 `plugins/` 内的其他插件是否可信。在酒馆根目录的 `config.yaml` 将 `enableServerPlugins` 设为 `true`，重启酒馆。此开关作用于所有服务端插件。无需启用通用 CORS 代理。
-3. 通过 HTTPS 或本机回环地址打开酒馆并刷新。到「API 设置 → 语音」，原生音色选「ElevenLabs」，OpenRouter 选「自定义 URL」。点「通过酒馆转发」，核对弹窗中的地址再确认。切换服务地址后重新填写对应密钥。测试并试听后点「保存语音设置」。
-4. 转发选择只在当前浏览器、账号和连接地址生效。其他浏览器需要单独开启。要停用，点「切回浏览器直连」并保存。若无法管理服务器，请联系管理员开放相应的浏览器跨域预检。
+1. 第一次需要转发时，由酒馆主人在小手机的 Git 扩展目录运行 `node installer/install.cjs`，重启酒馆一次。也可以把本仓库的 `installer/install.cjs` 下载到酒馆根目录，运行 `node install.cjs`，它会从本页的原仓库链接安装小手机并启用转发。已有 ZIP 安装会补上 Git 更新信息，已有角色设置和导出的 JSON 会保留。自定义安装位置可把酒馆根目录与实际使用的配置文件路径作为第一和第二个参数传入。
+2. 初次启用会打开酒馆的服务端插件开关。有其他服务端插件时会列出它们供主人确认。转发只连接本机配置的一个 HTTPS 来源，默认是 `https://api.aiproxy.7verse.ai`。已有来源配置继续生效。
+3. 通过 HTTPS 或本机回环地址打开酒馆。在「API 设置 → 语音 → 自定义 URL」选择接口格式，点「通过酒馆转发」，核对目的地址后确认并保存。每位用户填写自己的密钥。
+4. 以后在酒馆的扩展管理里点小手机的「更新扩展」，按酒馆提示刷新页面。语音转发在下次请求时验证并加载随仓库发布的新版本。正在合成的请求继续使用原版本。若更新文件暂不完整，酒馆可继续使用上次已验证的版本。多账号酒馆跟随首次设置时指定的那一份 Git 扩展。
+5. 支持浏览器跨域访问的服务也可直接连接。若中转不允许浏览器预检，可请中转维护者允许酒馆网页来源、请求方法和所需请求头。
+
+开发者发布转发改动时，用 `node scripts/sign-speech.mjs` 签署新版，将实现与 `server/speech-signature.json` 一起提交。私钥由发布者保管。本机的首次授权模块固定信任发布公钥，更换信任根需要酒馆主人重新授权。
 
 **自定义 URL**　点「自定义 URL」，填写 OpenAI 兼容的语音服务地址和密钥。首次设置可先填密钥再填地址。服务无需鉴权时可以留空密钥，保存时确认免密访问。支持 HTTPS 和本机 localhost、127.0.0.1 的 HTTP 地址。
 

@@ -131,11 +131,11 @@ export function compatibleVoice(model, suggested) {
 function unreadableVoiceResponse(action, hasKey) {
     if (globalThis.navigator?.onLine === false) return new Error('设备已离线，请联网后重试');
     if (!hasKey) return new Error('浏览器未能读取' + action + '结果。本次请求未带密钥，请在此设备填写语音 API Key。免密服务请检查地址、网络和跨域设置。');
-    return new Error('浏览器未能读取' + action + '结果。已填写密钥，跨域预检失败时正式请求可能未发出。请检查地址和网络，或使用酒馆语音插件转发。');
+    return new Error('浏览器未能读取' + action + '结果。已填写密钥，跨域预检失败时正式请求可能未发出。请核对网络和服务端是否允许此酒馆来源跨域访问。');
 }
 
 const speechPlugin = '/api/plugins/pocket-phone-speech';
-const pluginMissing = '未连接到酒馆语音插件，请在运行酒馆的服务器安装并启用插件后重启酒馆';
+const pluginMissing = '当前酒馆未提供可用的语音转发。可切回浏览器直连支持跨域的语音地址';
 
 // Discover the administrator's single configured host without transmitting
 // the voice key. Only an explicit user action switches the request path.
@@ -175,6 +175,10 @@ async function viaVoicePlugin(url, token, body, signal, headers) {
     return response;
 }
 
+function elevenAuth(base, key) {
+    return base.endsWith('/elevenlabs') ? { Authorization: 'Bearer ' + key } : { 'xi-api-key': key };
+}
+
 export async function checkElevenVoices(url, key, signal, relayHeaders) {
     const token = voiceToken(key, true);
     const endpoint = voiceAddress(url).replace(/\/v[12]$/, '') + '/v2/voices?page_size=10';
@@ -183,12 +187,12 @@ export async function checkElevenVoices(url, key, signal, relayHeaders) {
     else {
         try {
             res = await fetch(endpoint, {
-                headers: { 'xi-api-key': token }, signal, credentials: 'omit', redirect: 'error',
+                headers: elevenAuth(voiceAddress(url).replace(/\/v[12]$/, ''), token), signal, credentials: 'omit', redirect: 'error',
                 cache: 'no-store', referrerPolicy: 'no-referrer',
             });
         } catch {
             if (signal?.aborted) throw signal.reason;
-            throw new Error('浏览器无法读取音色列表，请检查地址、网络和跨域权限。中转用户可选择「通过酒馆转发」');
+            throw new Error('音色查询没有收到浏览器可读的响应。请核对网络，以及该地址是否允许当前酒馆跨域访问');
         }
     }
     if (!res.ok) throw new Error(`音色查询失败（HTTP ${res.status}），请检查地址、密钥和音色读取权限`);
@@ -265,7 +269,7 @@ function directRequest({ family, url, key, ...request }) {
     return {
         url: base.replace(/\/v2$/, '') + '/v1/text-to-speech/' + voiceId + '/stream'
             + (base.endsWith('/elevenlabs') || request.relayHeaders ? '?output_format=mp3_44100_128' : ''),
-        headers: { 'Content-Type': 'application/json', 'xi-api-key': key },
+        headers: { 'Content-Type': 'application/json', ...elevenAuth(base.replace(/\/v2$/, ''), key) },
         body: { model_id: model, text },
     };
 }

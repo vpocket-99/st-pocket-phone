@@ -336,6 +336,13 @@ function getSettings() {
         bag.voiceKeysRemovedFromSettings = true;
         if (typeof saveSettingsDebounced === 'function') saveSettingsDebounced();
     }
+    const previousEleven = bag.voiceProviderConfigs?.elevenlabs;
+    if (previousEleven?.url && !/^https:\/\/api\.elevenlabs\.io\/?$/i.test(previousEleven.url)) {
+        bag.voiceProviderConfigs.customEleven = { ...previousEleven };
+        bag.voiceProviderConfigs.elevenlabs = { ...defaultSettings.voiceProviderConfigs.elevenlabs };
+        if (bag.activeVoiceProviderId === 'elevenlabs') bag.activeVoiceProviderId = 'customEleven';
+        saveSettingsDebounced();
+    }
     // 旧版用户自定义模板的两个资料区移到可编辑的模板内，仅迁移一次。
     if (!bag.memorySlotsV1) {
         const old = String(bag.memorySummaryPrompt || '').trim();
@@ -1468,6 +1475,12 @@ function ensureUi() {
                                     <label><input type="radio" name="pp_voice_provider" value="device" />设备朗读</label>
                                 </div>
                                 <select id="pp-voice-favorite-select" class="pp-select" aria-label="使用收藏的语音连接" hidden></select>
+                                <label id="pp-voice-protocol-label" hidden>接口格式
+                                    <select id="pp-voice-protocol" class="pp-select">
+                                        <option value="openai">OpenAI 兼容语音</option>
+                                        <option value="customEleven">ElevenLabs 原生中转</option>
+                                    </select>
+                                </label>
                                 <div id="pp-voice-network">
                                     <div id="pp-voice-fields" hidden>
                                         <details id="pp-voice-advanced">
@@ -6969,9 +6982,9 @@ function ensureVoiceSettingsShape() {
 // Keep permission to relay a credential local to the browser, account,
 // connector and endpoint. A settings sync or backup must never opt a device in.
 function voiceRelayPreference(meta, enabled) {
-    if (!['openai','elevenlabs'].includes(meta.family) || !meta.url) return false;
+    if (meta.id === 'elevenlabs' || !['openai','elevenlabs'].includes(meta.family) || !meta.url) return false;
     try {
-        const name = 'pp-speech-relay:' + JSON.stringify([getCurrentUserHandle(), meta.id, meta.family, meta.url]);
+        const name = 'pp-speech-relay:' + JSON.stringify([getCurrentUserHandle(), meta.id === 'customEleven' ? 'elevenlabs' : meta.id, meta.family, meta.url]);
         if (enabled === true) localStorage.setItem(name, '1');
         if (enabled === false) localStorage.removeItem(name);
         return localStorage.getItem(name) === '1';
@@ -6998,6 +7011,11 @@ function savedVoiceProvider(provider) {
     ensureVoiceSettingsShape();
     const s = getSettings();
     const id = String(provider || s.activeVoiceProviderId || 'minimax');
+    if (id === 'customEleven') {
+        const cfg = s.voiceProviderConfigs.customEleven || {};
+        return { ...BUILTIN_VOICE_PROVIDERS.elevenlabs, id, name: 'ElevenLabs 原生中转',
+            url: cfg.url || '', model: cfg.model || 'eleven_v3', key: '', builtin: true };
+    }
     if (Object.hasOwn(BUILTIN_VOICE_PROVIDERS, id)) {
         const b = BUILTIN_VOICE_PROVIDERS[id];
         const cfg = s.voiceProviderConfigs[id] || {};
@@ -7111,7 +7129,7 @@ function voiceContactHeading(contact) {
 function voiceEditorHtml(contact, quick = false) {
     const s = getSettings();
     const active = getActiveVoiceProviderMeta();
-    const activeId = (contact.ids[active.id] || active.builtin) ? active.id : active.family;
+    const activeId = (contact.ids[active.id] || (active.builtin && active.id !== 'customEleven')) ? active.id : active.family;
     const ids = active.family === 'openai' ? { openai: '', ...contact.ids } : contact.ids;
     const fields = Object.entries(ids).map(([id, value]) => {
         const provider = escapeHtml(voiceProviderName(id));
@@ -7193,7 +7211,7 @@ function previewCharacterVoice(button) {
     const s = getSettings();
     const id = input.dataset.voiceProvider;
     const active = getActiveVoiceProviderMeta();
-    const meta = !active.builtin && active.family === id ? active : getActiveVoiceProviderMeta(id);
+    const meta = (!active.builtin || active.id === 'customEleven') && active.family === id ? active : getActiveVoiceProviderMeta(id);
     const options = { ...meta, connection: s.voiceConnection, voiceId: input.value.trim() };
     playCloudVoice({ text: '你好，听得到我的声音吗？' }, options, button);
 }
@@ -7418,6 +7436,13 @@ function syncVoicePage(catalog) {
     const s = ensureVoiceSettingsShape();
     voiceDraft = { entries: new Map(), account: getCurrentUserHandle() };
     renderVoiceForm(s.voiceConnection, s.activeVoiceProviderId, catalog);
+    const draft = voiceDraft;
+    if (window.isSecureContext) voicePluginOrigin(AbortSignal.timeout(4000)).then(origin => {
+        if (draft === voiceDraft) {
+            draft.relayOrigin = origin;
+            syncVoiceSite();
+        }
+    }).catch(() => {});
 }
 
 async function showVoiceKeyState() {
@@ -7483,7 +7508,7 @@ function syncVoiceSite(reset = false) {
     const mini = voiceDraft.meta.id === 'minimax';
     const { family, viaTavern } = voiceDraft.meta;
     const relay = field('pp-voice-relay');
-    relay.hidden = !['openai','elevenlabs'].includes(family);
+    relay.hidden = !viaTavern && (!voiceDraft.relayOrigin || voiceDraft.meta.id === 'elevenlabs' || !['openai','elevenlabs'].includes(family));
     relay.textContent = viaTavern ? '切回浏览器直连' : '通过酒馆转发';
     relay.setAttribute('aria-pressed', String(!!viaTavern));
     field('pp-voice-relay-note').hidden = !viaTavern;
@@ -7493,7 +7518,7 @@ function syncVoiceSite(reset = false) {
     const china = url === BUILTIN_VOICE_PROVIDERS.minimax.url || url === 'https://api.minimaxi.com';
     const site = china ? '中国站' : url === 'https://api.minimax.io' ? '国际站' : '';
     // Show nonstandard destinations before asking for a credential.
-    if (reset) field('pp-voice-advanced').open = relay.hidden && (!mini || !site);
+    if (reset) field('pp-voice-advanced').open = mini && !site;
     field('pp-voice-site').textContent = mini ? ' · ' + (site || '自定义地址') : '';
     const btn = field('pp-voice-switch-site');
     btn.hidden = !mini;
@@ -7625,8 +7650,10 @@ function renderVoiceForm(connection, provider, catalog) {
     voiceDraft.meta = meta;
     // Provider choices remain visible even when the last saved mode is device speech.
     for (const radio of field('pp-voice-provider-select').querySelectorAll('input')) {
-        radio.checked = radio.value === (device ? 'device' : meta.id);
+        radio.checked = radio.value === (device ? 'device' : meta.id === 'customEleven' ? 'openai' : meta.id);
     }
+    field('pp-voice-protocol-label').hidden = !custom || !['openai','customEleven'].includes(meta.id);
+    field('pp-voice-protocol').value = meta.id === 'customEleven' ? meta.id : 'openai';
     const favorites = getSettings().voiceCustomProviders;
     const picker = field('pp-voice-favorite-select');
     const placeholder = new Option('使用收藏的语音连接…', '');
@@ -7643,6 +7670,7 @@ function renderVoiceForm(connection, provider, catalog) {
     const eleven = meta.family === 'elevenlabs';
     const advanced = field('pp-voice-advanced');
     const address = field('pp-voice-address');
+    address.hidden = meta.id === 'elevenlabs';
     // A custom URL is required, so keep it in the main form, above the key.
     if (compatible || eleven) {
         field('pp-voice-fields').prepend(address);
@@ -7675,6 +7703,7 @@ function renderVoiceForm(connection, provider, catalog) {
     fillVoiceModels(catalog?.models || meta.models, meta.model);
     field('pp-voice-help').textContent = device
         ? '使用设备自带的声音朗读，不调用语音 API。'
+        : meta.id === 'elevenlabs' ? '直连 ElevenLabs 官网（api.elevenlabs.io），请使用官网 API Key。中转地址请在「自定义 URL」填写。'
         : eleven ? '测试只查询音色，不需要模型列表权限。可先选 eleven_multilingual_v2 试听默认音色，可能产生费用。'
         : compatible ? '测试连接只读取模型列表。点「试听」验证合成和播放，可能产生费用。手机和电脑需分别保存密钥。'
         : '保存后，本机浏览器会按酒馆账号和服务地址记住密钥。新合成和试听可能产生费用。角色音色请在「更多」中设置。';
@@ -7685,7 +7714,8 @@ function bindVoicePageEvents(root) {
     const switchVoice = event => {
         const previous = readVoiceFormMeta();
         if (previous.connection === 'custom') voiceDraft.entries.set('custom/' + previous.id, previous);
-        const id = event.target.value;
+        let id = event.target.value;
+        if (id === 'openai' && event.target.name === 'pp_voice_provider' && getSettings().activeVoiceProviderId === 'customEleven') id = 'customEleven';
         if (id === 'device') renderVoiceForm('device', previous.id);
         else renderVoiceForm('custom', id);
     };
@@ -7698,6 +7728,7 @@ function bindVoicePageEvents(root) {
         commitVoiceAddress();
         showVoiceStatus('已切换站点，只会使用该站点的密钥');
     });
+    field('pp-voice-protocol').addEventListener('change', switchVoice);
     field('pp-voice-provider-select').addEventListener('change', switchVoice);
     field('pp-voice-favorite-select').addEventListener('change', switchVoice);
     field('pp-voice-api-key').addEventListener('input', () => {

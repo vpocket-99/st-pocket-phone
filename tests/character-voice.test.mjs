@@ -141,3 +141,18 @@ test('custom URL and its saved favorites retain the selected model and separate 
     assert.equal(next.voiceConfig('saved','custom').model,'other-tts');
     assert.equal(next.voiceConfig('elevenlabs','custom').voiceId,'other');
 });
+
+test('a saved native gateway stays active under custom URL and the official choice always goes direct', () => {
+    const settings = { voiceConnection: 'custom', activeVoiceProviderId: 'elevenlabs',
+        characterOverrides: { 'char:a': { voiceElevenLabs: 'my-voice' } },
+        voiceProviderConfigs: { elevenlabs: { url: 'https://example.org/elevenlabs', model: 'eleven_v3' } } };
+    const ui = load({ characters: [{ avatar: 'a', name: 'A' }], characterId: 0 }, settings);
+    const active = ui.voiceConfig(undefined, 'custom');
+    assert.equal(settings.activeVoiceProviderId, 'customEleven');
+    assert.equal(active.url, 'https://example.org/elevenlabs');
+    assert.equal(active.voiceId, 'my-voice');
+    assert.equal(active.model, 'eleven_v3');
+    const official = ui.voiceConfig('elevenlabs', 'custom');
+    assert.equal(official.url, 'https://api.elevenlabs.io');
+    assert.equal(official.viaTavern, false);
+});
