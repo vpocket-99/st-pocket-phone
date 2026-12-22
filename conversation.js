@@ -6,6 +6,37 @@ export function isReply(m) {
     return m?.role === 'char' || m?.role === 'voice' || m?.role === 'photo' || m?.role === 'sticker';
 }
 
+// Derive labels from the SMS actually in this request. Nothing is persisted,
+// so truncating the history gives its new first message a fresh date label.
+export function phoneStamp(at, last, exact = false) {
+    const now = new Date(Number(at));
+    if (!(now.getTime() > 0)) return '';
+    const previous = new Date(Number(last));
+    const sameDay = previous.toDateString() === now.toDateString();
+    if (sameDay && !exact && now >= previous && now - previous < 15 * 60000) return '';
+    const pad = n => String(n).padStart(2, '0');
+    const day = sameDay ? '' : `${now.getFullYear()}-${pad(now.getMonth()+1)}-${pad(now.getDate())} 周${'日一二三四五六'[now.getDay()]} `;
+    return `[${day}${pad(now.getHours())}:${pad(now.getMinutes())}]`;
+}
+
+export function smsClock(messages) {
+    const labels = new Map();
+    let last, dayLabel;
+    for (const message of messages) {
+        const label = phoneStamp(message.ts, last);
+        if (!label) continue;
+        labels.set(message, label + ' ');
+        if (label.includes(' 周')) dayLabel = label;
+        last = message.ts;
+    }
+    return { labels, last, dayLabel };
+}
+
+export function asksForTime(text) {
+    return /[几幾][点點](?!建议|建議|意见|意見|原因|要求|注意|钟?出发)|(?:现在|現在)(?:的)?(?:[时時][间間]|[几幾][时時])|今天(?:是)?(?:[几幾][号號月]|星期|周几|週幾|礼拜|日期)/u.test(text)
+        || /\bwhat(?:'s| is)? (?:the )?(?:time|date)\b|今何時|何曜日|몇\s*시/iu.test(text);
+}
+
 export function recallSeenPercent(value) {
     if (typeof value === 'string' && value.trim()) value = Number(value);
     return Number.isFinite(value) ? Math.min(100, Math.max(0, Math.round(value))) : 50;
@@ -20,19 +51,40 @@ export function recallUserMessage(message, seenPercent, random = Math.random) {
 }
 
 export function messageContent(message) {
-    const { role, text, quote } = message;
+    const { role, quote } = message;
+    const text = role === 'char' && !message.payment ? cleanTextReply(message.text) : message.text;
     if (role === 'char' && message.recall === 'char') return `[已撤回] ${text}`;
     if (role === 'user') {
         if (message.recall === 'hidden') return '用户撤回了一条消息';
-        const body = message.photoPath || message.photoSummary ? ['[照片]', photoDescription(message.photoSummary)].filter(Boolean).join(' ')
-            : message.stickerUrl ? `[表情] ${text}` : text;
+        const body = message.recipient ? '给' + message.recipient + ' ' + text : message.photoPath || message.photoSummary ? ['[照片]', photoDescription(message.photoSummary)].filter(Boolean).join(' ')
+            : message.stickerUrl ? `[表情] ${text}`
+            : message.typedVoice === true ? `[语音] ${text}` : text;
         if (message.recall === 'seen') return `用户撤回了一条消息：${body}`;
-        return quote?.text ? `${quote.user || 'User'}回复「${quote.text}」：${body}` : body;
+        return quote?.text ? `${quote.user || 'User'}回复${quote.group ? quote.name : ''}「${quote.text}」：${body}` : body;
     }
     if (role === 'sticker') return `[表情] ${text}`;
     if (role === 'photo') return `[照片] ${text}`;
     if (role === 'voice') return `[语音] ${plainSpeech(text)}`.trim();
     return text;
+}
+
+// Only known provider controls are disposable in ordinary SMS. plainSpeech
+// intentionally drops arbitrary stage directions and is only for voice notes.
+export const minimaxSound = /^(?:laughs|chuckle|coughs|clear-throat|groans|breath|pant|inhale|exhale|gasps|sniffs|sighs|snorts|burps|lip-smacking|humming|hissing|emm|sneezes)$/i;
+export const elevenCue = /^(?:laughs|laughing|chuckles|sighs|whispers|whispering|whisper|softly|playfully|nervous|excited|worried|curious|frustrated|sorrowful|calm|mischievously|shouts|shouting|tired|clears throat|gasps|pause|short pause|long pause)$/i;
+const typedEmotion = /^(?:happy|sad|angry|fearful|disgusted|surprised|fluent)$/i;
+
+export function cleanTextReply(value) {
+    const raw = String(value ?? '');
+    const clean = raw.replace(/<#\d+(?:\.\d+)?#>|[(（][ \t]*([a-z-]+)[ \t]*[)）]|[\[［【][ \t]*([a-z-]+(?: [a-z-]+)?)[ \t]*[\]］】]/gi,
+        (all, sound, cue, i) => {
+            if (sound && !minimaxSound.test(sound)) return all;
+            if (cue && !elevenCue.test(cue) && !minimaxSound.test(cue) && !typedEmotion.test(cue)) return all;
+            return /[a-z0-9]/i.test(raw[i-1] || '') && /[a-z0-9]/i.test(raw[i+all.length] || '') ? ' ' : '';
+        });
+    if (clean === raw) return raw;
+    return clean.replace(/[ \t]+/g, ' ').replace(/ *\n+ */g, '\n')
+        .replace(/\s*(<\/?i18n>)\s*/gi, '$1').replace(/<i18n><\/i18n>/gi, '').trim();
 }
 
 // Both providers may emit multi-line directions, including an English cue
@@ -104,8 +156,30 @@ export function spokenLanguage(text, language) {
     return ({ fr: 'fr-FR', de: 'de-DE', es: 'es-ES' })[language] || 'en-US';
 }
 
-export function randomBubbleGapMs() {
-    return 200 + Math.floor(Math.random() * 1801);
+// Target time between two visible replies. A caption, translation or voice
+// direction isn't extra typing, and long messages shouldn't stall the queue.
+export function randomBubbleGapMs(bubble, previousSpeaker) {
+    const between = (min, max) => min + Math.floor(Math.random() * (max - min + 1));
+    const handoff = previousSpeaker && bubble.speaker && previousSpeaker !== bubble.speaker
+        ? between(350, 800) : 0;
+    if (bubble.recall) return handoff + between(1100, 2200);
+    if (bubble.role === 'sticker') return handoff + between(1100, 2100);
+    if (bubble.role === 'photo') return handoff + between(1900, 3600);
+    if (bubble.payment) return handoff + between(2200, 3900);
+
+    const voice = bubble.role === 'voice';
+    const { original } = splitTranslation(bubble.text);
+    const text = voice ? plainSpeech(original) : original;
+    let length = 0;
+    for (const ch of text) {
+        if (/\s/u.test(ch)) continue;
+        // Alphabetic scripts generally need more letters for the same phrase.
+        length += /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(ch) ? 1 : 0.5;
+        if (length >= 28) break;
+    }
+    const extra = Math.max(0, length - 3);
+    const base = voice ? 2150 + 130 * Math.min(14, extra) : 1250 + 100 * Math.min(25, extra);
+    return handoff + base + between(0, 1200);
 }
 
 // One cancellable deadline per composer. Never revive sent drafts on a view change.
@@ -151,9 +225,9 @@ function unclosedThinkDepth(text) {
  * 行内举例（如：请使用 <msg>…</msg>）不会算作气泡区。
  * @returns {number} 起点下标；没有则 -1
  */
-function findTrailingBubbleRegionStart(text) {
+function findTrailingBubbleRegionStart(text, group) {
     const s = String(text || '');
-    const re = /(?:^|\n)[ \t]*<(msg|voice|ima|表情|sticker|转账|红包|撤回|recall)(?=[\s>])[^>]*>[\s\S]*?<\/\1>/gi;
+    const re = group ? /(?:^|\n)[ \t]*(?:[^<>\n：:]{1,48}[：:][ \t]*)?<(msg|voice|ima|表情|sticker|转账|红包|撤回|recall)(?=[\s>])[^>]*>[\s\S]*?<\/\1>/gi : /(?:^|\n)[ \t]*<(msg|voice|ima|表情|sticker|转账|红包|撤回|recall)(?=[\s>])[^>]*>[\s\S]*?<\/\1>/gi;
     /** @type {{ index: number, end: number }[]} */
     const hits = [];
     let m;
@@ -183,7 +257,7 @@ function findTrailingBubbleRegionStart(text) {
  * 注意：不要把 API 原生 reasoning_content 混进来（那是另一路）。
  * 未闭合思维块时，不会因为块内举例写的 <msg> 而被截断；只在「独立成行」的尾部气泡前结束。
  * @param {string} raw
- * @param {{ allowUnclosed?: boolean }} [opts]
+ * @param {{ allowUnclosed?: boolean, group?: boolean }} [opts]
  * @returns {{ clean: string, thinking: string }}
  */
 function extractThinkingFromText(raw, opts = {}) {
@@ -255,7 +329,7 @@ function extractThinkingFromText(raw, opts = {}) {
             const openIdx = openHit.index;
             const bodyStart = openIdx + openHit[0].length;
             const after = text.slice(bodyStart);
-            const trailRel = findTrailingBubbleRegionStart(after);
+            const trailRel = findTrailingBubbleRegionStart(after, opts.group);
             if (trailRel >= 0) {
                 pushPart(after.slice(0, trailRel));
                 text = `${text.slice(0, openIdx)}\n${after.slice(trailRel)}`;
@@ -299,6 +373,8 @@ export function mergeThinkingParts(...chunks) {
 // consumed the following tag can be adjacent, even in the same SSE chunk.
 const BUBBLE = /(?:^|\n)[ \t]*(?:(?:語音訊息|语音消息|语音讯息|照片|圖片|图片|表情包?|贴图)[ \t]*[：:]?[ \t]*)?<(msg|voice|ima|表情|sticker|转账|红包|撤回|recall)(?=[\s>])[^>]*>([\s\S]*?)<\/\1\s*>/i;
 
+const GROUP_BUBBLE = /(?:^|\n)[ \t]*(?:([^<>\n：:]{1,48})[：:][ \t]*)?<(msg|voice|ima|表情|sticker|转账|红包|撤回|recall)(?=[\s>])[^>]*>([\s\S]*?)<\/\2\s*>/i;
+
 function decodeBubble(tag, content) {
     const text = content.trim();
     if (!text) return null;
@@ -339,7 +415,9 @@ export function stripPhotoMemories(value, onPhoto) {
     }).replace(/<\/?photo_memory\b[^>]*(?:>|$)/gi, '');
 }
 
-export function createTagStreamParser(onBubble, onPhoto) {
+export function createTagStreamParser(onBubble, onPhoto, resolveSpeaker) {
+    let speaker = '', sameLine = false;
+    let matched = false;
     let buf = '';
     let emitted = 0;
     let thinking = '';
@@ -347,6 +425,14 @@ export function createTagStreamParser(onBubble, onPhoto) {
 
     async function emit(bubble) {
         if (!bubble) return;
+        if (bubble.role === 'char' && !bubble.payment) {
+            bubble.text = cleanTextReply(bubble.text);
+            if (!bubble.text) return;
+        }
+        if (resolveSpeaker) {
+            if (speaker === null) return;
+            bubble.speaker = speaker;
+        }
         emitted += 1;
         await onBubble(bubble);
     }
@@ -368,7 +454,7 @@ export function createTagStreamParser(onBubble, onPhoto) {
         // Never expose nested tags inside an unfinished summary across SSE chunks.
         if (!final && buf.toLowerCase().lastIndexOf('<photo_memory') > buf.toLowerCase().lastIndexOf('</photo_memory')) return;
         buf = stripPhotoMemories(buf, onPhoto);
-        const extracted = extractThinkingFromText(buf, { allowUnclosed: final });
+        const extracted = extractThinkingFromText(buf, { allowUnclosed: final, group: !!resolveSpeaker });
         if (extracted.thinking) thinking = mergeThinkingParts(thinking, extracted.thinking);
         buf = extracted.clean;
         // Don't interpret an example inside an unfinished reading or monologue
@@ -382,7 +468,7 @@ export function createTagStreamParser(onBubble, onPhoto) {
         if (opening) {
             if (!final) return;
             const after = buf.slice(opening.index + opening[0].length);
-            const tail = findTrailingBubbleRegionStart(after);
+            const tail = findTrailingBubbleRegionStart(after, resolveSpeaker);
             const body = tail < 0 ? after : after.slice(0, tail);
             heart = mergeThinkingParts(heart, body.replace(/<\/[^>]*$/, ''));
             buf = buf.slice(0, opening.index) + '\n' + (tail < 0 ? '' : after.slice(tail));
@@ -390,17 +476,25 @@ export function createTagStreamParser(onBubble, onPhoto) {
         buf = buf.replace(/<\/心[理里]话\s*>/g, '\n');
         // A truncated closing tag must not turn a recalled line into visible text.
         if (final) {
+            if (resolveSpeaker) buf = buf.replace(/(^|\n)([^<>\n：:]{1,48}[：:]\s*)<(撤回|recall)\s*>([^<]*)(?:<\/[^>\n]*)?$/i, '$1$2<$3>$4</$3>');
             buf = buf.replace(/(^|\n)[ \t]*<(撤回|recall)\s*>([^<]*)(?:<\/[^>\n]*)?$/i, '$1<$2>$3</$2>');
         }
         let match;
-        while ((match = buf.match(BUBBLE))) {
+        while ((match = buf.match(resolveSpeaker ? GROUP_BUBBLE : BUBBLE))) {
             const prefix = buf.slice(0, match.index);
             // A streamed example may be followed by </think> in a later chunk.
             if (!final && (unclosedThinkDepth(prefix) > 0 ||
                 /(?:^|\n)[ \t]*<(?:msg|撤回|recall)(?=[\s>])[^>]*>/i.test(prefix) ||
                 /<\|(?:begin_of_thought|thinking)\|>|◁think▷|\[(?:THINK|分析|思考|推理|思维链)\]|【(?:思考|思维链|推理|内心独白)】|```(?:thinking|analysis|think)/i.test(prefix))) break;
-            buf = buf.slice(match.index + match[0].length).trimStart();
-            await emitMessage(match[1].toLowerCase(), match[2]);
+            matched = true;
+            const offset = resolveSpeaker ? 1 : 0;
+            if (resolveSpeaker && (match[1] || !sameLine || match.index || match[0].startsWith('\n'))) {
+                speaker = resolveSpeaker(match[1]?.trim() || '');
+            }
+            sameLine = true;
+            buf = buf.slice(match.index + match[0].length);
+            if (!resolveSpeaker) buf = buf.trimStart();
+            await emitMessage(match[1 + offset].toLowerCase(), match[2 + offset]);
         }
     }
 
@@ -413,9 +507,16 @@ export function createTagStreamParser(onBubble, onPhoto) {
         },
         async end() {
             await drain(true);
-            if (!emitted) {
+            if (!emitted && !(matched && resolveSpeaker)) {
                 const plain = buf.replace(/<\/?(?:msg|voice|ima|表情|sticker|转账|红包|撤回|recall)(?=[\s>])[^>]*>/gi, '');
                 for (const line of plain.split(/\n+/).map(s => s.trim()).filter(s => s && !s.startsWith('```'))) {
+                    if (resolveSpeaker) {
+                        const pair = line.match(/^([^<>：:]{1,48})[：:]\s*(.+)$/);
+                        if (/[<>]/.test(line)) continue;
+                        speaker = resolveSpeaker(pair?.[1]?.trim() || '');
+                        await emit({ role: 'char', text: pair?.[2] || line });
+                        continue;
+                    }
                     await emit({ role: 'char', text: line });
                 }
             }

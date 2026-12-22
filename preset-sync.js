@@ -2,7 +2,7 @@
 // preset. Mirror explicit edits only. Generations also modify live prompt_order.
 export function bindPhonePresetEdits({
     doc, getManager, getLive, accept, events, types, jquery, onError, onChange,
-    getFullPreset, onUpdated, onRemove, onWrongPreset,
+    getFullPreset, onUpdated, onRemove, onWrongPreset, allowToggle, saveSwitch,
 }) {
     const pending = new Map();
     const failed = new Set();
@@ -85,7 +85,8 @@ export function bindPhonePresetEdits({
             const byId = new Map(target.order.map(row => [row.identifier, row]));
             const row = group.order.find(p => p?.identifier === id);
             if (action === 'toggle' && row && byId.has(id)) {
-                byId.get(id).enabled = row.enabled;
+                const target = byId.get(id);
+                if (!saveSwitch?.(row, target)) target.enabled = row.enabled;
             } else if (action === 'detach' && !row) {
                 target.order = target.order.filter(p => p.identifier !== id);
             } else if (action === 'append' && row && !byId.has(id)) {
@@ -153,6 +154,11 @@ export function bindPhonePresetEdits({
         }
         const action = button.matches('.prompt-manager-toggle-action') ? 'toggle'
             : button.matches('.prompt-manager-detach-action') ? 'detach' : 'append';
+        if (action === 'toggle' && allowToggle?.(id) === false) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            return;
+        }
         const before = structuredClone(ctx.live.prompt_order || []);
         captures.set(event, () => applyOrder(ctx, before, action, id));
     }, true);

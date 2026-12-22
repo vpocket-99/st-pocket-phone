@@ -8,6 +8,7 @@ import * as Wallet from '../wallet.js';
 import * as WalletUI from '../wallet-ui.js';
 import * as rules from '../conversation.js';
 import * as stickers from '../stickers.js';
+import { exportThread, importThread } from '../branches.js';
 
 const source = readFileSync(new URL('../index.js',import.meta.url),'utf8');
 const flush = () => new Promise(resolve => setImmediate(resolve));
@@ -112,17 +113,17 @@ test('the display window does not format hidden bubbles, trim the transcript or 
     Object.defineProperty(messages[30],'text',{get(){ throw new Error('formatted a hidden row'); }});
     ui.renderMessages();
     Object.defineProperty(messages[30],'text',original);
-    assert.deepEqual(ui.visible(),Array.from({length:20},(_,i)=>i+83));
-    assert.match(ui.html(),/pp-earlier-sms/);
+    assert.deepEqual(ui.visible(),Array.from({length:50},(_,i)=>i+53));
+    assert.match(ui.html(),/加载前 50 条/);
     assert.equal(ui.thread().length,103);
     assert.deepEqual(ui.smsPromptParts(103).tail,messages.slice(23));
     messages.push({role:'user',text:'newest'});
     ui.renderMessages();
-    assert.deepEqual(ui.visible(),Array.from({length:20},(_,i)=>i+84));
+    assert.deepEqual(ui.visible(),Array.from({length:50},(_,i)=>i+54));
     assert.match(ui.html(),/newest/);
 });
 
-test('earlier pages prepend at most 20 rows, stop at the beginning and reset for another thread', t=>{
+test('earlier pages prepend at most 50 rows, stop at the beginning and reset for another thread', t=>{
     const ui=setup(t);
     const box=ui.doc.getElementById('pocket-phone-messages');
     box.querySelector=()=>null;
@@ -131,21 +132,21 @@ test('earlier pages prepend at most 20 rows, stop at the beginning and reset for
     const older={replaceWith(page){
         box.innerHTML=page.html+box.innerHTML.replace(/^<button[^>]*class="pp-earlier-sms"[^>]*>.*?<\/button>/,'');
     }};
-    const messages=Array.from({length:43},(_,i)=>({role:'char',text:'row '+i}));
+    const messages=Array.from({length:103},(_,i)=>({role:'char',text:'row '+i}));
     ui.useThread(messages);
     ui.renderMessages();
     for(const start of [3,0]){
         ui.renderMessages({older});
-        assert.deepEqual(ui.visible(),Array.from({length:43-start},(_,i)=>i+start));
+        assert.deepEqual(ui.visible(),Array.from({length:103-start},(_,i)=>i+start));
         assert.equal(ui.html().includes('pp-earlier-sms'),start>0);
     }
-    ui.useThread(messages.slice(0,21));
+    ui.useThread(messages.slice(0,51));
     ui.renderMessages();
-    assert.equal(ui.visible().length,20);
+    assert.equal(ui.visible().length,50);
     assert.match(ui.html(),/加载前 1 条/);
-    ui.useThread(messages.slice(0,20));
+    ui.useThread(messages.slice(0,50));
     ui.renderMessages();
-    assert.equal(ui.visible().length,20);
+    assert.equal(ui.visible().length,50);
     assert.doesNotMatch(ui.html(),/pp-earlier-sms/);
 });
 
@@ -154,13 +155,13 @@ test('a historical reroll keeps its absolute index and typing position in a page
     const messages=Array.from({length:100},(_,i)=>({role:i%2?'char':'user',text:'row '+i}));
     ui.useThread(messages);
     const done=ui.rerollBubbleAt(85);
-    assert.deepEqual(ui.visible().slice(0,7),[80,81,82,83,84,'typing',86]);
+    assert.deepEqual(ui.visible().slice(30,37),[80,81,82,83,84,'typing',86]);
     await flush();
     ui.requests[0].resolve(new Response(sse('<msg>updated</msg>')));
     await done;
     assert.equal(ui.thread()[85].text,'updated');
     assert.equal(ui.thread()[5].text,'row 5');
-    assert.deepEqual(ui.visible(),Array.from({length:20},(_,i)=>i+80));
+    assert.deepEqual(ui.visible(),Array.from({length:50},(_,i)=>i+50));
 });
 
 test('opening a thought updates just the panel and never pins the chat to its end', t=>{
@@ -556,6 +557,40 @@ test('automatic turn can be stopped during an open stream, preserving the draft 
     assert.deepEqual(ui.errors,[]);
 });
 
+for (const mode of ['st','custom']) {
+    test('reply pacing counts elapsed streaming time and separates batched bubbles via '+mode, async t=>{
+        const ui=setup(t,mode);
+        t.mock.method(Math,'random',()=>0);
+        ui.type('test');
+        const done=ui.requestModelReply();
+        await flush();
+        const r=ui.requests[0];
+        r.stream();
+        r.write(sse('<msg>一</msg>'));
+        await flush();
+        assert.equal(ui.thread().length,2);
+        ui.tick(800);
+        r.write(sse('<msg>二</msg><msg>三</msg>'));
+        await flush();
+        assert.ok(ui.typing());
+        ui.tick(449);
+        await flush();
+        assert.equal(ui.thread().length,2);
+        ui.tick(1);
+        await flush();
+        assert.equal(ui.thread().length,3);
+        ui.tick(1250);
+        await flush();
+        assert.equal(ui.thread().length,4);
+        ui.tick(6100);
+        r.write(sse('<msg>四</msg>')+'data: [DONE]\n\n');
+        await done;
+        assert.deepEqual(ui.thread().map(m=>m.text),['test','一','二','三','四']);
+        assert.equal(ui.typing(),false);
+        assert.deepEqual(ui.errors,[]);
+    });
+}
+
 test('stop between bubbles cancels the gap and drops remaining audio and photos', async t=>{
     const ui=setup(t);
     ui.type('test');
@@ -894,7 +929,7 @@ test('iOS groups messages by sender, separates time gaps and keeps one outgoing 
 test('one paper plane queues multiple bubbles without early requests or double-tap sends', async t=>{
     const composer=source.split('id="pocket-phone-composer"')[1].split('<section id="pp-expressions"')[0];
     assert.deepEqual([...composer.matchAll(/<button [^>]*class="([^"]+)"/g)].map(match=>match[1]),
-        ['pp-composer-btn pp-composer-more','pp-photo-attach','pp-expression-toggle','pp-composer-btn pp-composer-send']);
+        ['pp-composer-btn pp-composer-more','pp-photo-attach','pp-voice-attach','pp-expression-toggle','pp-composer-btn pp-composer-send']);
     assert.match(composer,/aria-controls="pp-expressions"/);
     assert.doesNotMatch(composer,/data-tab="stickers"/);
     assert.equal((composer.match(/id="pocket-phone-reply"/g)||[]).length,1);
@@ -1632,4 +1667,83 @@ test('heart and reading have separate toggles and never enter the SMS transcript
     assert.equal(body.textContent,m.heart);
     assert(!m.thinkingOpen);
     assert.equal(box.scrollTop,100);
+});
+
+test('sending typed speech keeps the user role, transcript and voice bubble across export', t => {
+    const ui = setup(t);
+    ui.settings.autoReplyEnabled = false;
+    const field = ui.doc.getElementById;
+    ui.type('原草稿');
+    ui.doc.querySelector('.pp-voice-attach').click();
+    const editor = field('pp-user-voice-text');
+    const send = field('pp-modal-ok');
+    assert.equal(editor.value, '原草稿');
+    editor.value = '  ';
+    editor.input();
+    assert.equal(send.disabled, true);
+    send.onclick();
+    assert.equal(ui.thread().length, 0);
+
+    editor.value = '你好（小声）<3';
+    editor.compositionstart();
+    send.onclick();
+    assert.equal(ui.thread().length, 0);
+    editor.compositionend();
+    send.onclick();
+    const [message] = ui.thread();
+    assert.equal(ui.input.value, '');
+    assert.equal(message.role, 'user');
+    assert.ok(message.pending && message.typedVoice);
+    assert.equal(rules.messageContent(message), '[语音] 你好（小声）<3');
+    assert.match(ui.html(), /pp-role-user/);
+    assert.match(ui.html(), /class="pp-user-voice" data-media-act="expand"/);
+    assert.doesNotMatch(ui.html(), /data-media-act="play"|你好/);
+    assert.equal(ui.requests.length, 0);
+    const saved = exportThread({ title:'对话', messages:[message] }, 'A');
+    assert.deepEqual(importThread(saved, 'copy').messages, [message]);
+});
+
+for(const mode of ['st','custom'])test(mode+' clock is opt-in and transient, once per batched exchange',async t=>{
+    const ui=setup(t,mode);
+    const toggle=ui.doc.getElementById('pp-real-time');
+    assert.equal(toggle.checked,false);
+    t.mock.timers.setTime(new Date(2026,3,6,9,7,12).getTime());
+    toggle.change({target:{checked:true}});
+    const rows=[{role:'char',text:'早安',ts:Date.now()-3600000},
+        {role:'user',text:'早',ts:Date.now()-5000,pending:true},{role:'user',text:'在吗',ts:Date.now(),pending:true}];
+    ui.useThread(rows);
+    const done=ui.requestModelReply();
+    await flush();
+    const {messages}=JSON.parse(ui.requests[0].body);
+    assert.deepEqual(messages,[{role:'user',content:'[2026-04-06 周一 09:07] 早\n在吗'}]);
+    ui.requests[0].resolve(new Response(sse('<msg>来了</msg>')));
+    await done;
+    assert.doesNotMatch(JSON.stringify(rows)+ui.formatPhoneThreadPlainTranscript(),/用户本地时间|已过1小时|09:07/);
+    toggle.change({target:{checked:false}});
+    ui.type('几点啦');
+    const off=ui.requestModelReply();
+    await flush();
+    assert.doesNotMatch(ui.requests[1].body,/用户本地时间|09:07/);
+    ui.requests[1].resolve(new Response(sse('<msg>看一下</msg>')));
+    await off;
+    assert.deepEqual(ui.errors,[]);
+});
+
+test('native fallback reuses the original clock without duplicates even across midnight',async t=>{
+    const ui=setup(t);
+    ui.settings.realTimeAwareness=true;
+    t.mock.timers.setTime(new Date(2025,11,31,23,59,58).getTime());
+    const chat=[{role:'user',content:'晚安'}];
+    ui.ctx.generateQuietPrompt=async()=>{
+        for(let i=0;i<2;i++) ui.hooks.get('prompt')({chat,dryRun:false});
+        return '<msg>晚安</msg>';
+    };
+    ui.type('晚安');
+    const done=ui.requestModelReply();
+    await flush();
+    ui.tick(3000);
+    ui.requests[0].reject(new Error('stream failure'));
+    await done;
+    assert.deepEqual(chat,JSON.parse(ui.requests[0].body).messages);
+    assert.deepEqual(chat,[{role:'user',content:'[2025-12-31 周三 23:59] 晚安'}]);
 });

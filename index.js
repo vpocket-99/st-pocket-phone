@@ -3,6 +3,7 @@
  * Character-specific SMS with a user-editable Chat Completion preset
  */
 import { extension_settings, getContext } from '../../../extensions.js';
+import * as TavernWorldInfo from '../../../world-info.js';
 import * as TavernHost from '../../../../script.js';
 import { saveSettingsDebounced, saveSettings, eventSource, event_types } from '../../../../script.js';
 import { promptManager, getChatCompletionPreset, createGenerationParameters, getChatCompletionModel, getStreamingReply, model_list as stModelList, proxies as stProxies } from '../../../openai.js';
@@ -12,7 +13,7 @@ import { getStringHash } from '../../../utils.js';
 import { setUserAvatar, user_avatar, getUserAvatar } from '../../../personas.js';
 
 import {
-    createIdleReply, isReply, messageContent, recallSeenPercent, recallUserMessage, plainSpeech, spokenLanguage, speechSegments, splitTranslation,
+    createIdleReply, isReply, phoneStamp, smsClock, asksForTime, cleanTextReply, messageContent, recallSeenPercent, recallUserMessage, plainSpeech, spokenLanguage, speechSegments, splitTranslation,
     createTagStreamParser, mergeThinkingParts, randomBubbleGapMs, photoDescription, stripPhotoMemories,
 } from './conversation.js';
 import {
@@ -25,6 +26,7 @@ import { createVoiceCache } from './voice-cache.js';
 import { createVoiceKeyStore } from './voice-keys.js';
 import { bindThemePage, bindBubbleDrag, bubbleTextColor, chatDrawer, floatingBubble, lineIcon, penIcon, phoneNavigation, showHomeClock } from './phone-ui.js';
 
+import * as Groups from './groups.js';
 import * as Branches from './branches.js';
 import * as Generation from './generation.js';
 import * as Wallet from './wallet.js';
@@ -35,7 +37,7 @@ import { bindPhonePresetEdits } from './preset-sync.js';
 const MODULE_NAME = 'st-pocket-phone';
 const EXTENSION_FOLDER = `scripts/extensions/third-party/${MODULE_NAME}`;
 /** 升级 UI 结构时递增，确保旧 DOM 被重建 */
-const PP_UI_VERSION = '99';
+const PP_UI_VERSION = '106';
 const PP_EXPORT_VERSION = 2;
 /** 导入/压缩触发阈值默认值（可在总结记忆页改） */
 const DEFAULT_MEMORY_TOKEN_LIMIT = 10000;
@@ -105,6 +107,7 @@ const defaultSettings = Object.freeze({
     enabled: true,
     syncMainChat: true,
     skipExitConfirm: false,
+    realTimeAwareness: false,
     autoReplyEnabled: true,
     autoReplySeconds: 5,
     showFab: true,
@@ -208,6 +211,7 @@ const PHONE_LANGUAGE_OPTIONS = Object.freeze([
 /**
  * @typedef {{
  *   role: 'user' | 'char' | 'voice' | 'photo' | 'sticker' | 'meta',
+ *   typedVoice?: boolean, // 用户打字发送的语音气泡
  *   stickerUrl?: string,
  *   photoPath?: string,
  *   photoSummary?: string, // 无 photoPath 时为用户手写的图片描述
@@ -235,7 +239,7 @@ const PHONE_LANGUAGE_OPTIONS = Object.freeze([
 /** @type {PhoneMessage[]} */
 let activeThread = [];
 // Display only. The full array and its absolute indices belong to the thread.
-const SMS_PAGE_SIZE = 20;
+const SMS_PAGE_SIZE = 50;
 let visibleSmsCount = SMS_PAGE_SIZE;
 /** Only this turn may update the conversation or release the composer. */
 let activeReply = null;
@@ -534,7 +538,7 @@ function ensureThreadStore(charKey = threadKey()) {
 }
 
 function findThreadByMainChat(charKey, chatId) {
-    return ensureThreadStore(charKey).threads.find(t => t.kind !== 'branch' && t.mainChatId === chatId);
+    return ensureThreadStore(charKey).threads.find(t => !t.group && t.kind !== 'branch' && t.mainChatId === chatId);
 }
 
 // The loaded array is the identity of an open window, even during a host
@@ -556,7 +560,8 @@ function bindThread(key, bag, rec) {
     boundCharacterKey = key;
     boundChatId = rec?.mainChatId || '';
     useThread(rec?.messages || []);
-    if (rec && rec.kind !== 'branch') getSettings().threads[key] = activeThread;
+    if (phoneSessionActive && !phoneTurnData && bundledPhonePreset) syncPhonePresetEntries({ render: true });
+    if (rec && !rec.group && rec.kind !== 'branch') getSettings().threads[key] = activeThread;
 }
 
 function loadThread({ connect = false } = {}) {
@@ -564,7 +569,7 @@ function loadThread({ connect = false } = {}) {
     const chatId = getMainChatId();
     const bag = ensureThreadStore(key);
     const selected = bag.threads.find(t => t.id === bag.activeId);
-    let rec = !connect && selected?.kind === 'branch' ? selected : findThreadByMainChat(key, chatId);
+    let rec = !connect && (selected?.kind === 'branch' || (selected?.group && selected.mainChatId === chatId)) ? selected : findThreadByMainChat(key, chatId);
     // An empty host ID can occur during chat loading. Never create an
     // unbound window from it or allow that transient choice to send.
     if (!rec && !chatId) return bindThread(key, bag, null);
@@ -635,8 +640,12 @@ function openCharacterConversation() {
 function persistThread() {
     const rec = currentRecord();
     if (!rec) return;
+    if (rec.group) {
+        Groups.prune(rec, getCharacterOverride(boundCharacterKey).groupProfiles);
+        updateHeader();
+    }
     rec.updatedAt = lastSmsAt(rec);
-    if (rec.kind !== 'branch') {
+    if (rec.kind !== 'branch' && !rec.group) {
         if (!rec.renamed && /^对话 \d+(?:（\d+条）)?$/.test(rec.title)) {
             const n = activeThread.filter(isSms).length;
             rec.title = rec.title.split('（')[0] + (n ? '（' + n + '条）' : '');
@@ -757,10 +766,11 @@ function getThreadPreview(bag) {
     for (let i = msgs.length - 1; i >= 0; i--) {
         const m = msgs[i];
         if (!m || (m.role !== 'user' && !isReply(m))) continue;
+        const who = m.speaker ? m.speaker + '：' : '';
         if (m.recall) return recallLabel(m);
-        if (m.payment && Wallet.validPayment(m.payment)) return truncate(paymentPreview(m), 42);
-        if (m.role === 'sticker' || m.stickerUrl) return truncate(`[表情] ${m.text}`, 42);
-        return m.role === 'voice' ? '[语音]' : m.role === 'photo' || m.photoPath || m.photoSummary ? '[照片]' : truncate(stripI18nForHistory(m.text), 42);
+        if (m.payment && Wallet.validPayment(m.payment)) return who + truncate(paymentPreview(m), 42);
+        if (m.role === 'sticker' || m.stickerUrl) return who + truncate(`[表情] ${m.text}`, 42);
+        return who + (m.role === 'voice' || isTypedVoice(m) ? '[语音]' : m.role === 'photo' || m.photoPath || m.photoSummary ? '[照片]' : truncate(stripI18nForHistory(m.role === 'char' ? cleanTextReply(m.text) : m.text), 42));
     }
     return '暂无短信';
 }
@@ -1221,14 +1231,23 @@ function registerPhoneMacros() {
         phonePinnedMemory: '当前窗口的置顶原文，未填写时关闭整个条目',
         phoneMemory: '当前窗口的短信摘要或已启用的分段记忆',
         phoneStickers: '当前角色已启用的表情描述，每行一条，不含链接',
-        Language: '当前角色的多语言选择',
+        Language: '当前角色或群聊的默认语言',
+        phoneGroupMentions: '本轮用户直接 @ 的成员，按短信和标准姓名标注',
+        phoneGroupTitle: '当前群名', phoneGroupScene: '关联主聊的群背景补充',
+        phoneGroupLock: '名单状态，锁定或开放', phoneGroupMembers: '成员姓名、别名与各自的语言',
+        phoneGroupLanguages: '与群默认语言不同的成员及各自的语言，没有时为“无”',
     };
     // Old custom templates may still reference this macro. It has no data source.
     ctx.registerMacro?.('phoneVoice', () => '', '已停用，兼容旧版预设，始终为空');
     for (const [name, description] of Object.entries(descriptions)) {
         ctx.registerMacro?.(name, () => {
             if (!phoneSessionActive || phoneTurnData?.branch) return '';
-            const value = phoneTurnData?.[name] ?? (name === 'Language' ? getLanguageMacroValue() : '');
+            let value = phoneTurnData?.[name] ?? '';
+            if (!phoneTurnData && (name === 'Language' || name.startsWith('phoneGroup'))) {
+                const rec = currentRecord();
+                if (rec?.group) value = Groups.variables(rec.group, rec.title, groupSceneForTurn(rec), groupLanguageLabel)[name];
+                else if (name === 'Language') value = getLanguageMacroValue();
+            }
             // Treat literal braces inside chat data as text even in a second macro pass.
             return String(value).replaceAll('{{', '{\u200B{');
         }, description);
@@ -1368,6 +1387,9 @@ function ensureUi() {
                         <button type="button" id="pp-thread-new">
                             <i class="fa-solid fa-plus"></i><span><b>新建小手机支线</b><small>独立背景、短信和记忆</small></span><i class="fa-solid fa-chevron-right"></i>
                         </button>
+                        <button type="button" id="pp-thread-group">
+                            <i class="fa-solid fa-user-group"></i><span><b>创建群聊角色</b><small>一张多人卡，连接主对话或独立聊天</small></span><i class="fa-solid fa-chevron-right"></i>
+                        </button>
                     </div>
                     <div class="pp-window-heading"><strong id="pp-thread-heading">我的对话 <small id="pp-thread-count"></small></strong>
                         <button type="button" id="pp-thread-import"><i class="fa-solid fa-file-import"></i> 导入</button>
@@ -1387,6 +1409,7 @@ function ensureUi() {
                             ${penIcon('more')}
                         </button>
                         <button type="button" class="pp-photo-attach" aria-label="发送图片" title="发送图片或图片描述" aria-haspopup="dialog">${lineIcon('photo')}</button>
+                        <button type="button" class="pp-voice-attach" aria-label="发送语音" title="打字发语音" aria-haspopup="dialog"><i class="fa-solid fa-microphone" aria-hidden="true"></i></button>
                         <div class="pp-composer-input-wrap">
                             <textarea id="pocket-phone-input" rows="1" placeholder="输入消息"></textarea>
                             <button type="button" class="pp-expression-toggle" aria-controls="pp-expressions" aria-expanded="false" aria-label="表情包和 Emoji" title="表情包和 Emoji"></button>
@@ -1566,8 +1589,12 @@ function ensureUi() {
                         <code>{{phoneHistory}}</code> 最近短信，条数在记忆管理中设置<br>
                         <code>{{phonePinnedMemory}}</code> 当前窗口的置顶原文，未填写时关闭整个条目<br>
                         <code>{{phoneMemory}}</code> 主聊短信摘要或支线已启用的分段记忆<br>
-                        <code>{{Language}}</code> 当前角色语言，未选择时关闭翻译条目<br>
-                        <code>{{phoneStickers}}</code> 当前角色已启用的表情描述，每行一条。没有可用表情时关闭表情包条目
+                        <code>{{Language}}</code> 私聊语言或群默认语言。群聊翻译可单独开关<br>
+                        <code>{{phoneStickers}}</code> 当前角色已启用的表情描述，每行一条。没有可用表情时关闭表情包条目<br>
+                        <code>{{phoneGroupTitle}}</code> 群名，<code>{{phoneGroupScene}}</code> 关联主聊的群背景补充<br>
+                        <code>{{phoneGroupMembers}}</code> 成员姓名、别名和语言，<code>{{phoneGroupLock}}</code> 名单状态<br>
+                        <code>{{phoneGroupLanguages}}</code> 仅列出与群默认语言不同的成员及其语言<br>
+                        👥 群聊条目仅在群里启用。同一预设的群聊共用修改，切回私聊自动恢复。
                     </details>
                     <div id="pp-st-preset-mount" class="pp-st-preset-mount"></div>
                 </div>
@@ -1604,7 +1631,8 @@ function ensureUi() {
                                 <input type="checkbox" id="pp-show-avatars" />
                             </label>
                         </div>
-                        <p class="pp-help">头像仅在小手机内生效。我的头像和显示开关适用于所有短信对话。</p>
+                        <section id="pp-members" hidden></section>
+                        <p class="pp-help" id="pp-avatar-note">头像仅在小手机内生效。我的头像和显示开关适用于所有短信对话。</p>
                         <section class="pp-character-stickers" aria-label="表情包使用设置"></section>
                         <div class="pp-settings-group">
                             <button type="button" class="pp-settings-row" disabled>
@@ -1658,6 +1686,11 @@ function ensureUi() {
                                 <label class="pp-idle-delay">停止输入 <input type="number" id="pp-auto-seconds" min="1" max="300" step="1" inputmode="numeric" aria-label="等待秒数" /> 秒后发送草稿和气泡</label>
                                 <p class="pp-voice-note" id="pp-manual-help">关闭后，点发送只添加气泡。输入框为空时再点一次发送，角色才会回复。</p>
                             </section>
+                            <label class="pp-settings-row pp-time-setting" for="pp-real-time">
+                                <i class="fa-solid fa-calendar-days pp-tint-blue" aria-hidden="true"></i>
+                                <span>真实时间感知<small id="pp-time-help">每天标注一次日期，时分至少间隔 15 分钟。问时间时用当前时分。</small></span>
+                                <input type="checkbox" id="pp-real-time" role="switch" aria-label="真实时间感知" aria-describedby="pp-time-help" />
+                            </label>
                             <button type="button" class="pp-settings-row" data-more-action="offline" aria-haspopup="dialog" hidden>
                                 <i class="fa-solid fa-location-dot pp-tint-mint"></i>
                                 <span>到线下互动</span>
@@ -1849,6 +1882,7 @@ function ensureUi() {
                 <div class="pp-bubble-menu" id="pp-bubble-menu" aria-hidden="true">
                     <button type="button" data-bubble-act="quote"><i class="fa-solid fa-reply"></i> 引用</button>
                     <button type="button" data-bubble-act="recall"><i class="fa-solid fa-rotate-left"></i> 撤回</button>
+                    <button type="button" data-bubble-act="speaker"><i class="fa-solid fa-user-pen"></i> 修正发言人</button>
                     <button type="button" data-bubble-act="edit"><i class="fa-solid fa-pen"></i> 编辑</button>
                     <button type="button" data-bubble-act="delete"><i class="fa-solid fa-trash"></i> 删除</button>
                     <button type="button" data-bubble-act="reroll"><i class="fa-solid fa-rotate"></i> 重 roll</button>
@@ -2082,7 +2116,13 @@ function showView(name, { pickFor } = {}) {
     else delete root.dataset.pickFor;
     if (name === 'preset') {
         scheduleUiWork(() => {
-            if (root.dataset.screen === 'preset' && root.classList.contains('pocket-phone-open')) mountStPresetUi();
+            if (root.dataset.screen !== 'preset' || !root.classList.contains('pocket-phone-open')) return;
+            mountStPresetUi();
+            const host = field('pp-st-preset-mount');
+            host.scrollTop = 0;
+            if (current === 'contact' && currentRecord()?.group) {
+                host.querySelector('#completion_prompt_manager_list [data-pm-identifier^="pp_group_"]')?.scrollIntoView({ block: 'start' });
+            }
         });
     }
     if (name === 'contact') {
@@ -2093,7 +2133,7 @@ function showView(name, { pickFor } = {}) {
     root.querySelector('[data-action="close"]').hidden = !['home', 'sms', 'threads'].includes(name);
     if (name === 'more') root.querySelector('[data-more-action="offline"]').hidden = !currentBranch() || !sameChat();
     root.querySelector('.pocket-phone-topbar [data-tab="sms"]').hidden =
-        name !== 'more' && !(name === 'preset' && current === 'sms');
+        name !== 'more' && !(name === 'preset' && ['sms', 'contact'].includes(current));
     if (name === 'stickers') {
         const back = root.querySelector('#pp-sticker-back');
         const fromSms = current === 'sms';
@@ -2679,6 +2719,9 @@ function phonePresetForSave(live) {
         const row = copy?.order.find(e => e.identifier === PINNED_MEMORY_ENTRY);
         if (row) row.enabled = true;
     }
+    if (Groups.hasEntries(live)) {
+        Groups.restoreOrder(preset, getOpenaiPresetManager()?.getCompletionPresetByName?.(live.preset_settings_openai || getSettings().phonePresetName));
+    }
     return preset;
 }
 
@@ -2702,8 +2745,14 @@ function syncPhonePresetEntries({ render = false, stickerList } = {}) {
     const activeName = getSettings().phonePresetName;
     if ((activeName?.startsWith(PREVIOUS_BUNDLED_PRESET) || activeName?.startsWith(BUNDLED_PRESET_NAME))
         && upgradeMemorySlots(settings)) changed = true;
+    const saved = getOpenaiPresetManager()?.getCompletionPresetByName?.(activeName);
+    if (phonePool && saved && saved !== settings && Groups.installEntries(saved)) changed = true;
+    if (phonePool && Groups.installEntries(settings)) changed = true;
+    const group = phoneTurnData ? phoneTurnData.group : currentRecord()?.group;
     const order = pm.getPromptOrderForCharacter(pm.activeCharacter);
-    const translate = Boolean(getLanguageMacroValue());
+    const source = saved?.prompt_order?.find(g => String(g.character_id) === String(pm.activeCharacter.id));
+    const byId = new Map(source?.order.map(e => [e.identifier, e]));
+    const translate = !group && Boolean(getLanguageMacroValue());
     const voiceEntry = phoneTurnData?.voiceEntry ?? selectedVoiceEntry();
     for (const entry of order) {
         let enabled;
@@ -2718,7 +2767,11 @@ function syncPhonePresetEntries({ render = false, stickerList } = {}) {
                 : Boolean(stickerList);
         } else if ([TRANSLATION_ENTRY, 'sms_translation'].includes(entry.identifier)) {
             enabled = translate;
-        } else continue;
+        } else {
+            if (!Groups.hasEntries(settings)) continue;
+            enabled = Groups.modeEnabled(entry, byId.get(entry.identifier), group);
+            if (enabled === undefined) continue;
+        }
         if (entry.enabled === enabled) continue;
         entry.enabled = enabled;
         changed = true;
@@ -3038,6 +3091,9 @@ function exitPhonePresetSession() {
     const restoreValue = outsidePresetSnapshot?.value;
     const conn = outsideConnectionSnapshot;
     const oai = getContext().chatCompletionSettings || {};
+    if (Groups.hasEntries(oai) && isPhonePoolPresetName(curName) && oai.preset_settings_openai === curName) {
+        Groups.restoreOrder(oai, getOpenaiPresetManager()?.getCompletionPresetByName?.(curName));
+    }
     const prevBind = !!oai.__pp_prev_bind;
     outsidePresetSnapshot = null;
     outsideConnectionSnapshot = null;
@@ -3493,10 +3549,11 @@ function updateHeader() {
         return;
     }
     const meta = getRosterMeta(ch.key);
-    if (title) title.textContent = meta.nickname || ch.name;
+    const rec = currentRecord();
+    if (title) title.textContent = rec?.group ? rec.title + ' (' + (rec.group.members.length + 1) + ')' : meta.nickname || ch.name;
     if (contact && view === 'sms') {
         contact.disabled = false;
-        contact.title = '打开角色设置';
+        contact.title = rec?.group ? '打开群聊设置' : '打开角色设置';
     }
     if (view === 'contact') renderContactPage(ch);
     if (view === 'contact' || view === 'more') {
@@ -3505,7 +3562,7 @@ function updateHeader() {
     }
     if (avatar) {
         const ov = getCharacterOverride(ch.key);
-        const src = ov.avatarDataUrl || ch.avatarUrl;
+        const src = rec?.group?.avatarDataUrl || ov.avatarDataUrl || ch.avatarUrl;
         if (src) avatar.src = src;
         else avatar.removeAttribute('src');
     }
@@ -3528,6 +3585,18 @@ function getMessageHeart(m) {
     return isReply(m) ? String(m.heart || '').trim() : '';
 }
 
+function groupHeartHtml(text) {
+    const group = currentRecord()?.group;
+    if (!group) return escapeHtml(text);
+    return text.split(/\n/).map(line => {
+        const parts = line.match(/^([^：:]+)[：:]\s*(.*)$/);
+        const member = parts && Groups.member(group, parts[1].trim());
+        if (!member) return escapeHtml(line);
+        const name = member.name;
+        return `<span class="pp-heart-name">${escapeHtml(name)}</span>${escapeHtml(parts[2])}`;
+    }).join('\n');
+}
+
 function renderThinkChrome(m) {
     const sections = [
         ['thinking', '思考', '思考过程', 'brain', getMessageThinking(m), !!m.thinkingOpen],
@@ -3542,7 +3611,7 @@ function renderThinkChrome(m) {
     const panels = sections.map(([key, , title, , text, open]) =>
         `<div class="pp-think-panel${open ? ' is-open' : ''}" data-think-panel="${key}" ${open ? '' : 'hidden'}>
             <div class="pp-think-panel-title">${title}</div>
-            <pre class="pp-think-panel-body">${open ? escapeHtml(text) : ''}</pre></div>`);
+            <pre class="pp-think-panel-body">${open ? (key === 'heart' && m.speaker ? groupHeartHtml(text) : escapeHtml(text)) : ''}</pre></div>`);
     return `<div class="pp-think-chrome"><div class="pp-think-actions">${buttons.join('')}</div>${panels.join('')}</div>`;
 }
 
@@ -3562,7 +3631,8 @@ function toggleMessageThinking(box, button) {
     button.setAttribute('aria-expanded', String(open));
     button.title = (open ? '收起' : '查看') + (heart ? '心理话' : '思考过程');
     button.setAttribute('aria-label', button.title);
-    panel.querySelector('.pp-think-panel-body').textContent = open ? (heart ? getMessageHeart(message) : getMessageThinking(message)) : '';
+    if (open && heart && message.speaker) panel.querySelector('.pp-think-panel-body').innerHTML = groupHeartHtml(getMessageHeart(message));
+    else panel.querySelector('.pp-think-panel-body').textContent = open ? (heart ? getMessageHeart(message) : getMessageThinking(message)) : '';
     panel.classList.toggle('is-open', open);
     panel.hidden = !open;
     if (open) panel.scrollTop = 0;
@@ -3644,18 +3714,23 @@ function isPhotoCard(message) {
     return message?.role === 'photo' || (message?.role === 'user' && !message.photoPath && !!message.photoSummary);
 }
 
-function renderMedia(message) {
+function isTypedVoice(message) {
+    return message?.role === 'user' && message.typedVoice === true;
+}
+
+function renderMedia(message, renderText = escapeHtml) {
+    const typed = isTypedVoice(message);
     const { original, translation } = message.role === 'user'
-        ? { original: photoDescription(message.photoSummary), translation: '' }
+        ? { original: typed ? message.text : photoDescription(message.photoSummary), translation: '' }
         : splitTranslation(message.text);
     const voice = message.role === 'voice';
     const text = voice ? plainSpeech(original) : original;
     const translated = voice ? plainSpeech(translation) : translation;
     const expanded = expandedMedia.has(message);
     const details = expanded
-        ? `<div class="pp-media-text">${escapeHtml(voice && !text && !translated ? '无台词' : text)}${translated ? `<div class="pp-media-translation">${escapeHtml(translated)}</div>` : ''}</div>`
+        ? `<div class="pp-media-text">${renderText(voice && !text && !translated ? '无台词' : text)}${translated ? `<div class="pp-media-translation">${renderText(translated)}</div>` : ''}</div>`
         : '';
-    if (!voice) {
+    if (!voice && !typed) {
         return `<button type="button" class="pp-photo" data-media-act="expand" aria-expanded="${expanded}">
             <span class="pp-photo-label"><i class="fa-solid fa-image"></i> 照片</span>
             <span class="pp-photo-view">${expanded ? '收起描述' : '点击查看'}</span>
@@ -3663,6 +3738,11 @@ function renderMedia(message) {
     }
     const wave = [7,12,6,15,22,10,18,13,24,17,9,14,8,18,13,22,11,7,13,8,5]
         .map(h => `<i style="height:${h}px"></i>`).join('');
+    if (typed) {
+        return `<div class="pp-voice-line"><button type="button" class="pp-user-voice" data-media-act="expand" aria-expanded="${expanded}" aria-label="${expanded ? '收起语音文字' : '查看语音文字'}">
+            <i class="fa-solid fa-microphone" aria-hidden="true"></i><span class="pp-wave" aria-hidden="true">${wave}</span><span>${expanded ? '收起' : '转文字'}</span>
+        </button></div>${details}`;
+    }
     return `<div class="pp-voice-line">
         <button type="button" data-media-act="play" title="播放语音" aria-label="播放语音"><i class="fa-solid fa-play"></i><span class="pp-wave" aria-hidden="true">${wave}</span></button>
         <button type="button" data-media-act="expand" aria-expanded="${expanded}">${expanded ? '收起' : '转文字'}</button>
@@ -3731,7 +3811,7 @@ function playSelectedVoice(message) {
         syncVoiceControls();
         return;
     }
-    playCloudVoice(message, voiceConfig(s.activeVoiceProviderId, s.voiceConnection), false);
+    playCloudVoice(message, voiceConfig(s.activeVoiceProviderId, s.voiceConnection, message), false);
 }
 
 function playCloudVoice(message, options, preview) {
@@ -3850,7 +3930,9 @@ function playVoice(message) {
         toastr?.info?.('这条语音只有音效提示，没有可朗读的台词');
         return;
     }
-    const lang = spokenLanguage(text, getCharPhoneLanguage());
+    const group = message.speaker && currentRecord()?.group;
+    const language = group ? groupLanguage(Groups.member(group, message.speaker)) : getCharPhoneLanguage();
+    const lang = group && language === 'ja' && /[一-龥]/u.test(text) ? 'ja-JP' : spokenLanguage(text, language);
     const voices = synth.getVoices().filter(v => v.localService);
     const local = voices.find(v => v.lang === lang)
         || voices.find(v => v.lang.split(/[-_]/)[0] === lang.split('-')[0]);
@@ -3911,47 +3993,58 @@ function refreshMedia(message) {
 }
 
 function handleMediaAction(message, action) {
-    if (message?.role !== 'voice' && !isPhotoCard(message)) return;
+    if (message?.role !== 'voice' && !isTypedVoice(message) && !isPhotoCard(message)) return;
     if (action === 'play' && message.role === 'voice') return playSelectedVoice(message);
     if (expandedMedia.has(message)) expandedMedia.delete(message);
     else expandedMedia.add(message);
     refreshMedia(message);
 }
 
-function renderBubbleInnerHtml(m) {
+function bubbleTextRenderer() {
+    const group = currentRecord()?.group;
+    return group ? Groups.mentionRenderer(group, getActiveUserInfo().name, escapeHtml) : escapeHtml;
+}
+
+function renderBubbleInnerHtml(m, renderText = bubbleTextRenderer()) {
     const thinkChrome = renderThinkChrome(m);
     let bodyHtml = '';
     if (m.payment && Wallet.validPayment(m.payment)) {
-        bodyHtml = WalletUI.card(m);
+        bodyHtml = (m.recipient ? '<div class="pp-pay-to">给 ' + escapeHtml(m.recipient) + '</div>' : '') + WalletUI.card(m);
     } else if (m.role === 'sticker') {
         bodyHtml = stickerImageHtml(m.stickerUrl, messageContent(m));
-    } else if (m.role === 'voice' || isPhotoCard(m)) {
-        bodyHtml = renderMedia(m);
+    } else if (m.role === 'voice' || isTypedVoice(m) || isPhotoCard(m)) {
+        bodyHtml = renderMedia(m, renderText);
     } else if (m.role !== 'char') {
         bodyHtml = m.role === 'user' && m.photoPath
             ? userPhotoHtml(m.photoPath)
             : m.role === 'user' && m.stickerUrl
             ? stickerImageHtml(m.stickerUrl, `[表情] ${m.text}`)
-            : escapeHtml(String(m.text || ''));
+            : renderText(String(m.text || ''));
     } else {
-        const { original, translation } = splitTranslation(m.text);
+        const text = cleanTextReply(m.text);
+        const { original, translation } = splitTranslation(text);
         if (!translation) {
-            bodyHtml = escapeHtml(original || String(m.text || ''));
+            bodyHtml = renderText(original || text);
         } else {
             const collapsed = !!m.i18nCollapsed;
-            bodyHtml = `<div class="pp-bubble-body"><div class="pp-bubble-original">${escapeHtml(original)}</div><div class="pp-i18n-wrap${collapsed ? ' is-collapsed' : ''}"><div class="pp-i18n-divider"></div><div class="pp-bubble-i18n">${escapeHtml(translation)}</div><button type="button" class="pp-i18n-toggle" data-i18n-toggle="1">${collapsed ? '展开翻译' : '收起翻译'}</button></div></div>`;
+            bodyHtml = `<div class="pp-bubble-body"><div class="pp-bubble-original">${renderText(original)}</div><div class="pp-i18n-wrap${collapsed ? ' is-collapsed' : ''}"><div class="pp-i18n-divider"></div><div class="pp-bubble-i18n">${renderText(translation)}</div><button type="button" class="pp-i18n-toggle" data-i18n-toggle="1">${collapsed ? '展开翻译' : '收起翻译'}</button></div></div>`;
         }
     }
     if (m.role === 'user' && m.quote) {
-        bodyHtml = `<div class="pp-sent-quote">${quoteHtml(m.quote)}</div>${bodyHtml}`;
+        bodyHtml = `<div class="pp-sent-quote">${quoteHtml(m.quote, renderText)}</div>${bodyHtml}`;
     }
     if (!thinkChrome) return bodyHtml;
     return `${thinkChrome}<div class="pp-bubble-main">${bodyHtml}</div>`;
 }
 
+function showSmsAvatars() {
+    const group = currentRecord()?.group;
+    return group ? group.showAvatars !== false : getSettings().avatarDisplayMode === 'both';
+}
+
 function getMessageAvatarUrl(role) {
     const s = getSettings();
-    if (s.avatarDisplayMode !== 'both') return '';
+    if (!showSmsAvatars()) return '';
     if (role === 'user') {
         return s.userAvatarDataUrl || getActiveUserInfo().avatarUrl || '';
     }
@@ -3964,8 +4057,15 @@ function getMessageAvatarUrl(role) {
     return '';
 }
 
-function wrapMessageRow(role, bubbleHtml, extraRowClass = '') {
-    const showAvatars = getSettings().avatarDisplayMode === 'both' && (role === 'user' || role === 'char' || role === 'voice' || role === 'photo');
+function wrapMessageRow(role, bubbleHtml, extraRowClass = '', speaker = '') {
+    if (speaker) {
+        const name = escapeHtml(speaker);
+        const face = showSmsAvatars()
+            ? `<button type="button" class="pp-face" data-sender="${name}" aria-label="设置 ${name}，长按可提及" title="点击设置，长按 @${name}">${memberFace(speaker)}</button>` : '';
+        return `<div class="pp-msg-row char pp-group-row ${extraRowClass}">${face}<div class="pp-msg-main">
+            <button type="button" class="pp-speaker" style="--person:${memberHue(speaker)}" data-sender="${name}" title="点击设置，长按 @${name}">${name}</button>${bubbleHtml}</div></div>`;
+    }
+    const showAvatars = showSmsAvatars() && (role === 'user' || role === 'char' || role === 'voice' || role === 'photo');
     const rowCls = ['pp-msg-row', role, extraRowClass].filter(Boolean).join(' ');
     if (!showAvatars) {
         return extraRowClass
@@ -3992,18 +4092,19 @@ function roleClass(role) {
 let peekedRecalls = new WeakSet();
 
 function recallLabel(message) {
-    return message.role === 'user' ? '你撤回了一条消息' : '对方撤回了一条消息';
+    return message.role === 'user' ? '你撤回了一条消息' : (message.speaker || '对方') + '撤回了一条消息';
 }
 
 function renderRecallContent(message) {
-    const label = recallLabel(message);
+    const label = escapeHtml(recallLabel(message));
     if (message.role === 'user') return `<span class="pp-recall-label">${label}</span>`;
     const open = peekedRecalls.has(message);
-    const original = open ? `<div class="pp-recall-original">${escapeHtml(stripI18nForHistory(message.text))}</div>` : '';
+    const original = open ? `<div class="pp-recall-original">${escapeHtml(stripI18nForHistory(message.role === 'char' ? cleanTextReply(message.text) : message.text))}</div>` : '';
     return `${renderThinkChrome(message)}<button type="button" class="pp-recall-label" data-recall-peek aria-expanded="${open}">${label}<span>${open ? '收起' : '偷看'}</span></button>${original}`;
 }
 
 function renderTypingBubbleHtml() {
+    if (currentRecord()?.group) return `<div class="pp-typing pp-group-typing" role="status">${escapeHtml(activeReply?.nextSpeaker || '有人')}正在输入…</div>`;
     const bubble = `<div class="pocket-phone-bubble pp-role-char pp-typing" role="status" aria-label="对方正在输入"><span></span><span></span><span></span></div>`;
     return wrapMessageRow('char', bubble);
 }
@@ -4106,10 +4207,15 @@ function renderMessages(opts = {}) {
         lastDay = stamp.day;
         return `<time class="${ios ? 'pp-ios-time' : line ? 'pp-line-day' : 'pp-sms-time'}">${label}</time>`;
     }
+    const renderText = bubbleTextRenderer();
     const parts = rows.map((m, offset) => {
         const idx = start + offset;
         if (replaced(idx)) return '';
         const enter = animateIdx === idx ? 'pp-bubble-enter' : '';
+        const previous = rows[offset - 1];
+        const continuous = m.speaker && previous?.speaker === m.speaker && !previous.recall
+            && !replaced(idx - 1) && !breaks.has(m);
+        const senderClass = continuous ? enter + ' pp-same-sender' : enter;
         if (m.role === 'meta') {
             if (m.paymentNotice) return `<div class="pp-role-meta pp-pay-notice ${enter}" data-idx="${idx}">${escapeHtml(m.text)}</div>`;
             const dismiss = isReplyFailure(m)
@@ -4123,7 +4229,7 @@ function renderMessages(opts = {}) {
         }
         const hasThink = !!(getMessageThinking(m) || getMessageHeart(m));
         const next = ios && activeThread[idx + 1];
-        const joined = next && !next.recall && next.role !== 'meta' && (next.role === 'user') === (m.role === 'user')
+        const joined = next && next.speaker === m.speaker && !next.recall && next.role !== 'meta' && (next.role === 'user') === (m.role === 'user')
             && !breaks.has(next) && !(replaceEnd > writeAt && idx + 1 === writeAt);
         const cls = [
             'pocket-phone-bubble',
@@ -4136,16 +4242,16 @@ function renderMessages(opts = {}) {
             hasThink ? 'has-thinking' : '',
             (m.role === 'char' && splitTranslation(m.text).translation) ? 'has-i18n' : '',
         ].filter(Boolean).join(' ');
-        const bubble = `<div class="${cls}" data-idx="${idx}" data-role="${escapeHtml(m.role)}">${renderBubbleInnerHtml(m)}</div>`;
+        const bubble = `<div class="${cls}" data-idx="${idx}" data-role="${escapeHtml(m.role)}">${renderBubbleInnerHtml(m, renderText)}</div>`;
         if (ios) {
             const status = offset === lastUser ? `<span class="pp-ios-status">${!m.pending && offset < lastReply ? '已读' : '已发送'}</span>` : '';
             const side = m.role === 'user' ? 'user' : 'char';
             const group = `<div class="pp-bubble-with-receipt ${side}">${bubble}</div>`;
-            return divider + wrapMessageRow(side, group, enter) + status;
+            return divider + wrapMessageRow(side, group, senderClass, m.speaker) + status;
         }
         const receipt = line ? lineReceipt(m, stamp, offset < lastReply) : renderReadReceipt(m);
         const withReceipt = wrapBubbleWithReceipt(m.role, bubble, receipt);
-        return divider + wrapMessageRow(isReply(m) ? 'char' : m.role, withReceipt, enter);
+        return divider + wrapMessageRow(isReply(m) ? 'char' : m.role, withReceipt, senderClass, m.speaker);
     });
     if (!opts.older && phoneTyping) parts.splice(Math.max(0, writeAt - start), 0, renderTypingBubbleHtml());
     if (start > 0) {
@@ -4157,7 +4263,7 @@ function renderMessages(opts = {}) {
         return;
     }
     if (!activeReply && currentBranch() && activeThread.every(isReplyFailure)) {
-        parts.push('<button type="button" class="pp-branch-start" title="使用当前聊天模型生成第一条短信"><i class="fa-solid fa-comment-dots" aria-hidden="true"></i>让对方先发</button>');
+        parts.push('<button type="button" class="pp-branch-start" title="使用当前聊天模型生成第一条短信"><i class="fa-solid fa-comment-dots" aria-hidden="true"></i>' + (currentBranch().group ? '让群里的人先发' : '让对方先发') + '</button>');
     }
     replaceMessagesHtml(box, parts.join(''));
     if (idleTypingRow && !activeReply) box.append(idleTypingRow);
@@ -4547,6 +4653,8 @@ function syncIdleSettings() {
     const enabled = document.getElementById('pp-auto-enabled');
     const seconds = document.getElementById('pp-auto-seconds');
     if (!enabled || !seconds) return;
+    const clock = document.getElementById('pp-real-time');
+    if (clock) clock.checked = getSettings().realTimeAwareness === true;
     enabled.checked = getSettings().autoReplyEnabled !== false;
     seconds.value = String(idleSeconds());
     seconds.disabled = !enabled.checked;
@@ -4655,8 +4763,8 @@ const idleReply = {
     },
 };
 
-function quoteHtml(quote) {
-    return `<strong>${escapeHtml(quote.name)}</strong><span>${escapeHtml(quote.photo ? '[照片]' : quote.text)}</span>`;
+function quoteHtml(quote, renderText = escapeHtml) {
+    return `<strong>${escapeHtml(quote.name)}</strong><span>${renderText(quote.photo ? '[照片]' : quote.text)}</span>`;
 }
 
 function setQuote(quote) {
@@ -4684,7 +4792,8 @@ function quoteMessage(m) {
     const { original } = splitTranslation(own ? messageContent({ ...m, quote: null }) : messageContent(m));
     const user = getActiveUserInfo().name;
     setQuote({
-        name: own ? user : document.getElementById('pocket-phone-title')?.textContent || getActiveCharacter()?.name || '角色',
+        ...(currentRecord()?.group ? { group: true } : {}),
+        name: own ? user : m.speaker || document.getElementById('pocket-phone-title')?.textContent || getActiveCharacter()?.name || '角色',
         text: m.payment ? paymentPreview(m) : original,
         ...(own && m.pending ? { sourceId: m.quoteId ??= newLocalId('quote') } : {}),
         ...(m.photoPath || m.photoSummary ? { photo: true } : {}),
@@ -4731,8 +4840,46 @@ function useThread(messages) {
     }
 }
 
+function openUserVoiceComposer() {
+    if (activeReply) return toastr?.info?.('请等对方回复结束或先停止回复');
+    if (composing || !sameChat() || !getActiveCharacter()) return;
+    const thread = activeThread;
+    const draft = composerInput();
+    const original = draft.value;
+    const resume = idleTimer.running;
+    const send = field('pp-modal-ok');
+    let sent = false, typing = false;
+    openModal({
+        title: '发语音', okLabel: '发送语音', chatTool: 'user-voice',
+        bodyHtml: '<textarea id="pp-user-voice-text" rows="4" aria-label="语音文字" placeholder="输入想说的话…"></textarea>',
+        onOk() {
+            const text = input.value.trim();
+            if (!text || typing || sent || activeReply || activeThread !== thread || !sameChat()) return false;
+            sent = true;
+            if (draft.value === original) {
+                draft.value = '';
+                autoGrowComposerInput();
+            }
+            queueUserMessage({ text, typedVoice: true });
+        },
+        onClose() {
+            send.disabled = false;
+            if ((sent || resume) && activeThread === thread && sameChat()) idleReply.restart();
+        },
+    });
+    const input = field('pp-user-voice-text');
+    input.value = original;
+    const update = () => { send.disabled = typing || !input.value.trim(); };
+    input.addEventListener('input', update);
+    input.addEventListener('compositionstart', () => { typing = true; update(); });
+    input.addEventListener('compositionend', () => { typing = false; update(); });
+    update();
+    input.focus();
+}
+
 function bindComposer(root) {
     const input = root.querySelector('#pocket-phone-input');
+    root.querySelector('.pp-voice-attach').addEventListener('click', openUserVoiceComposer);
     root.querySelector('#pocket-phone-reply').addEventListener('click', () => {
         if (activeReply) return stopModelReply();
         if (composing) return;
@@ -4807,6 +4954,10 @@ function bindComposer(root) {
         idleReply.cancel();
         setQuote(null);
         input.focus();
+    });
+    root.querySelector('#pp-real-time').addEventListener('change', e => {
+        getSettings().realTimeAwareness = e.target.checked;
+        saveSettingsDebounced();
     });
     root.querySelector('#pp-auto-enabled').addEventListener('change', e => {
         idleReply.cancel();
@@ -4887,10 +5038,10 @@ function syncMultilangMoreLabel() {
     const label = document.querySelector('#pp-more-multilang .pp-more-multilang-label');
     const item = document.getElementById('pp-more-multilang');
     syncPhonePresetEntries({ render: true });
-    const on = Boolean(getLanguageMacroValue());
+    const on = currentRecord()?.group ? currentRecord().group.translate !== false : Boolean(getLanguageMacroValue());
     const lang = getLanguageOption();
     if (label) {
-        label.textContent = on ? (lang?.label || '未选语言') : '已关闭';
+        label.textContent = currentRecord()?.group ? groupLanguageLabel() : on ? (lang?.label || '未选语言') : '已关闭';
     }
     item?.classList.toggle('pp-more-item-on', on);
 }
@@ -4921,7 +5072,8 @@ function handleMoreAction(action) {
             openBubbleColorEditor();
             break;
         case 'voice-id':
-            showView('character-voice');
+            if (currentRecord()?.group) groupVoiceEditor(currentRecord());
+            else showView('character-voice');
             break;
         case 'recall':
             openRecallSettings();
@@ -5587,12 +5739,14 @@ function getMemoryTokenLimit() {
 }
 
 function defaultMemoryPrompt() {
+    if (currentRecord()?.group) return Groups.rules.memory;
     const selected = phoneSessionActive && isOnPhonePreset() ? getContext().chatCompletionSettings : null;
     return String(selected?.extensions?.[MODULE_NAME]?.memoryPrompt
         || bundledPhonePreset?.extensions?.[MODULE_NAME]?.memoryPrompt || '').trim();
 }
 
 function getMemorySummaryPrompt() {
+    if (currentRecord()?.group) return currentRecord().group.memoryPrompt || Groups.rules.memory;
     return String(getSettings().memorySummaryPrompt || '').trim() || defaultMemoryPrompt();
 }
 
@@ -6010,7 +6164,8 @@ function bindMemoryPageEvents(root) {
     root.querySelector('#pp-memory-prompt-reset')?.addEventListener('click', () => {
         const ta = /** @type {HTMLTextAreaElement|null} */ (document.getElementById('pp-memory-prompt'));
         if (ta) ta.value = defaultMemoryPrompt();
-        getSettings().memorySummaryPrompt = '';
+        if (currentRecord()?.group) delete currentRecord().group.memoryPrompt;
+        else getSettings().memorySummaryPrompt = '';
         persistSettingsNow();
         toastr?.success?.('已恢复默认压缩提示词');
     });
@@ -6149,7 +6304,8 @@ function saveMemoryPageForm() {
     if (!memEl || memEl.dataset.scope !== memoryScope()) return;
     saveSmsHistoryCount(document.getElementById('pp-history-count'));
     const promptVal = (promptEl?.value || '').trim();
-    s.memorySummaryPrompt = (promptVal && promptVal !== defaultMemoryPrompt())
+    if (currentRecord()?.group) currentRecord().group.memoryPrompt = promptVal;
+    else s.memorySummaryPrompt = (promptVal && promptVal !== defaultMemoryPrompt())
         ? promptVal
         : '';
     const limit = Number(limitEl?.value);
@@ -6165,6 +6321,7 @@ function saveMemoryPageForm() {
 }
 
 function openMultilangLanguagePicker() {
+    if (currentRecord()?.group) return groupLanguageEditor(currentRecord());
     const ch = getActiveCharacter();
     if (!ch) return toastr?.warning?.('请先选择角色');
     const cur = getLanguageOption()?.id || '';
@@ -6262,7 +6419,7 @@ function renderThreadList() {
     field('pp-thread-count').textContent = String(records.length);
     box.innerHTML = rows.map(t => {
         const active = t === current;
-        const label = t.kind === 'branch' ? '独立支线' : t.mainChatId === mainId ? '当前主聊' : '主聊 · ' + t.mainChatId;
+        const label = (t.group ? '群聊 · ' : '') + (t.kind === 'branch' ? '独立支线' : t.mainChatId === mainId ? '当前主聊' : '主聊 · ' + t.mainChatId);
         const preview = getThreadPreview({ activeId: t.id, threads: [t] });
         return `<article class="pp-window${active ? ' is-active' : ''}" data-window="${escapeHtml(t.id)}">
             <button type="button" class="pp-window-open" data-window-action="open">
@@ -6442,10 +6599,12 @@ async function connectBranchOffline(rec, includePin = false) {
         phoneVisits.delete(rec.messages);
         bindThread(key, bag, rec);
         const ov = getCharacterOverride(key);
-        (ov.memoryByChat ??= {})[id] = summary;
-        (ov.importStateByChat ??= {})[id] = {
+        if (rec.group) rec.group.summary = summary;
+        else (ov.memoryByChat ??= {})[id] = summary;
+        const state = rec.group ? (rec.group.importState = {}) : ((ov.importStateByChat ??= {})[id] = {});
+        Object.assign(state, {
             lastMemoryFp: fingerprintText(summary), lastMsgTs: until, lastSessionFp: fingerprintText(inner),
-        };
+        });
         pendingOfflineChats.delete(rec);
         persistSettingsNow();
         connected = true;
@@ -6459,6 +6618,361 @@ async function connectBranchOffline(rec, includePin = false) {
         await closePhone();
         toastr?.success?.('已连接新的主对话，可以继续线下互动了');
     } else if (!current()) onChatContextChanged();
+}
+
+function newGroupDialog() {
+    const key = threadKey(), host = getMainChatId();
+    const drafts = [{ title: '', scene: '' }, ...Groups.scenes.map(x => ({ ...x, opening: '' }))];
+    let choice = -1;
+    const choose = n => {
+        if (choice >= 0) Object.assign(drafts[choice], {
+            title: field('pp-window-name').value, scene: field('pp-window-scene').value, opening: field('pp-window-opening').value,
+        });
+        choice = n;
+        field('pp-window-name').value = drafts[n].title;
+        field('pp-window-scene').value = drafts[n].scene;
+        field('pp-window-opening').value = drafts[n].opening || '';
+        field('pp-group-scenes').hidden = field('pp-group-first').hidden = n === 0;
+        field('pp-modal-body').querySelectorAll('[data-group-pick]').forEach(b => {
+            const i = Number(b.dataset.groupPick);
+            b.setAttribute('aria-pressed', String(i === -1 ? n > 0 : i === n));
+        });
+    };
+    openModal({
+        title: '创建群聊角色', chatTool: 'branch', okLabel: '创建群聊',
+        bodyHtml: `<div class="pp-scene-picks">
+            <button type="button" data-group-pick="0" ${host ? '' : 'disabled'}>连接主对话</button>
+            <button type="button" data-group-pick="-1">新建独立小手机</button></div>
+            <div class="pp-scene-picks" id="pp-group-scenes">${Groups.scenes.map((s, i) =>
+                '<button type="button" data-group-pick="' + (i + 1) + '">' + s.title + '</button>').join('')}</div>
+            <label>群聊名称<input type="text" maxlength="64" id="pp-window-name" placeholder="输入群名"></label>
+            <label>群聊补充设定 · 选填<textarea id="pp-window-scene" rows="5" placeholder="群的用途、成员关系或其他要求"></textarea></label>
+            <label id="pp-group-first">开场短信 · 选填<textarea id="pp-window-opening" rows="2" placeholder="每行填写 姓名：内容，留空可让群里的人先发"></textarea></label>
+            <p class="pp-help">连接主对话会共享剧情并沿用写回设置。独立群聊仅使用本窗口的背景与记忆。创建时不会请求模型。</p>`,
+        onOk() {
+            const title = field('pp-window-name').value.trim(), scene = field('pp-window-scene').value.trim();
+            if (!title) { field('pp-window-name').focus(); return false; }
+            if (key !== threadKey() || (!choice && (!host || host !== getMainChatId()))) return;
+            const group = { members: [] }, messages = [], replyGroupId = newReplyGroupId();
+            if (choice) for (const line of field('pp-window-opening').value.split(/\r?\n/).filter(x => x.trim())) {
+                const parts = line.match(/^([^:：]+)[:：](.+)$/);
+                const speaker = Groups.resolver(group, getActiveUserInfo().name)(parts?.[1]);
+                if (!speaker || !parts[2].trim()) { toastr?.warning?.('请按「姓名：内容」填写每条开场短信'); return false; }
+                Groups.add(group, speaker);
+                group.started = true;
+                messages.push({ role: 'char', speaker, text: parts[2].trim(), ts: Date.now(), replyGroupId });
+            }
+            const rec = { id: newLocalId('th'), group, title, scene, messages, updatedAt: Date.now(), renamed: true,
+                ...(choice ? { kind: 'branch', segments: [], mainChatId: '' } : { connected: true, mainChatId: host }) };
+            void changeWindow(() => {
+                ensureThreadStore(key).threads.push(rec);
+                switchToThread(rec);
+            });
+            return false;
+        },
+    });
+    let last = 1;
+    field('pp-modal-body').querySelectorAll('[data-group-pick]').forEach(b => b.onclick = () => {
+        const n = Number(b.dataset.groupPick);
+        if (n > 0) last = n;
+        choose(n < 0 ? last : n);
+    });
+    choose(host ? 0 : 1);
+}
+
+function convertGroup(rec) {
+    if (activeReply) return toastr?.info?.('请等回复结束再转换窗口');
+    if (rec.group || !window.confirm('将这个窗口转为群聊？旧消息保留原署名，不推测成员。转换前建议先导出。')) return;
+    const ov = getCharacterOverride(threadKey());
+    const id = chatScopeId(rec.mainChatId);
+    const group = { members: [], started: rec.messages.some(isReply) };
+    if (rec.kind !== 'branch') {
+        group.summary = ov.memoryByChat?.[id] || '';
+        group.importState = ov.importStateByChat?.[id] || { lastMsgTs: 0 };
+        if (ov.memoryByChat) delete ov.memoryByChat[id];
+        if (ov.importStateByChat) delete ov.importStateByChat[id];
+        rec.connected = true;
+    }
+    for (const m of rec.messages) if (isReply(m)) m.speaker = getActiveCharacter().name;
+    rec.group = group;
+    rec.renamed = true;
+    persistSettingsNow();
+    closeModal();
+    renderThreadList();
+    updateHeader();
+}
+
+function memberProfile(name, create = false) {
+    const ov = getCharacterOverride();
+    const profiles = ov.groupProfiles ??= [];
+    let profile = profiles.find(p => p.name === name);
+    if (!profile && create) {
+        profile = { name };
+        profiles.push(profile);
+    }
+    return profile;
+}
+
+function groupLanguage(m) {
+    return m?.language || (m && memberProfile(m.name)?.language) || currentRecord()?.group?.language || '';
+}
+
+function groupLanguageLabel(m) {
+    const id = groupLanguage(m);
+    return PHONE_LANGUAGE_OPTIONS.find(o => o.id === id)?.label || id || '根据人设和语境';
+}
+
+function groupLanguageField(label, value = '', fallback = '自动 · 根据人设和语境') {
+    const options = [{ id: '', label: fallback }, { id: '简体中文', label: '简体中文' }, ...PHONE_LANGUAGE_OPTIONS];
+    const custom = !options.some(o => o.id === value);
+    return `<label class="pp-group-lang">${escapeHtml(label)}
+        <select class="pp-group-select">${options.map(o => `<option value="${escapeHtml(o.id)}" ${o.id === value ? 'selected' : ''}>${escapeHtml(o.label)}</option>`).join('')}
+        <option value="custom" ${custom ? 'selected' : ''}>自定义语言</option></select>
+        <input type="text" maxlength="80" placeholder="语言或方言" value="${custom ? escapeHtml(value) : ''}"></label>`;
+}
+
+function readGroupLanguages() {
+    return [...field('pp-modal-body').querySelectorAll('.pp-group-lang')].map(row => {
+        const value = row.querySelector('select').value;
+        return value === 'custom' ? row.querySelector('input').value.trim() : value;
+    });
+}
+
+function groupLanguageEditor(rec) {
+    const g = rec.group;
+    openModal({ title: '群聊语言', chatTool: 'branch', okLabel: '保存',
+        bodyHtml: groupLanguageField('群聊默认语言', g.language) +
+            `<label class="pp-pin-choice"><input type="checkbox" id="pp-group-translate" ${g.translate !== false ? 'checked' : ''}> 外语附中文翻译</label>
+            <p class="pp-help">成员单独指定的语言优先，其次使用同卡成员默认语言，最后跟随本群。</p>` +
+            g.members.map(m => groupLanguageField(m.name, m.language, memberProfile(m.name)?.language ? '成员默认 · ' + groupLanguageLabel({name:m.name}) : '跟随群聊')).join(''),
+        onOk() {
+            if (rec !== currentRecord()) return;
+            const [language, ...values] = readGroupLanguages();
+            g.language = language;
+            g.translate = field('pp-group-translate').checked;
+            g.members.forEach((m,i) => { m.language = values[i] || ''; });
+            persistSettingsNow();
+            updateHeader();
+            syncMultilangMoreLabel();
+        },
+    });
+}
+
+function groupVoiceForm(name, profile = {}) {
+    const ids = characterVoiceIds(profile);
+    const meta = getActiveVoiceProviderMeta();
+    if (!meta.builtin) ids[meta.id] ??= '';
+    return voiceEditorHtml({ name, key: name, ids }, true);
+}
+
+function groupVoiceEvents(rec, members) {
+    const box = field('pp-modal-body');
+    box.querySelectorAll('form').forEach((form, i) => {
+        form.onsubmit = e => { e.preventDefault(); field('pp-modal-ok').click(); };
+        form.onclick = e => {
+            const button = e.target.closest('[data-voice-preview]');
+            if (button && rec === currentRecord()) previewCharacterVoice(button, groupLanguage(members[i]));
+        };
+        form.oninput = () => { stopVoice(); };
+    });
+}
+
+function readGroupVoice(form, profile) {
+    const ids = Object.fromEntries([...form.querySelectorAll('[data-voice-provider]')].map(input =>
+        [input.dataset.voiceProvider, input.value.trim()]));
+    saveCharacterVoiceIds(profile, ids);
+}
+
+function groupVoiceEditor(rec) {
+    const members = [null, ...rec.group.members];
+    ensureVoiceSettingsShape();
+    openModal({ title: '群聊音色', chatTool: 'voice', okLabel: '保存音色',
+        bodyHtml: '<p class="pp-help">留空依次使用群聊、角色卡和服务商的默认音色。' + voiceEditorNote() + '</p>' +
+            members.map(m => {
+                const name = m?.name || '群聊默认音色';
+                return `<details class="pp-member-voice"><summary>${escapeHtml(name)}</summary>
+                    ${groupVoiceForm(name, m ? memberProfile(name) : rec.group)}</details>`;
+            }).join(''),
+        onClose: () => { if (voicePlayback?.preview) stopVoice(); },
+        onOk() {
+            if (rec !== currentRecord()) return;
+            field('pp-modal-body').querySelectorAll('form').forEach((form, i) => {
+                const name = members[i]?.name;
+                if (!name) readGroupVoice(form, rec.group);
+                else if (memberProfile(name) || [...form.querySelectorAll('input')].some(x => x.value.trim())) {
+                    readGroupVoice(form, memberProfile(name, true));
+                }
+            });
+            persistSettingsNow();
+            updateHeader();
+        },
+    });
+    groupVoiceEvents(rec, members);
+}
+
+function groupPromptEditor(rec) {
+    const labels = { scene:'群聊场景', interaction:'多人互动', format:'署名与气泡', translation:'多语言翻译', heart:'多人心理话', check:'回复检查' };
+    openModal({ title: '旧版本群覆盖', chatTool:'branch', okLabel:'保存',
+        bodyHtml: '<p class="pp-help">仅此群生效。清空并保存后跟随预设。</p>' +
+            Object.entries(labels).map(([key, label]) => `<label>${label}<textarea rows="4" data-rule="${key}">${escapeHtml(rec.group.rules?.[key] || '')}</textarea></label>`).join(''),
+        onOk() {
+            if (rec !== currentRecord()) return;
+            const rules = {};
+            for (const el of field('pp-modal-body').querySelectorAll('[data-rule]')) {
+                if (el.value.trim() && el.value !== Groups.rules[el.dataset.rule]) rules[el.dataset.rule] = el.value.trim();
+            }
+            rec.group.rules = rules;
+            renderContactPage(getActiveCharacter());
+            persistSettingsNow();
+        },
+    });
+}
+
+function memberHue(name) {
+    let hash = 2166136261;
+    for (const c of name) hash = Math.imul(hash ^ c.codePointAt(0), 16777619);
+    return (hash >>> 0) % 360;
+}
+
+function memberFace(name, profile = memberProfile(name)) {
+    return profile?.avatarDataUrl
+        ? `<img class="pp-msg-avatar" alt="" src="${escapeHtml(profile.avatarDataUrl)}">`
+        : `<span class="pp-msg-avatar pp-initial" style="--person:${memberHue(name)}">${escapeHtml([...name][0] || '?')}</span>`;
+}
+
+function groupSettings(rec) {
+    const g = rec.group;
+    const ready = g.started || rec.messages.some(isReply);
+    return `<div class="pp-settings-group">
+        <button type="button" class="pp-settings-row" data-room="language"><i class="fa-solid fa-language"></i><span>群聊语言</span><small>${escapeHtml(groupLanguageLabel())}</small></button>
+        <button type="button" class="pp-settings-row" data-room="voice"><i class="fa-solid fa-wave-square"></i><span>群聊音色</span><i class="fa-solid fa-chevron-right"></i></button>
+        <button type="button" class="pp-settings-row" data-room="rules"><i class="fa-solid fa-list"></i><span>群聊提示词</span><small>编辑预设</small><i class="fa-solid fa-chevron-right"></i></button>
+        ${Object.keys(g.rules || {}).length ? '<button type="button" class="pp-settings-row" data-room="legacy"><i class="fa-solid fa-pen"></i><span>旧版本群覆盖</span><i class="fa-solid fa-chevron-right"></i></button>' : ''}
+        </div>
+        <h4>群成员 · ${g.members.length}</h4>
+        <div class="pp-settings-group">
+        ${g.members.map((m,i) => {
+            const p = memberProfile(m.name);
+            return `<button type="button" class="pp-settings-row pp-member" data-person="${i}">
+                ${memberFace(m.name, p)}<span>${escapeHtml(m.name)}<small>${escapeHtml(groupLanguageLabel(m))} · ${Object.values(characterVoiceIds(p)).some(Boolean) ? '已设置音色' : '默认音色'}</small></span>
+                <i class="fa-solid fa-chevron-right"></i></button>`;
+        }).join('')}
+        ${ready ? '<button type="button" class="pp-settings-row" data-room="add"><i class="fa-solid fa-plus"></i><span>手动添加成员</span></button>' :
+            '<p class="pp-help">收到第一条群聊回复后，这里会列出发言人。没有识别到姓名时，也可以手动添加成员和头像。</p>'}
+        ${g.members.length ? `<label class="pp-settings-row"><span>仅允许已有成员发言</span><input type="checkbox" id="pp-group-lock" ${g.locked ? 'checked' : ''}></label>` : ''}
+        </div>`;
+}
+
+function groupMemberEditor(rec, m) {
+    if (activeReply) return toastr?.info?.('请等本轮回复结束再编辑成员');
+    const g = rec.group;
+    const old = m?.name;
+    const p = old && memberProfile(old);
+    let avatar = p?.avatarDataUrl || '', pending = false;
+    const others = g.members.filter(x => x !== m);
+    ensureVoiceSettingsShape();
+    openModal({
+        title: old || '添加成员', chatTool: 'branch', okLabel: '保存',
+        bodyHtml: `<div class="pp-member-photo"><button type="button" id="pp-person-picture">${memberFace(old || '?', p)}<span>上传头像</span></button>
+            <button type="button" id="pp-clear-picture">恢复默认</button><input type="file" id="pp-person-file" accept="image/*" hidden></div>
+            <label>角色名称<input type="text" id="pp-person-name" maxlength="48" value="${escapeHtml(old || '')}"></label>
+            <label>本群别名<input type="text" id="pp-person-alias" placeholder="多个名字用顿号分隔" value="${escapeHtml(m?.aliases.join('、') || '')}"></label>
+            <p class="pp-help">同卡同名成员共享头像、默认语言和音色。别名和本群语言仅在这个群生效。</p>
+            ${groupLanguageField('成员默认语言', p?.language, '跟随群聊')}
+            ${groupLanguageField('本群语言', m?.language, '使用成员默认')}
+            <details class="pp-member-voice"><summary>音色 ID</summary>${groupVoiceForm(old || '新成员', p)}</details>
+            ${m ? '<button type="button" class="pp-secondary-btn" id="pp-leave-group">移出本群</button>' : ''}
+            ${m && others.length ? `<label>合并到其他成员<select class="pp-group-select" id="pp-merge"><option value="">不合并</option>
+            ${others.map(x => '<option>' + escapeHtml(x.name) + '</option>').join('')}</select></label><p class="pp-help">合并会改用目标成员的资料，原名保留为本群别名。</p>` : ''}`,
+        onClose: () => { if (voicePlayback?.preview) stopVoice(); },
+        onOk() {
+            if (rec !== currentRecord() || activeReply) return;
+            const warn = text => { toastr?.warning?.(text); return false; };
+            if (pending) return warn('正在读取头像');
+            const into = field('pp-merge')?.value;
+            const name = into || Groups.cleanName(field('pp-person-name').value);
+            const dest = others.find(x => x.name === into);
+            const aliases = new Set(field('pp-person-alias').value.split(/[,，、\n]/).map(x => x.trim()).filter(Boolean));
+            if (old && name !== old) aliases.add(old);
+            aliases.delete(name);
+            const reserved = getActiveUserInfo().name.toLowerCase();
+            for (const n of [name, ...aliases]) {
+                if (!Groups.cleanName(n) || n.toLowerCase() === reserved) return warn('请使用有效的角色名，不能与用户同名或含冒号、尖括号');
+                if (others.some(x => x !== dest && (x.name === n || x.aliases.includes(n)))) return warn('姓名或别名已存在，请选择合并');
+            }
+            if (dest && !window.confirm('将「' + old + '」在本群的消息合并到「' + name + '」？')) return false;
+            if (!dest && name !== old && memberProfile(name) && !window.confirm('同卡已有这个名字。将沿用已有资料，并用本次填写的非空项目更新共享设置。继续吗？')) return false;
+            const item = dest || m || Groups.add(g, name, true);
+            if (dest) g.members.splice(g.members.indexOf(m), 1);
+            else {
+                const profile = memberProfile(name, true);
+                const [language, local] = readGroupLanguages();
+                if (avatar || old === name || !profile.avatarDataUrl) profile.avatarDataUrl = avatar;
+                if (language || old === name) profile.language = language;
+                const form = field('pp-modal-body').querySelector('form');
+                if (old === name || [...form.querySelectorAll('input')].some(x => x.value.trim())) readGroupVoice(form, profile);
+                item.language = local;
+                item.name = name;
+            }
+            item.manual = true;
+            item.aliases = [...new Set([...(dest?.aliases || []), ...aliases])];
+            if (old && name !== old) {
+                for (const msg of rec.messages) {
+                    if (msg.speaker === old) { reviewArchivedMessage(msg); msg.speaker = name; }
+                    if (msg.recipient === old) msg.recipient = name;
+                    if (msg.quote?.group && msg.quote.name === old) msg.quote.name = name;
+                }
+                if (currentQuote?.group && currentQuote.name === old) setQuote({ ...currentQuote, name });
+            }
+            persistSettingsNow();
+            updateHeader();
+            renderMessages();
+        },
+    });
+    groupVoiceEvents(rec, [m]);
+    field('pp-leave-group')?.addEventListener('click', () => {
+        if (rec !== currentRecord() || activeReply || !window.confirm('仅移出本群名单，保留历史消息和资料。未锁定名单时，该成员发言后会重新加入。')) return;
+        g.members = g.members.filter(x => x !== m);
+        if (!g.members.length) g.locked = false;
+        closeModal();
+        persistSettingsNow();
+        updateHeader();
+    });
+    const file = field('pp-person-file'), picture = field('pp-person-picture');
+    const show = value => {
+        avatar = value;
+        picture.firstElementChild.outerHTML = memberFace(old || '?', { avatarDataUrl: value });
+    };
+    picture.onclick = () => file.click();
+    field('pp-clear-picture').onclick = () => show('');
+    file.onchange = async () => {
+        const image = file.files?.[0];
+        if (!image) return;
+        if (!image.type.startsWith('image/') || image.size > 2.5 * 1024 * 1024) return toastr?.warning?.('请选择小于 2.5 MB 的图片');
+        pending = true;
+        try { show(await readFileAsDataUrl(image)); }
+        catch { toastr?.warning?.('图片读取失败'); }
+        finally { pending = false; }
+    };
+}
+
+function fixSpeaker(msg) {
+    const rec = currentRecord();
+    if (!rec?.group || !isReply(msg) || activeReply) return;
+    openModal({ title: '修正发言人', chatTool:'branch', okLabel:'保存',
+        bodyHtml: '<label>姓名<input type="text" maxlength="48" list="pp-names" id="pp-speaker"></label><datalist id="pp-names">' +
+            rec.group.members.map(m => '<option value="' + escapeHtml(m.name) + '"></option>').join('') + '</datalist>',
+        onOk() {
+            if (currentRecord() !== rec || !rec.messages.includes(msg) || activeReply) return;
+            const name = Groups.resolver({ ...rec.group, locked:false }, getActiveUserInfo().name)(field('pp-speaker').value.trim());
+            if (!name) { toastr?.warning?.('请输入有效的发言人姓名'); return false; }
+            Groups.add(rec.group, name, true);
+            msg.speaker = name;
+            reviewArchivedMessage(msg);
+            persistThread();
+            renderMessages();
+        },
+    });
 }
 
 function newBranchDialog() {
@@ -6512,7 +7026,7 @@ function newBranchDialog() {
 
 function windowPayload(rec) {
     const ch = getActiveCharacter();
-    const memory = rec.kind === 'branch' ? '' : rec === currentRecord()
+    const memory = rec.kind === 'branch' ? '' : rec.group ? rec.group.summary || '' : rec === currentRecord()
         ? getPhoneMemorySummary(ch.key, rec.mainChatId)
         : getCharacterOverride(ch.key).memoryByChat?.[chatScopeId(rec.mainChatId)] || '';
     return Branches.exportThread(rec, ch.name, memory);
@@ -6524,9 +7038,10 @@ function manageWindow(rec) {
         title: '管理对话', chatTool: 'branch', okLabel: '保存',
         bodyHtml: `<label for="pp-window-name">对话名称</label>
             <input type="text" id="pp-window-name" value="${escapeHtml(rec.title)}" required>
-            ${branch ? `<label for="pp-window-scene">支线背景</label><textarea rows="4" id="pp-window-scene">${escapeHtml(rec.scene || '')}</textarea>`
+            ${branch || rec.group ? `<label for="pp-window-scene">${rec.group ? '群聊补充设定' : '支线背景'}</label><textarea rows="4" id="pp-window-scene">${escapeHtml((rec.kind === 'linked' ? rec.group?.supplement : rec.scene) || '')}</textarea>`
         : `<p class="pp-help">连接的主对话 · ${escapeHtml(rec.mainChatId)}</p>`}
             <label class="pp-pin-choice"><input type="checkbox" id="pp-window-pin" ${rec.pinned ? 'checked' : ''}> 置顶此对话</label>
+            ${rec.group ? '' : '<button type="button" class="pp-secondary-btn" id="pp-convert-group">转为群聊</button>'}
             <button type="button" id="pp-window-download" class="pp-secondary-btn">导出这段对话</button>
             ${branch ? '' : '<button type="button" class="pp-secondary-btn" id="pp-window-copy">复制为独立支线</button>'}
             <p class="pp-help">导出和复制包含已保存的短信、撤回原文、解读和记忆。照片、表情和收付款只保留文字。</p>`,
@@ -6535,12 +7050,14 @@ function manageWindow(rec) {
             if (!title) { field('pp-window-name').focus(); return false; }
             rec.title = title;
             rec.renamed = true;
-            if (branch) rec.scene = field('pp-window-scene').value.trim();
+            if (rec.kind === 'linked' && rec.group) rec.group.supplement = field('pp-window-scene').value.trim();
+            else if (branch || rec.group) rec.scene = field('pp-window-scene').value.trim();
             rec.pinned = field('pp-window-pin').checked;
             persistSettingsNow();
             renderThreadList();
         },
     });
+    field('pp-convert-group')?.addEventListener('click', () => convertGroup(rec));
     field('pp-window-download').onclick = () => {
         const content = JSON.stringify(windowPayload(rec), null, 2);
         const url = URL.createObjectURL(new Blob([content], { type: 'application/json' }));
@@ -6567,6 +7084,7 @@ function bindThreadPage(root) {
     };
     field('pp-thread-filter').oninput = renderThreadList;
     field('pp-thread-new').onclick = newBranchDialog;
+    field('pp-thread-group').onclick = newGroupDialog;
     field('pp-thread-connect').onclick = () => {
         if (!getMainChatId()) return;
         const linked = findThreadByMainChat(threadKey(), getMainChatId());
@@ -6695,7 +7213,7 @@ function renderWallet() {
     const { wallet, threadStore } = getSettings();
     view.innerHTML = WalletUI.account({
         entries: wallet, pending: Wallet.pendingPayments(threadStore, wallet), name: walletName, filter: walletFilter,
-        recipient: currentRecord() && sameChat() ? walletName(boundCharacterKey) : '',
+        recipient: currentRecord() && sameChat() ? (currentRecord().group ? currentRecord().title : walletName(boundCharacterKey)) : '',
     });
 }
 
@@ -6711,7 +7229,9 @@ function openPayForm(kind, returnToWallet) {
     const canSend = () => ch && currentRecord() && sameChat() && boundCharacterKey === ch.key && target === activeThread && !activeReply;
     const warning = () => activeReply ? '请等当前回复结束后再发送' : '请先进入要收款的角色对话';
     if (!add && !canSend()) return toastr?.info?.(warning());
-    const peer = add ? '' : walletName(ch.key);
+    const group = !add && currentRecord()?.group;
+    if (group && !group.members.length) return toastr?.info?.('请先在群聊中认识至少一位成员');
+    const peer = add ? '' : group ? group.members[0].name : walletName(ch.key);
     const id = newLocalId('pay');
     openModal({
         chatTool: 'payment',
@@ -6719,7 +7239,9 @@ function openPayForm(kind, returnToWallet) {
         onReturn: reason => {
             if (add || reason === 'dismiss') returnToWallet?.();
         },
-        bodyHtml: WalletUI.form(kind, peer, Wallet.walletBalance(wallet)),
+        bodyHtml: (group ? '<label>收款成员<select class="pp-group-select" id="pp-recipient">' +
+            group.members.map(m => '<option>' + escapeHtml(m.name) + '</option>').join('') + '</select></label>' : '') +
+            WalletUI.form(kind, peer, Wallet.walletBalance(wallet)),
         okLabel: add ? '确认添加' : kind === 'packet' ? '塞进红包' : '确认转账',
         onClose: resumeAfterPayment,
         onOk: () => {
@@ -6735,9 +7257,11 @@ function openPayForm(kind, returnToWallet) {
             if (!cents) return fail('请输入 0.01 至 99,999,999.99 元，最多两位小数');
             const note = field('pp-pay-note')?.value.trim() || '';
             if (/[<>]/.test(note)) return fail('留言不能包含尖括号');
+            const recipient = group ? field('pp-recipient').value : peer;
+            if (group && !group.members.some(m => m.name === recipient)) return fail('请选择收款人');
             const payment = { id, kind, cents, note };
             const error = Wallet.postEntry(wallet, {
-                ...payment, ts: Date.now(), flow: add ? 'add' : 'out', key: add ? '' : ch.key, peer,
+                ...payment, ts: Date.now(), flow: add ? 'add' : 'out', key: add ? '' : ch.key, peer: recipient,
             });
             if (error) return fail(error);
             if (add) {
@@ -6746,11 +7270,14 @@ function openPayForm(kind, returnToWallet) {
             } else {
                 showView('sms');
                 applyChatBackground();
-                queueUserMessage({ text: Wallet.paymentText(payment, true), payment }, false);
+                queueUserMessage({ text: Wallet.paymentText(payment, true), payment, ...(group ? { recipient } : {}) }, false);
             }
             persistSettingsNow();
         },
     });
+    if (group) field('pp-recipient').onchange = e => {
+        field('pp-modal-body').querySelector('.pp-pay-peer strong').textContent = '发给 ' + e.target.value;
+    };
 }
 
 function openReceipt(entry, onReturn) {
@@ -6778,7 +7305,7 @@ function openPayment(message, key, onReturn) {
     const entry = wallet.find(e => e.id === p.id);
     if (message.role === 'user') return openReceipt(entry, onReturn);
     if (message.role !== 'char' || !Wallet.validPayment(p)) return;
-    const peer = walletName(key);
+    const peer = entry?.peer || message.speaker || walletName(key);
     const label = Wallet.paymentLabel(p.kind);
     const refund = wallet.find(e => e.refundOf === p.id);
     const details = { ...p, ts: entry?.ts ?? message.ts, returnedAt: refund?.ts ?? p.returnedAt };
@@ -7066,7 +7593,7 @@ function syncMoreVoiceSummary() {
     const ch = getActiveCharacter();
     const ids = characterVoiceIds(getSettings().characterOverrides?.[ch?.key] || {});
     const count = Object.values(ids).filter(Boolean).length;
-    const summary = !ch ? '管理音色' : count ? '已设置 ' + count + ' 个' : '使用默认音色';
+    const summary = !ch ? '管理音色' : currentRecord()?.group ? '群聊音色' : count ? '已设置 ' + count + ' 个' : '使用默认音色';
     field('pp-more-voice-summary').textContent = summary;
     document.querySelector('#pocket-phone-root .pp-mono-sound small').textContent = summary;
 }
@@ -7206,7 +7733,7 @@ function renderCharacterVoices() {
     container.closest('.pocket-phone-view').scrollTop = 0;
 }
 
-function previewCharacterVoice(button) {
+function previewCharacterVoice(button, language) {
     if (voicePlayback?.preview === button) return stopVoice();
     const input = button.closest('.pp-voice-field').querySelector('input');
     const s = getSettings();
@@ -7214,7 +7741,8 @@ function previewCharacterVoice(button) {
     const active = getActiveVoiceProviderMeta();
     const meta = (!active.builtin || active.id === 'customEleven') && active.family === id ? active : getActiveVoiceProviderMeta(id);
     const options = { ...meta, connection: s.voiceConnection, voiceId: input.value.trim() };
-    playCloudVoice({ text: '你好，听得到我的声音吗？' }, options, button);
+    const samples = { ja:'こんにちは、私の声が聞こえますか？', en:'Hi, can you hear me?', ko:'안녕하세요, 제 목소리 들리세요?', fr:'Bonjour, tu m’entends ?', de:'Hallo, hörst du mich?', es:'Hola, ¿me oyes?', ru:'Привет, ты меня слышишь?', yue:'你好，聽唔聽到我把聲？' };
+    playCloudVoice({ text: Object.hasOwn(samples, language) ? samples[language] : '你好，听得到我的声音吗？' }, options, button);
 }
 
 function voiceEditorNote() {
@@ -7237,6 +7765,7 @@ function saveVoiceEditor(form, contact) {
 }
 
 function openQuickVoiceEditor() {
+    if (currentRecord()?.group) return groupVoiceEditor(currentRecord());
     const ch = getActiveCharacter();
     if (!ch || !sameChat()) return;
     ensureVoiceSettingsShape();
@@ -7302,11 +7831,13 @@ function bindCharacterVoiceEvents(root) {
 // The settings page is a draft. Previewing another provider must not change
 // the next chat reply, or write the current character's ID into another slot.
 let voiceDraft = null;
-function voiceConfig(provider, connection) {
+function voiceConfig(provider, connection, message) {
     const meta = getActiveVoiceProviderMeta(provider);
     const ch = getActiveCharacter();
     const override = getSettings().characterOverrides?.[ch?.key] || {};
-    return { ...meta, connection, voiceId: resolveVoiceId(override, meta.id, meta.family) };
+    const group = message?.speaker && currentRecord()?.group;
+    const voice = profile => resolveVoiceId(profile || {}, meta.id, meta.family);
+    return { ...meta, connection, voiceId: (group && (voice(memberProfile(message.speaker)) || voice(group))) || voice(override) };
 }
 
 function showVoiceStatus(message = '', error = false, source = null) {
@@ -7906,8 +8437,18 @@ function renderContactPage(ch) {
     const page = document.querySelector('#pocket-phone-root [data-view="contact"]');
     const s = getSettings();
     const user = getActiveUserInfo();
-    page.querySelector('#pp-contact-nickname').textContent = getRosterMeta(ch.key).nickname || '未设置';
-    page.querySelector('#pp-show-avatars').checked = s.avatarDisplayMode === 'both';
+    const rec = currentRecord();
+    const group = rec?.group;
+    const section = field('pp-members');
+    section.hidden = !group;
+    section.innerHTML = group ? groupSettings(rec) : '';
+    page.querySelector('.pp-page-title').textContent = group ? '群聊设置' : '角色设置';
+    page.querySelector('#pp-edit-nickname span').textContent = group ? '群聊名称' : '修改备注';
+    page.querySelector('#pp-pick-char-avatar > span:nth-child(2)').textContent = group ? '修改群头像' : '修改角色头像';
+    page.querySelector('#pp-contact-nickname').textContent = group ? rec.title : getRosterMeta(ch.key).nickname || '未设置';
+    page.querySelector('#pp-show-avatars').checked = showSmsAvatars();
+    page.querySelector('label[for="pp-show-avatars"] span').textContent = group ? '显示群聊头像' : '显示双方头像';
+    field('pp-avatar-note').textContent = group ? '头像显示仅影响本群。我的头像与所有窗口共用。' : '头像仅在小手机内生效。我的头像和显示开关适用于所有短信对话。';
     const showPhoto = (role, name, customSrc, defaultSrc) => {
         const button = page.querySelector(`[data-pick-avatar="${role}"]`);
         const img = button.querySelector('img');
@@ -7917,21 +8458,51 @@ function renderContactPage(ch) {
         button.querySelector('small').textContent = name;
         page.querySelector(`[data-reset-avatar="${role}"]`).hidden = !customSrc;
     };
-    showPhoto('char', ch.name, getCharacterOverride(ch.key).avatarDataUrl, ch.avatarUrl);
+    if (group) showPhoto('char', rec.title, group.avatarDataUrl, getCharacterOverride(ch.key).avatarDataUrl || ch.avatarUrl);
+    else showPhoto('char', ch.name, getCharacterOverride(ch.key).avatarDataUrl, ch.avatarUrl);
     showPhoto('user', user.name, s.userAvatarDataUrl, user.avatarUrl);
 }
 
 function bindContactPage(root) {
+    root.querySelector('#pp-members').addEventListener('click', e => {
+        const rec = currentRecord(), b = e.target.closest('button');
+        if (!rec?.group || !b) return;
+        if (b.dataset.person != null) groupMemberEditor(rec, rec.group.members[Number(b.dataset.person)]);
+        else if (b.dataset.room === 'add') groupMemberEditor(rec);
+        else if (b.dataset.room === 'language') groupLanguageEditor(rec);
+        else if (b.dataset.room === 'voice') groupVoiceEditor(rec);
+        else if (b.dataset.room === 'rules') showView('preset');
+        else if (b.dataset.room === 'legacy') groupPromptEditor(rec);
+    });
+    root.querySelector('#pp-members').addEventListener('change', e => {
+        if (e.target.id !== 'pp-group-lock' || !currentRecord()?.group) return;
+        currentRecord().group.locked = e.target.checked;
+        persistSettingsNow();
+    });
+
     root.querySelector('#pp-contact-open').addEventListener('click', () => {
         if (root.dataset.screen === 'sms' && getActiveCharacter()) showView('contact');
     });
     root.querySelector('#pp-contact-back').addEventListener('click', e => showView(e.currentTarget.dataset.returnTo || 'sms'));
     root.querySelector('#pp-edit-nickname').addEventListener('click', () => {
         const ch = getActiveCharacter();
+        const rec = currentRecord();
+        if (rec?.group) return openModal({
+            title:'群聊名称', chatTool:'branch', okLabel:'保存',
+            bodyHtml:'<input type="text" maxlength="64" id="pp-group-title" value="' + escapeHtml(rec.title) + '">',
+            onOk() {
+                const value = field('pp-group-title').value.trim();
+                if (!value) return false;
+                rec.title = value;
+                persistSettingsNow();
+                updateHeader();
+            },
+        });
         if (ch) editNickname(ch.key);
     });
     root.querySelector('#pp-show-avatars').addEventListener('change', event => {
-        getSettings().avatarDisplayMode = event.target.checked ? 'both' : 'none';
+        if (currentRecord()?.group) currentRecord().group.showAvatars = event.target.checked;
+        else getSettings().avatarDisplayMode = event.target.checked ? 'both' : 'none';
         persistSettingsNow();
         renderMessages();
     });
@@ -7941,17 +8512,18 @@ function bindContactPage(root) {
             if (!ch) return;
             const { pickAvatar, resetAvatar } = button.dataset;
             if (resetAvatar) {
-                setPhoneAvatar(resetAvatar, ch.key, '');
+                setPhoneAvatar(resetAvatar, ch.key, '', currentRecord()?.group);
                 return;
             }
-            pendingAvatarTarget = { role: pickAvatar, key: ch.key };
+            pendingAvatarTarget = { role: pickAvatar, key: ch.key, group: currentRecord()?.group };
             root.querySelector('#pp-avatar-file').click();
         });
     });
 }
 
-function setPhoneAvatar(role, key, dataUrl) {
-    if (role === 'char') {
+function setPhoneAvatar(role, key, dataUrl, group) {
+    if (role === 'char' && group) group.avatarDataUrl = dataUrl;
+    else if (role === 'char') {
         getCharacterOverride(key).avatarDataUrl = dataUrl;
         // 清掉最近对话缓存的旧头像，列表会按角色重新解析。
         getRosterMeta(key).avatarUrl = '';
@@ -7980,7 +8552,7 @@ async function onAvatarFilePicked(e) {
     }
     try {
         const dataUrl = await readFileAsDataUrl(file);
-        setPhoneAvatar(target.role, target.key, dataUrl);
+        setPhoneAvatar(target.role, target.key, dataUrl, target.group);
     } catch (err) {
         console.warn('[st-pocket-phone] avatar upload failed', err);
         toastr?.error?.('头像读取失败');
@@ -8060,6 +8632,24 @@ function readFileAsDataUrl(file) {
     });
 }
 
+function insertGroupMention(name, caret) {
+    const group = currentRecord()?.group;
+    const input = composerInput();
+    if (!group || !input || composing) return;
+    const sender = Groups.member(group, name)?.name || Groups.cleanName(name);
+    if (!sender) return void toastr.info('请先点头像确认发言人');
+    const before = input.value.slice(0, caret);
+    const prefix = before.endsWith('@') ? '' : /\S$/.test(before) ? ' @' : '@';
+    const space = /^\s/.test(input.value.slice(caret)) ? '' : ' ';
+    composerPanels?.close(false);
+    // A mention starts a draft. Only subsequent typing should arm auto-send.
+    idleReply.cancel();
+    input.focus({ preventScroll: true });
+    input.setRangeText(prefix + sender + space, caret, caret, 'end');
+    if (!space) input.setSelectionRange(input.selectionEnd + 1, input.selectionEnd + 1);
+    autoGrowComposerInput();
+}
+
 function bindBubbleInteractions(root) {
     const box = root.querySelector('#pocket-phone-messages');
     const menu = root.querySelector('#pp-bubble-menu');
@@ -8094,14 +8684,18 @@ function bindBubbleInteractions(root) {
     box.addEventListener('pointerdown', e => {
         release();
         if (!e.isPrimary || e.button !== 0 || e.target.closest('[data-think-toggle], [data-think-panel], [data-i18n-toggle]')) return;
-        const bubble = e.target.closest('.pocket-phone-bubble[data-role], .pp-recall[data-role]');
+        const sender = e.target.closest('.pp-group-row [data-sender]');
+        const bubble = sender || e.target.closest('.pocket-phone-bubble[data-role], .pp-recall[data-role]');
         if (!bubble) return;
         hideBubbleMenu();
-        const idx = Number(bubble.dataset.idx);
+        const row = sender ? sender.closest('.pp-group-row').querySelector('.pocket-phone-bubble[data-idx]') : bubble;
+        const idx = Number(row?.dataset.idx);
         const message = activeThread[idx];
         if (!isSms(message)) return;
-        const g = { bubble, target: e.target, idx, message, id: e.pointerId, x: e.clientX, y: e.clientY };
+        const g = { bubble, sender, target: e.target, idx, message, id: e.pointerId, x: e.clientX, y: e.clientY };
         gesture = g;
+        // Save the caret before a mobile keyboard blurs the composer.
+        if (sender) g.caret = composerInput().selectionEnd;
         // Keep implicit touch capture on the original child. Transferring it
         // to the bubble fires a bubbling lostpointercapture on that child.
         g.target.setPointerCapture?.(g.id);
@@ -8121,6 +8715,10 @@ function bindBubbleInteractions(root) {
         const dy = e.clientY - g.y;
         if (!g.dragging) {
             if (Math.hypot(dx, dy) < 8) return;
+            if (g.sender) {
+                suppressTap = true;
+                return release();
+            }
             clearTimeout(g.timer);
             if (!canQuote(g.message) || Math.abs(dy) > Math.abs(dx) || !valid(g)) return release();
             idleReply.cancel();
@@ -8139,7 +8737,11 @@ function bindBubbleInteractions(root) {
         const dy = e.clientY - g.y;
         release();
         if (!valid(g)) return;
-        if (ready(dx, dy)) {
+        if (g.sender) {
+            if (!g.held) return;
+            suppressTap = true;
+            if (Math.hypot(dx, dy) < 8) insertGroupMention(g.sender.dataset.sender, g.caret);
+        } else if (ready(dx, dy)) {
             suppressTap = true;
             quoteMessage(g.message);
         } else if (g.held && !g.dragging && Math.hypot(dx, dy) < 8) {
@@ -8153,6 +8755,7 @@ function bindBubbleInteractions(root) {
     box.addEventListener('pointercancel', cancelPointer);
     box.addEventListener('lostpointercapture', cancelPointer);
     box.addEventListener('contextmenu', e => {
+        if (e.target.closest('.pp-group-row [data-sender]')) return e.preventDefault();
         const bubble = e.target.closest('.pocket-phone-bubble[data-role], .pp-recall[data-role]');
         if (!bubble) return;
         e.preventDefault();
@@ -8171,12 +8774,21 @@ function bindBubbleInteractions(root) {
         if (idx == null) return;
         if (act === 'quote') quoteMessage(activeThread[idx]);
         else if (act === 'recall') recallBubbleAt(idx, resumeOnRecall);
+        else if (act === 'speaker') fixSpeaker(activeThread[idx]);
         else if (act === 'edit') editBubbleAt(idx);
         else if (act === 'delete') deleteBubbleAt(idx);
         else if (act === 'reroll') void rerollBubbleAt(idx);
     });
 
     box.addEventListener('click', e => {
+        const person = e.target.closest('[data-sender]');
+        if (person && currentRecord()?.group) {
+            const rec = currentRecord();
+            const m = Groups.member(rec.group, person.dataset.sender);
+            if (m) groupMemberEditor(rec, m);
+            else fixSpeaker(activeThread[Number(person.closest('.pp-msg-row').querySelector('[data-idx]').dataset.idx)]);
+            return;
+        }
         const older = e.target.closest('.pp-earlier-sms');
         if (older) return renderMessages({ older });
         if (e.target.closest('.pp-branch-start')) {
@@ -8259,6 +8871,8 @@ function showBubbleMenu(idx, clientX, clientY) {
     bubbleMenuIndex = idx;
     const msg = activeThread[idx];
     menu.querySelector('[data-bubble-act="recall"]').style.display = msg.role === 'user' && !msg.recall ? '' : 'none';
+    menu.querySelector('[data-bubble-act="speaker"]').style.display = currentRecord()?.group && isReply(msg)
+        && (!msg.payment || Wallet.paymentStatus(msg.payment) === '待领取') ? '' : 'none';
     menu.querySelector('[data-bubble-act="edit"]').style.display = msg.payment || msg.recall ? 'none' : '';
     const rerollBtn = /** @type {HTMLElement|null} */ (menu.querySelector('[data-bubble-act="reroll"]'));
     if (rerollBtn) {
@@ -8487,7 +9101,7 @@ function collectPendingUserTexts(onlyPending = false) {
 function formatHistoryLine(message, userName, charName) {
     const text = stripI18nForHistory(messageContent(message));
     if (message.role === 'user' && message.quote?.text && (!message.recall || message.recall === 'local')) return text;
-    return `${message.role === 'user' ? userName : charName}: ${text}`;
+    return `${message.role === 'user' ? userName : message.speaker || charName}: ${text}`;
 }
 
 // These are positions in the existing Tavern chat, never extra SMS or saved events.
@@ -8514,7 +9128,7 @@ function mainChatPositions() {
     let imported = null;
     for (const row of chat) {
         if (row.extra?.pocket_phone_import) {
-            if (!row.extra.pocket_phone_thread || row.extra.pocket_phone_thread === threadId) {
+            if ((!currentRecord()?.group && !row.extra.pocket_phone_thread) || row.extra.pocket_phone_thread === threadId) {
                 through = Math.max(through, Number(row.extra.pocket_phone_until) || 0);
                 imported = row;
             }
@@ -8556,7 +9170,7 @@ function smsPromptParts(historyEnd) {
         if (!before.has(anchor)) before.set(anchor, []);
         before.get(anchor).push(message);
     }
-    return { before, tail, future };
+    return { before, tail, future, recent };
 }
 
 // Old presets predate the pin slot. Check definitions, not enabled rows,
@@ -8586,7 +9200,7 @@ function orderSmsInPrompt(messages, data) {
     for (const row of chat) {
         const raw = String(row.mes || '').trim();
         if (!raw || row.is_system) continue;
-        if (row.extra?.pocket_phone_import) imports.add(raw);
+        if (row.extra?.pocket_phone_import && (row.extra.pocket_phone_thread ? row.extra.pocket_phone_thread === currentRecord()?.id : !currentRecord()?.group)) imports.add(raw);
         if (!before?.size && !data?.futureMainRows?.size) continue;
         for (const text of row.name ? [raw, row.name + ': ' + raw] : [raw]) {
             if (!byText.has(text)) byText.set(text, []);
@@ -8625,7 +9239,7 @@ function orderSmsInPrompt(messages, data) {
     const ordered = [];
     for (const [i, message] of messages.entries()) {
         const sms = insert.get(i);
-        if (sms) ordered.push({ role: 'system', content: '<phone>\n' + phoneTranscript(sms) + '\n</phone>' });
+        if (sms) ordered.push({ role: 'system', content: '<phone>\n' + phoneTranscript(sms, data.clock?.labels) + '\n</phone>' });
         if (!skip.has(i)) ordered.push(message);
     }
     // The alternate phone preset omits Tavern's scenario marker. Use the live
@@ -8638,6 +9252,8 @@ function orderSmsInPrompt(messages, data) {
 }
 
 function getPhoneMemorySummary(key = boundCharacterKey || threadKey(), chatId = getMainChatId()) {
+    const group = currentRecord()?.group;
+    if (group) return group.summary || '';
     const ov = getCharacterOverride(key);
     if (!ov.memoryByChat || typeof ov.memoryByChat !== 'object') ov.memoryByChat = {};
     const cid = chatScopeId(chatId);
@@ -8651,6 +9267,8 @@ function getPhoneMemorySummary(key = boundCharacterKey || threadKey(), chatId = 
 }
 
 function setPhoneMemorySummary(text, key = boundCharacterKey || threadKey(), chatId = getMainChatId()) {
+    const group = currentRecord()?.group;
+    if (group) { group.summary = String(text || '').trim(); persistSettingsNow(); return; }
     const ov = getCharacterOverride(key);
     if (!ov.memoryByChat || typeof ov.memoryByChat !== 'object') ov.memoryByChat = {};
     ov.memoryByChat[chatScopeId(chatId)] = String(text || '').trim();
@@ -8658,20 +9276,44 @@ function setPhoneMemorySummary(text, key = boundCharacterKey || threadKey(), cha
     persistSettingsNow();
 }
 
-function phoneDataForTurn(userBundle, historyEnd, stickers = characterStickerCatalog()) {
+function phoneDataForTurn(userBundle, historyEnd, stickers = characterStickerCatalog(), users = userBundle ? [userBundle] : [], currentUsers = []) {
+    const rec = currentRecord();
+    const group = rec?.group;
+
     const parts = smsPromptParts(historyEnd);
     const branch = currentBranch();
     const summary = branch ? Branches.memoryText(branch, historyEnd) : getPhoneMemorySummary();
+    const user = getActiveUserInfo().name;
+    const char = getActiveCharacter()?.name || '角色';
+    const clock = getSettings().realTimeAwareness === true ? smsClock(parts.recent) : null;
+    const historyLines = parts.tail.map(m => (clock?.labels.get(m) || '') + formatHistoryLine(m, user, char));
+    const direct = currentUsers.length === users.length ? currentUsers.map(m =>
+        m.recall === 'hidden' || m.stickerUrl || m.photoPath || m.recipient ? '' : m.text) : users;
+    const previous = branch ? activeThread.slice(0,historyEnd).filter(isSms) : [];
+
     return {
+        clock,
         phoneInput: userBundle,
-        phoneHistory: phoneTranscript(parts.tail),
+        ...(group ? { group, ...Groups.variables(group, rec.title, groupSceneForTurn(rec), groupLanguageLabel) }
+            : { Language: getLanguageMacroValue() }),
+        phoneHistory: historyLines.join('\n'),
+        ...(group ? { phoneGroupMentions: Groups.mentionTargets(group, user, direct) } : {}),
+        ...(branch ? {
+            historyLines,
+            scanHistory: [
+                ...parts.tail.map(m => ({name: m.role === 'user' ? user : m.speaker || char,
+                    user: m.role === 'user', text: stripI18nForHistory(messageContent(m))})),
+                ...users.map(text => ({name:user, user:true, text})),
+            ],
+            scanLength: previous.length + users.length,
+            previousEffects: previous.findLast(m => m.wiEffects)?.wiEffects,
+        } : {}),
         smsBefore: parts.before,
         futureMainRows: parts.future,
         phonePinnedMemory: pinText(currentRecord()?.pinnedMemory),
         phoneMemory: summary,
         offlineScene: currentRecord()?.kind === 'linked' ? getContext().chatMetadata?.scenario?.trim() : '',
         branch,
-        Language: getLanguageMacroValue(),
         voiceEntry: selectedVoiceEntry(),
         phoneStickers: [...stickers.keys()].join('\n'),
     };
@@ -8847,8 +9489,37 @@ async function waitForReplyStep(promise, signal, onAbort) {
     }
 }
 
+function groupSceneForTurn(rec) {
+    if (rec.kind === 'branch') return '';
+    const scene = rec.kind === 'linked' ? rec.group.supplement : rec.scene;
+    return scene ? Branches.sceneBackground(scene)
+        .replace(/{{(char|user)}}/gi, (_, k) => k.toLowerCase() === 'char' ? getActiveCharacter().name : getActiveUserInfo().name) : '';
+}
+
+function adaptGroupCollection(pm, data) {
+    if (!data?.group || !pm?.getPromptCollection) return () => {};
+    const original = pm.getPromptCollection;
+    const own = Object.hasOwn(pm, 'getPromptCollection');
+    const adapted = function(type) {
+        const result = original.call(this, type);
+        if (phoneTurnData === data && (!type || type === 'quiet')) {
+            for (const prompt of result.collection) {
+                const next = Groups.adapt(prompt, data.group.rules);
+                if (next !== prompt) Object.assign(prompt, next);
+            }
+        }
+        return result;
+    };
+    pm.getPromptCollection = adapted;
+    return () => {
+        if (pm.getPromptCollection !== adapted) return;
+        if (own) pm.getPromptCollection = original;
+        else delete pm.getPromptCollection;
+    };
+}
+
 /**
- * 支线只按启用的预设条目和静态角色资料组装。连接主聊时才运行酒馆的 dryRun。
+ * 独立窗口只读静态角色资料和角色绑定世界书，用本窗口短信扫描。连接主聊时才运行酒馆的 dryRun。
  * @param {AbortSignal} [signal]
  * @returns {Promise<object[]>}
  */
@@ -8866,10 +9537,29 @@ async function assembleMessagesFromPhonePreset(signal) {
         const prompts = settings?.prompts;
         if (!order?.length || !prompts?.length) throw new PhoneReplyError('请先在预设页选择小手机预设');
         const card = ctx.groupId ? getActiveCharacter() : ctx.characters[ctx.characterId];
+        const data = phoneTurnData;
+        const user = getActiveUserInfo();
+        if (card?.avatar && ctx.loadWorldInfo) {
+            data.wiFormat = settings.wi_format;
+            try {
+                data.lore = await waitForReplyStep(Branches.branchLore({
+                    card, user, data, settings: TavernWorldInfo.getWorldInfoSettings(),
+                    tags: ctx.tagMap?.[card.avatar] || [], getStringHash,
+                    loadWorldInfo: ctx.loadWorldInfo, getTokenCountAsync: ctx.getTokenCountAsync,
+                    maxContext: Math.max(1, (settings.openai_max_context || 4096) - (settings.openai_max_tokens || 0)),
+                    onOverflow: count => toastr.warning('世界书已达到预算，本轮已加入 ' + count + ' 条'),
+                }), signal);
+            } catch (error) {
+                if (signal?.aborted) throw error;
+                throw new PhoneReplyError('独立窗口读取世界书失败：' + error.message);
+            }
+            if (currentBranch() !== data.branch) throw new PhoneReplyError('窗口已切换，请重新发送');
+        }
         try {
-            return Branches.branchMessages({ prompts, order, card, user: getActiveUserInfo(),
-                legacyPin: legacyPinnedMemory(settings, phoneTurnData),
-                data: phoneTurnData, scene: phoneTurnData.branch.scene });
+            const messages = Branches.branchMessages({ prompts: data.group ? prompts.map(p => Groups.adapt(p, data.group.rules)) : prompts, order, card, user,
+                legacyPin: legacyPinnedMemory(settings, data),
+                data, scene: data.branch.scene });
+            return messages;
         } catch {
             throw new PhoneReplyError('支线无法装配当前预设，请检查是否启用了含 {{phoneInput}} 的条目');
         }
@@ -8894,6 +9584,7 @@ async function assembleMessagesFromPhonePreset(signal) {
         }
     };
 
+    const restore = phoneTurnData?.group ? adaptGroupCollection(getPromptManager(), phoneTurnData) : null;
     eventSource.on(event_types.CHAT_COMPLETION_PROMPT_READY, onPromptReady);
     eventSource.on(event_types.GENERATE_AFTER_DATA, onAfterData);
     try {
@@ -8903,6 +9594,7 @@ async function assembleMessagesFromPhonePreset(signal) {
             force_name2: true,
         }, true), signal);
     } finally {
+        restore?.();
         eventSource.removeListener(event_types.CHAT_COMPLETION_PROMPT_READY, onPromptReady);
         eventSource.removeListener(event_types.GENERATE_AFTER_DATA, onAfterData);
     }
@@ -9165,20 +9857,39 @@ function ensurePhonePresetForGenerate() {
     syncPhonePresetEntries({ stickerList: phoneTurnData?.phoneStickers });
 }
 
+// Keep timestamps outside the SMS body. If the preset or context limit
+// omitted today's history, restore its date on the current input instead.
+function withPhoneTime(messages, data) {
+    if (!data?.clockAt) return messages;
+    const { last, dayLabel } = data.clock || {};
+    const hasDate = dayLabel && messages.some(m => typeof m.content === 'string' && m.content.includes(dayLabel));
+    const stamp = phoneStamp(data.clockAt, hasDate ? last : undefined, data.exactTime);
+    if (!stamp) return messages;
+    const at = messages.findLastIndex(m => m.role === 'user' && typeof m.content === 'string');
+    if (at < 0) return messages;
+    const row = messages[at];
+    if (row.content.startsWith(stamp + ' ')) return messages;
+    const result = messages.slice();
+    result[at] = { ...row, content: stamp + ' ' + row.content };
+    return result;
+}
+
 async function retryViaSt(signal) {
     ensurePhonePresetForGenerate();
     const ctx = getContext();
     if (typeof ctx.generateQuietPrompt !== 'function') throw new Error('当前酒馆未提供生成接口');
     const reorder = data => {
         if (data.dryRun || !Array.isArray(data.chat)) return;
-        const ordered = orderSmsInPrompt(data.chat, phoneTurnData);
+        const ordered = withPhoneTime(orderSmsInPrompt(data.chat, phoneTurnData), phoneTurnData);
         if (ordered !== data.chat) data.chat.splice(0, data.chat.length, ...ordered);
     };
+    const restore = phoneTurnData?.group ? adaptGroupCollection(getPromptManager(), phoneTurnData) : null;
     eventSource.on(event_types.CHAT_COMPLETION_PROMPT_READY, reorder);
     try {
         return await waitForReplyStep(ctx.generateQuietPrompt({ quietToLoud: false, skipWIAN: false }),
             signal, () => ctx.stopGeneration?.());
     } finally {
+        restore?.();
         eventSource.removeListener(event_types.CHAT_COMPLETION_PROMPT_READY, reorder);
     }
 }
@@ -9271,6 +9982,8 @@ async function appendMessageToMainChat(message, isCurrent) {
 }
 
 function getPhoneImportState(key = boundCharacterKey || threadKey(), chatId = getMainChatId()) {
+    const group = currentRecord()?.group;
+    if (group) return group.importState ??= { lastMsgTs: 0 };
     const ov = getCharacterOverride(key);
     if (!ov.importStateByChat || typeof ov.importStateByChat !== 'object') ov.importStateByChat = {};
     const cid = chatScopeId(chatId);
@@ -9299,10 +10012,10 @@ function fingerprintText(text) {
     return `${s.length}:${head}:${tail}`;
 }
 
-function phoneTranscript(messages) {
+function phoneTranscript(messages, labels) {
     const ch = getActiveCharacter();
     const user = getActiveUserInfo();
-    return messages.map(m => formatHistoryLine(m, user.name, ch?.name || '角色')).join('\n');
+    return messages.map(m => (labels?.get(m) || '') + formatHistoryLine(m, user.name, ch?.name || '角色')).join('\n');
 }
 
 function formatPhoneThreadPlainTranscript() {
@@ -9324,7 +10037,7 @@ function phoneTailStart(messages) {
 }
 
 function visibleImportMessage(m) {
-    return m.recall === 'char' ? { role: 'char', text: '[撤回了一条消息]' } : m;
+    return m.recall === 'char' ? { role: 'char', text: '[撤回了一条消息]', ...(m.speaker ? { speaker: m.speaker } : {}) } : m;
 }
 
 function phoneBatch(since = getPhoneImportState().lastMsgTs) {
@@ -9373,8 +10086,8 @@ function wrapPhoneBlockForMainChat(innerBody) {
     const user = getActiveUserInfo();
     const charName = ch?.name || 'Char';
     const userName = user.name || 'User';
-    const head = `[Note: The following dialogue occurred as an online phone conversation between ${charName} and ${userName}.]`;
-    const foot = `[Note: The following new dialogue takes place offline in real life between ${charName} and ${userName}.]`;
+    const head = currentRecord()?.group ? `【线上群聊 · ${currentRecord().title}】` : `[Note: The following dialogue occurred as an online phone conversation between ${charName} and ${userName}.]`;
+    const foot = currentRecord()?.group ? '【群聊结束，以下回到线下】' : `[Note: The following new dialogue takes place offline in real life between ${charName} and ${userName}.]`;
     const body = String(innerBody || '').trim() || '(empty)';
     return `${head}\n<phone>\n${body}\n</phone>\n${foot}`;
 }
@@ -9399,7 +10112,7 @@ async function importPhoneThreadToMainChat({ auto = false, silent = false, force
         if (!auto) toastr?.warning?.('只有当前主对话绑定的短信可以写回');
         return { ok: false, reason: 'unlinked' };
     }
-    const scope = JSON.stringify([ch.key, chatId]);
+    const scope = JSON.stringify([ch.key, chatId, currentRecord().id]);
     if (phoneImports.has(scope)) return phoneImports.get(scope);
     const thread = activeThread;
     const chat = getContext().chat;
@@ -9414,7 +10127,7 @@ async function importPhoneThreadToMainChat({ auto = false, silent = false, force
         // Recover the last successful batch if Tavern saved the chat but the
         // extension settings did not finish saving before a reload.
         const prior = chat?.findLast(m => m.extra?.pocket_phone_import
-            && (!m.extra.pocket_phone_thread || m.extra.pocket_phone_thread === threadId));
+            && ((!currentRecord()?.group && !m.extra.pocket_phone_thread) || m.extra.pocket_phone_thread === threadId));
         const unsaved = prior && unsavedPhoneImports.has(prior);
         if (unsaved) {
             await savePhoneImport(getContext(), prior);
@@ -9647,10 +10360,12 @@ async function generateModelReply(userTexts, opts = {}) {
     const target = activeThread;
     const isCurrent = () => activeReply === turn && !signal.aborted && target === activeThread && sameChat();
     const photos = [];
+    const currentUsers = [];
     let historyEnd = insertAt ?? target.length;
     for (let left = users.length; historyEnd && left > 0;) {
         const m = target[--historyEnd];
         if (m.role === 'user') {
+            currentUsers.unshift(m);
             if (m.recall !== 'hidden' && m.photoPath && !m.photoSeen && !m.photoSummary) {
                 photos.unshift({ message: m, summary: '' });
             }
@@ -9673,15 +10388,24 @@ async function generateModelReply(userTexts, opts = {}) {
     const replyGroupId = newReplyGroupId();
     // Freeze the same mapping used by this request, even if packs change mid-stream.
     const stickers = characterStickerCatalog(ch.key);
+    const record = currentRecord();
+    const resolveSpeaker = record?.group && Groups.resolver(record.group, getActiveUserInfo().name);
+    let lastShownAt, previousSpeaker, worldEffects;
     const pushBubbleLive = async (b) => {
-        // 第二条起先停顿再出泡，更像真人连发短信
         if (!isCurrent()) return;
         if (turn.delivered) {
-            setTypingIndicator(true);
-            let timer;
-            const gap = new Promise(resolve => { timer = setTimeout(resolve, randomBubbleGapMs()); });
-            await waitForReplyStep(gap, signal, () => clearTimeout(timer));
-            if (!isCurrent()) return;
+            // Count streaming time toward the gap. Rerolls keep historical
+            // timestamps, so measure from the actual display of the last bubble.
+            const elapsed = Math.max(0, Date.now() - lastShownAt);
+            const remaining = randomBubbleGapMs(b, previousSpeaker) - elapsed;
+            if (remaining > 0) {
+                turn.nextSpeaker = b.speaker;
+                setTypingIndicator(true);
+                let timer;
+                const gap = new Promise(resolve => { timer = setTimeout(resolve, remaining); });
+                await waitForReplyStep(gap, signal, () => clearTimeout(timer));
+                if (!isCurrent()) return;
+            }
         }
         phoneTyping = false;
         const msg = /** @type {PhoneMessage} */ ({
@@ -9690,6 +10414,11 @@ async function generateModelReply(userTexts, opts = {}) {
             ts: replayTime || Date.now(),
             replyGroupId,
         });
+        if (record?.group) {
+            record.group.started = true;
+            msg.speaker = b.speaker || '未知成员';
+            if (b.speaker) Groups.add(record.group, b.speaker);
+        }
         if (b.recall) msg.recall = b.recall;
         if (b.payment) msg.payment = { ...b.payment, id: newLocalId('gift') };
         if (b.role === 'sticker') {
@@ -9698,6 +10427,9 @@ async function generateModelReply(userTexts, opts = {}) {
         }
         // A stopped or failed request with no bubble is retryable with the photo.
         if (!turn.delivered) {
+            // Snapshot timers on the first delivered bubble. A reroll restores
+            // the preceding snapshot, never the current or a later turn.
+            if (worldEffects) msg.wiEffects = worldEffects;
             for (const m of paymentUpdates) m.paymentNotice.delivered = true;
             for (const { message, summary } of photos) {
                 message.photoSeen = true;
@@ -9717,6 +10449,8 @@ async function generateModelReply(userTexts, opts = {}) {
         turn.writeAt += 1;
         persistThread();
         renderMessages({ animateIdx: at, forceBottom: true });
+        lastShownAt = Date.now();
+        previousSpeaker = b.speaker;
         if (refreshWallet && (field('pocket-phone-root')?.dataset?.screen === 'wallet'
             || field('pp-modal')?.matches?.('.pp-modal-open[data-chat-tool="wallet"]'))) renderWallet();
     };
@@ -9737,7 +10471,7 @@ async function generateModelReply(userTexts, opts = {}) {
                 photo.message.photoSummary = summary;
                 persistThread();
             }
-        });
+        }, resolveSpeaker);
         // API 原生 reasoning_content（DeepSeek/Claude thoughts 等）与预设要求的 <think> 不是一路；
         // 只作「正文里完全没有思维标签」时的兜底，避免把模型内部推理误当成预设思维链。
         let apiNativeReasoning = '';
@@ -9746,10 +10480,24 @@ async function generateModelReply(userTexts, opts = {}) {
         };
 
         // Both transports use the same user-editable Chat Completion prompt order.
-        const data = phoneDataForTurn(userBundle, historyEnd, stickers);
+        const data = phoneDataForTurn(userBundle, historyEnd, stickers, users, currentUsers);
+        if (opts.replaceCount) data.trigger = 'regenerate';
         if (opts.branchOpening) data.branchOpening = true;
-        const messages = await withPhoneTurnData(data, () => assembleMessagesFromPhonePreset(signal));
+        const assembled = await withPhoneTurnData(data, () => assembleMessagesFromPhonePreset(signal));
         if (!isCurrent()) return;
+        if (getSettings().realTimeAwareness === true) {
+            // Replaying a past turn must not bring today's date into it.
+            data.clockAt = opts.replaceCount && replayTime > 0 && Number.isFinite(new Date(Number(replayTime)).getTime())
+                ? Number(replayTime) : Date.now();
+            data.exactTime = currentUsers.length
+                ? currentUsers.some(m => !m.recall && asksForTime(m.text))
+                : users.some(asksForTime);
+        }
+        const messages = withPhoneTime(assembled, data);
+        const effects = data.lore?.effects;
+        if (data.branch && (data.previousEffects || Object.keys(effects?.cooldown || {}).length || Object.keys(effects?.sticky || {}).length)) {
+            worldEffects = effects || {};
+        }
         if (photos.length) {
             stage = '读取照片';
             messages.push(await photoTurnMessage(photos, signal));
@@ -9777,6 +10525,9 @@ async function generateModelReply(userTexts, opts = {}) {
         if (!isCurrent()) return;
         stage = '解析回复';
         await parserSerial.end();
+        if (isCurrent() && record?.group && !parserSerial.emitted) {
+            throw new PhoneReplyError('没有可用的群成员发言，请检查名单和署名后重试');
+        }
 
         if (!isCurrent()) return;
         const presetThinking = String(parserSerial.getThinking() || '').trim();
@@ -10355,6 +11106,7 @@ function collectExportPayload() {
             threadStore: s.threadStore || {},
             syncMainChat: !!s.syncMainChat,
             skipExitConfirm: !!s.skipExitConfirm,
+            realTimeAwareness: s.realTimeAwareness === true,
             autoReplyEnabled: s.autoReplyEnabled !== false,
             autoReplySeconds: idleSeconds(),
             injectMainChatContext: s.injectMainChatContext !== false,
@@ -10468,7 +11220,7 @@ async function onImportFilePicked(e) {
             'bubbleColors', 'characterOverrides', 'characterRoster',
             'multilangEnabled', 'avatarDisplayMode', 'userAvatarDataUrl',
             'backgroundLibrary', 'activeBackgroundId', 'stickerPacks', 'userStickerSettings', 'wallet',
-            'threads', 'threadStore', 'syncMainChat', 'skipExitConfirm', 'autoReplyEnabled', 'autoReplySeconds', 'injectMainChatContext', 'mainChatInjectCount',
+            'threads', 'threadStore', 'syncMainChat', 'skipExitConfirm', 'realTimeAwareness', 'autoReplyEnabled', 'autoReplySeconds', 'injectMainChatContext', 'mainChatInjectCount',
             'memorySummaryPrompt', 'smsHistoryCount', 'memoryTokenLimit',
             'memoryApiMode', 'memoryApiUrl', 'memoryApiKey', 'memoryApiModel', 'memoryGeneration',
             'voiceConnection', 'activeVoiceProviderId', 'voiceProviderConfigs', 'voiceCustomProviders', 'voicePromptOverrides',
@@ -10934,6 +11686,15 @@ jQuery(async () => {
         doc: document, jquery: window.jQuery, events: eventSource, types: event_types,
         getManager: getOpenaiPresetManager, getLive: () => getContext().chatCompletionSettings,
         accept: isPhonePoolPresetName, onChange: rememberPhonePreset,
+        saveSwitch: Groups.saveModeSwitch,
+        allowToggle: id => {
+            if (!phoneSessionActive || !Groups.hasEntries(getContext().chatCompletionSettings)) return true;
+            const group = currentRecord()?.group;
+            if (Groups.canToggle(id, group)) return true;
+            toastr.info(id === 'pp_group_translation' && group ? '请先在群聊语言中开启翻译'
+                : group ? '这是私聊条目，请切到私聊调整开关' : '请进入群聊后调整群聊开关');
+            return false;
+        },
         onRemove: rememberRemovedPhonePrompt,
         onWrongPreset: () => toastr.warning('预设已切换，本次未写入。请先复制编辑内容，再切回原预设。'),
         getFullPreset: phonePresetForSave, onUpdated: () => toastr.success('小手机预设已更新'),

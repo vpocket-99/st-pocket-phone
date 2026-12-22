@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { createIdleReply, isReply, recallSeenPercent } from '../conversation.js';
+import { createIdleReply, isReply, cleanTextReply, recallSeenPercent } from '../conversation.js';
 import { phoneNavigation, penIcon } from '../phone-ui.js';
 
 const source = readFileSync(new URL('../index.js', import.meta.url), 'utf8');
@@ -33,7 +33,7 @@ function setup() {
         async selectCharacterById(id) { ctx.characterId = id; app.onChatContextChanged(); },
     };
     const deps = {
-        document, window: document, createIdleReply, isReply, recallSeenPercent, extension_settings: {}, getContext: () => ctx,
+        document, window: document, createIdleReply, isReply, cleanTextReply, recallSeenPercent, extension_settings: {}, getContext: () => ctx,
         saveSettingsDebounced() {}, showHomeClock() {}, setTimeout: callback => callback(),
         requestAnimationFrame: callback => callback(),
     };

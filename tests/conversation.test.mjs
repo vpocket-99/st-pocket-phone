@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createIdleReply, createTagStreamParser, isReply, messageContent, plainSpeech, randomBubbleGapMs, spokenLanguage, speechSegments, splitTranslation } from '../conversation.js';
+import { phoneStamp, smsClock, asksForTime, createIdleReply, createTagStreamParser, isReply, messageContent, plainSpeech, randomBubbleGapMs, spokenLanguage, speechSegments, splitTranslation } from '../conversation.js';
 
 async function parse(...chunks) {
     const messages = [];
@@ -55,11 +55,30 @@ test('auto reply debounces, passes its own thread once and can be cancelled', t 
     assert.deepEqual(sends,['B']);
 });
 
-test('the requested interval includes both 200ms and 2000ms', t => {
+test('reply pacing scales with original text and caps long messages even across speakers', t => {
     t.mock.method(Math,'random',()=>0);
-    assert.equal(randomBubbleGapMs(),200);
+    const gap = (text, speaker = '甲') => randomBubbleGapMs({role:'char', text, speaker}, '甲');
+    assert.equal(gap('嗯'),1250);
+    assert.equal(gap('嗯','乙'),1600);
+    assert.equal(gap('嗯<i18n>很长的翻译不参与计时</i18n>'),1250);
+    assert.equal(gap('一二三四五六七八九十'),1950);
+    assert.equal(gap('How are you?'),gap('你最近好吗'));
+    assert.equal(gap('长'.repeat(1000)),3750);
     Math.random.mock.mockImplementation(()=>1-Number.EPSILON);
-    assert.equal(randomBubbleGapMs(),2000);
+    assert.equal(gap('嗯'),2450);
+    assert.equal(gap('长'.repeat(1000),'乙'),5750);
+});
+
+test('media uses its own pacing, independent of hidden descriptions and performance cues', t => {
+    t.mock.method(Math,'random',()=>0);
+    const text = '说明'.repeat(100);
+    assert.equal(randomBubbleGapMs({role:'photo',text}),1900);
+    assert.equal(randomBubbleGapMs({role:'sticker',text}),1100);
+    assert.equal(randomBubbleGapMs({role:'char',payment:{},text}),2200);
+    assert.equal(randomBubbleGapMs({role:'char',recall:'char',text}),1100);
+    assert.equal(randomBubbleGapMs({role:'voice',text:'[whispers] 嗯 <i18n>翻译文字</i18n>'}),2150);
+    Math.random.mock.mockImplementation(()=>1-Number.EPSILON);
+    assert.equal(randomBubbleGapMs({role:'voice',text,speaker:'乙'},'甲'),5970);
 });
 
 test('long and multiline voice directions are hidden from playback, quotes and translations', async () => {
@@ -114,4 +133,34 @@ test('a fictional inner voice stays separate from the reading, the conversation 
     assert.deepEqual(await parse('<心理话>没写完</心理'), []);
     assert.deepEqual(await parse('<心理话>我的心声\n<msg>晚安</msg>'), [{role:'char', text:'晚安'}]);
     assert.deepEqual(await parse('<心理话>留在心里</心理话>好。'), [{role:'char', text:'好。'}]);
+});
+
+test('text and fallback strip known voice controls only, keeping actual voice and literal parentheses',async()=>{
+    const text='怒ってる。\n(laughs)<i18n>[sighs]生气了。</i18n>';
+    assert.deepEqual(await parse('<msg>'+text+'</msg><msg>(laughs)</msg><voice>'+text+'</voice>'),[
+        {role:'char',text:'怒ってる。<i18n>生气了。</i18n>'},{role:'voice',text}]);
+    assert.deepEqual(await parse('[whispers]hi<#0.4#>there（chuckle）\n(sighs)'),[{role:'char',text:'hi there'}]);
+    const normal='（笑）(Tokyo) [周六] [OK] (34岁) a(b) [链接](https://example.com)';
+    assert.equal((await parse('<msg>'+normal+'</msg>'))[0].text,normal);
+});
+
+test('clock dates appear on the first visible row of each local day and times no more than every 15 minutes',()=>{
+    const at=new Date(2026,0,1,0,2).getTime();
+    const rows=[{ts:0},{ts:NaN},...[-3,0,7,14,15,25,32,289].map(n=>({ts:at+n*60000}))];
+    const before=structuredClone(rows);
+    const clock=smsClock(rows);
+    assert.deepEqual([...clock.labels.values()],[
+        '[2025-12-31 周三 23:59] ','[2026-01-01 周四 00:02] ','[00:17] ','[00:34] ','[04:51] ',
+    ]);
+    assert.equal(clock.dayLabel,'[2026-01-01 周四 00:02]');
+    assert.equal(phoneStamp(clock.last+899999,clock.last),'');
+    assert.equal(phoneStamp(clock.last+900000,clock.last),'[05:06]');
+    assert.equal(phoneStamp(clock.last+60000,clock.last,true),'[04:52]');
+    assert.equal(smsClock(rows.slice(-1)).dayLabel,'[2026-01-01 周四 04:51]');
+    assert.deepEqual(rows,before);
+});
+
+test('asking the time opts into minute precision',()=>{
+    for(const text of ['几点了','现在几点呀','现在的时间','@小季 現在幾點','What time is it?','今何時？','지금 몇 시야?']) assert.ok(asksForTime(text),text);
+    for(const text of ['我回来啦','小季在吗','今天吃了什么']) assert.ok(!asksForTime(text),text);
 });

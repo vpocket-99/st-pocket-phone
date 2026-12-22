@@ -3641,6 +3641,14 @@ body.pocket-phone-open #completion_prompt_manager_popup.openDrawer:not(.pp-st-pr
 @media (prefers-reduced-motion: reduce) {
     .pocket-phone-bubble[data-role] { transition: none; }
 }
+#pocket-phone-root .pp-time-setting > span { flex: 1; min-width: 0; }
+#pocket-phone-root .pp-time-setting small {
+    display: block;
+    margin-top: 4px;
+    white-space: normal;
+    font-weight: var(--pp-fw-regular);
+    line-height: 1.45;
+}
 .pp-idle-settings { padding: 12px 15px; }
 #pocket-phone-root .pp-idle-settings label {
     display: flex;
@@ -3652,7 +3660,7 @@ body.pocket-phone-open #completion_prompt_manager_popup.openDrawer:not(.pp-st-pr
     color: #20352e;
 }
 .pp-idle-switch { cursor: pointer; }
-#pocket-phone-root :is(#pp-auto-enabled, #pp-show-avatars, .pp-sticker-enabled) {
+#pocket-phone-root :is(#pp-auto-enabled, #pp-real-time, #pp-show-avatars, .pp-sticker-enabled) {
     margin: 0;
     appearance: none;
     display: block;
@@ -3669,7 +3677,7 @@ body.pocket-phone-open #completion_prompt_manager_popup.openDrawer:not(.pp-st-pr
     cursor: pointer;
     flex-shrink: 0;
 }
-#pocket-phone-root :is(#pp-auto-enabled, #pp-show-avatars, .pp-sticker-enabled)::before {
+#pocket-phone-root :is(#pp-auto-enabled, #pp-real-time, #pp-show-avatars, .pp-sticker-enabled)::before {
     content: '';
     display: block;
     width: 20px;
@@ -3681,8 +3689,8 @@ body.pocket-phone-open #completion_prompt_manager_popup.openDrawer:not(.pp-st-pr
     box-shadow: 0 1px 3px rgb(0 0 0 / 15%);
     transition: transform 0.15s;
 }
-#pocket-phone-root :is(#pp-auto-enabled, #pp-show-avatars, .pp-sticker-enabled):checked { background: #139764; }
-#pocket-phone-root :is(#pp-auto-enabled, #pp-show-avatars, .pp-sticker-enabled):checked::before { transform: translateX(18px); }
+#pocket-phone-root :is(#pp-auto-enabled, #pp-real-time, #pp-show-avatars, .pp-sticker-enabled):checked { background: #139764; }
+#pocket-phone-root :is(#pp-auto-enabled, #pp-real-time, #pp-show-avatars, .pp-sticker-enabled):checked::before { transform: translateX(18px); }
 #pocket-phone-root .pp-idle-settings .pp-idle-delay {
     margin: 6px 0 0 45px;
     gap: 5px;
@@ -4153,8 +4161,8 @@ body.pocket-phone-open #completion_prompt_manager_popup.openDrawer:not(.pp-st-pr
     .pp-voice-note,.pp-voice-search i,.pp-saved-id,.pp-roster-preview,.pp-roster-act,.pp-api-card .pp-help,
     .pp-voice-edit::after,.pp-roster-pin-icon,.pp-token-slider-val,.pp-saved-id b) { color: var(--pp-muted); }
 #pocket-phone-root:is([data-theme="ink"],.pp-stationery) .pp-token-slider-row input { accent-color: var(--pp-text); }
-#pocket-phone-root:is([data-theme="ink"],.pp-stationery) :is(#pp-auto-enabled, #pp-show-avatars, .pp-sticker-enabled) { background: #aaa; }
-#pocket-phone-root:is([data-theme="ink"],.pp-stationery) :is(#pp-auto-enabled, #pp-show-avatars, .pp-sticker-enabled):checked { background: var(--pp-text); }
+#pocket-phone-root:is([data-theme="ink"],.pp-stationery) :is(#pp-auto-enabled, #pp-real-time, #pp-show-avatars, .pp-sticker-enabled) { background: #aaa; }
+#pocket-phone-root:is([data-theme="ink"],.pp-stationery) :is(#pp-auto-enabled, #pp-real-time, #pp-show-avatars, .pp-sticker-enabled):checked { background: var(--pp-text); }
 #pocket-phone-root:is([data-theme="ink"],.pp-stationery) #pp-auto-seconds,
 #pocket-phone-root:is([data-theme="ink"],.pp-stationery) :is(.pocket-phone-panel:not(.pp-preset-view),.pp-modal-body)
     :is(input[type="text"],input[type="search"],input[type="password"],input[type="number"],textarea,select) {
@@ -4993,8 +5001,8 @@ body.pocket-phone-open #completion_prompt_manager_popup.openDrawer:not(.pp-st-pr
     background: var(--pp-canvas) !important;
     border: 1px solid #b69c80;
 }
-#pocket-phone-root.pp-stationery :is(#pp-auto-enabled, #pp-show-avatars, .pp-sticker-enabled) { background: #b2a598; }
-#pocket-phone-root.pp-stationery :is(#pp-auto-enabled, #pp-show-avatars, .pp-sticker-enabled):checked { background: var(--pp-accent); }
+#pocket-phone-root.pp-stationery :is(#pp-auto-enabled, #pp-real-time, #pp-show-avatars, .pp-sticker-enabled) { background: #b2a598; }
+#pocket-phone-root.pp-stationery :is(#pp-auto-enabled, #pp-real-time, #pp-show-avatars, .pp-sticker-enabled):checked { background: var(--pp-accent); }
 #pocket-phone-root.pp-stationery :is(.pp-roster-list,.pp-settings-wrap,.pp-api-wrap)::after {
     content: "";
     display: block;
@@ -5933,8 +5941,8 @@ body.pocket-phone-open #completion_prompt_manager_popup.openDrawer:not(.pp-st-pr
 }
 #pocket-phone-root[data-theme="mono"] :is(.pp-settings-group > .pp-settings-row:not(:first-child),.pp-voice-editor,.pp-section-title) { border-top: 1px solid var(--pp-border); }
 #pocket-phone-root[data-theme="mono"] :is(input[type="range"],input[type="checkbox"]) { accent-color: var(--pp-text); }
-#pocket-phone-root[data-theme="mono"] :is(#pp-auto-enabled, #pp-show-avatars, .pp-sticker-enabled) { background: #bcbcbc; box-shadow: var(--mono-well); }
-#pocket-phone-root[data-theme="mono"] :is(#pp-auto-enabled, #pp-show-avatars, .pp-sticker-enabled):checked { background: #484848; box-shadow: inset 1px 2px 5px #0005; }
+#pocket-phone-root[data-theme="mono"] :is(#pp-auto-enabled, #pp-real-time, #pp-show-avatars, .pp-sticker-enabled) { background: #bcbcbc; box-shadow: var(--mono-well); }
+#pocket-phone-root[data-theme="mono"] :is(#pp-auto-enabled, #pp-real-time, #pp-show-avatars, .pp-sticker-enabled):checked { background: #484848; box-shadow: inset 1px 2px 5px #0005; }
 #pocket-phone-root[data-theme="mono"] #pp-auto-seconds,
 #pocket-phone-root[data-theme="mono"] :is(.pocket-phone-panel:not(.pp-preset-view),.pp-modal-body)
     :is(input[type="text"],input[type="search"],input[type="password"],input[type="number"],textarea,select) {
@@ -5994,7 +6002,7 @@ body.pocket-phone-open #completion_prompt_manager_popup.openDrawer:not(.pp-st-pr
 #pocket-phone-root[data-theme="mono"][data-recolored] .pp-composer-input-wrap { background: var(--pp-bg); }
 #pocket-phone-root[data-theme="mono"][data-recolored] .pp-theme-page { --theme-mark: var(--pp-depth); }
 #pocket-phone-root[data-theme="mono"][data-recolored] :is(.pp-voice-line button,.pp-wave,.pp-toolbar-btn) { color: var(--pp-depth); }
-#pocket-phone-root[data-theme="mono"][data-recolored] :is(#pp-auto-enabled,#pp-show-avatars):checked { background: var(--pp-depth); }
+#pocket-phone-root[data-theme="mono"][data-recolored] :is(#pp-auto-enabled,#pp-real-time,#pp-show-avatars):checked { background: var(--pp-depth); }
 
 #pocket-phone-root.pp-bunny[data-recolored],
 #pocket-phone-root :is([data-style="bunny-post"],[data-style="cherry-tea"])[data-recolored] {
@@ -6051,7 +6059,7 @@ body.pocket-phone-open #completion_prompt_manager_popup.openDrawer:not(.pp-st-pr
     background: var(--pp-preset-accent-soft);
 }
 #pocket-phone-root[data-theme="mint"][data-recolored] :is(.pp-composer-send:not(.pp-stop-reply),.pp-primary-btn,
-    .pp-api-nav button[aria-pressed="true"],#pp-auto-enabled:checked,#pp-show-avatars:checked,.pp-typing span) {
+    .pp-api-nav button[aria-pressed="true"],#pp-auto-enabled:checked,#pp-real-time:checked,#pp-show-avatars:checked,.pp-typing span) {
     color: white;
     background: var(--pp-depth);
 }
@@ -6518,7 +6526,7 @@ body.pocket-phone-open #completion_prompt_manager_popup.openDrawer:not(.pp-st-pr
     border-radius: 9px;
     box-shadow: none;
 }
-#pocket-phone-root[data-theme="line"] :is(#pp-auto-enabled,#pp-show-avatars,.pp-sticker-enabled):checked { background: var(--line-accent); }
+#pocket-phone-root[data-theme="line"] :is(#pp-auto-enabled,#pp-real-time,#pp-show-avatars,.pp-sticker-enabled):checked { background: var(--line-accent); }
 #pocket-phone-root[data-theme="line"] .pocket-phone-panel[data-view="roster"] { padding-inline: var(--line-gutter); background: white; }
 #pocket-phone-root[data-theme="line"] .pp-roster-list { gap: 0; margin: 0; }
 #pocket-phone-root[data-theme="line"] .pp-roster-item { border: none; border-radius: 0; padding: 0; gap: 10px; }
@@ -7056,8 +7064,8 @@ body.pocket-phone-open #completion_prompt_manager_popup.openDrawer:not(.pp-st-pr
     color: var(--ios-on-out);
 }
 #pocket-phone-root[data-theme="ios"] :is(input[type="range"],input[type="checkbox"]) { accent-color: var(--ios-blue); }
-#pocket-phone-root[data-theme="ios"] :is(#pp-auto-enabled,#pp-show-avatars,.pp-sticker-enabled) { background: var(--ios-divider); }
-#pocket-phone-root[data-theme="ios"] :is(#pp-auto-enabled,#pp-show-avatars,.pp-sticker-enabled):checked { background: #34c759; }
+#pocket-phone-root[data-theme="ios"] :is(#pp-auto-enabled,#pp-real-time,#pp-show-avatars,.pp-sticker-enabled) { background: var(--ios-divider); }
+#pocket-phone-root[data-theme="ios"] :is(#pp-auto-enabled,#pp-real-time,#pp-show-avatars,.pp-sticker-enabled):checked { background: #34c759; }
 #pocket-phone-root[data-theme="ios"] #pp-auto-seconds,
 #pocket-phone-root[data-theme="ios"] :is(.pocket-phone-panel:not(.pp-preset-view),.pp-modal-body)
     :is(input[type="text"],input[type="search"],input[type="password"],input[type="number"],input[type="url"],textarea,select) {
@@ -7091,7 +7099,7 @@ body.pocket-phone-open #completion_prompt_manager_popup.openDrawer:not(.pp-st-pr
 }
 
 /* Photo attachment and local preview */
-#pocket-phone-root .pp-photo-attach {
+#pocket-phone-root :is(.pp-photo-attach, .pp-voice-attach) {
     display: grid;
     place-items: center;
     padding: 0;
@@ -8098,3 +8106,115 @@ body.pocket-phone-open #completion_prompt_manager_popup.openDrawer:not(.pp-st-pr
 #pocket-phone-root #pp-generation-advanced summary { color: var(--window-accent); cursor: pointer; }
 #pocket-phone-root .pp-generation-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 #pocket-phone-root .pp-generation-actions button { margin: 0; min-width: 0; }
+
+#pocket-phone-root .pp-voice-attach { color: var(--pp-accent, currentColor); font-size: 18px; }
+#pocket-phone-root .pp-voice-line .pp-user-voice { width: 100%; min-height: 32px; gap: 8px; color: inherit; }
+#pocket-phone-root .pp-user-voice .pp-wave { flex: 1; color: inherit; }
+
+/* Group windows use the current skin's paper, text, accent and controls. */
+#pocket-phone-root #pp-thread-group i:first-child {
+    color: var(--window-accent);
+    background: color-mix(in srgb, var(--window-accent) 19%, var(--window-fill));
+    border-radius: 50%;
+}
+#pocket-phone-root #pp-modal :is(#pp-group-scenes,#pp-group-first,#pp-person-file)[hidden],
+#pocket-phone-root #pp-members[hidden],
+#pocket-phone-root .pp-group-lang:not(:has(option[value="custom"]:checked)) input { display:none !important; }
+#pocket-phone-root #pp-group-scenes { margin: 12px 0; gap: 6px; }
+#pocket-phone-root #pp-group-scenes button { min-height: 36px; }
+#pocket-phone-root #pp-group-scenes button:last-child { grid-column: 1/-1; }
+#pocket-phone-root [data-group-pick]:disabled { opacity:.45; }
+#pocket-phone-root .pp-group-select {
+    width:100%; max-width:100%; min-width:0; height:auto; min-height:42px;
+    margin:5px 0; padding:8px 10px; border-radius:10px;
+    color:var(--pp-text); background:var(--pp-panel); font:inherit;
+    border:1px solid var(--pp-preset-border);
+}
+#pocket-phone-root .pp-group-select option { color:CanvasText; background:Canvas; }
+#pocket-phone-root #pp-modal-body .pp-member-voice {
+    display:block; margin:8px 0; padding:0 10px; color:var(--pp-text);
+    box-shadow:none; border:1px solid var(--pp-preset-border); border-radius:12px;
+    background:var(--pp-preset-panel); overflow-wrap:anywhere;
+}
+#pocket-phone-root #pp-modal-body .pp-member-voice summary {
+    cursor:pointer; color:inherit; font-weight:600; padding:12px 0;
+}
+#pocket-phone-root #pp-members { flex:none; color:var(--pp-text); min-width:0; }
+#pocket-phone-root #pp-members h4 { margin:14px 8px 8px; color:inherit; font-size:var(--pp-fs-base); }
+#pocket-phone-root #pp-members .pp-member { gap:12px; min-height:62px; }
+#pocket-phone-root #pp-members .pp-member > span:not(.pp-msg-avatar) { min-width:0; white-space:normal; overflow-wrap:anywhere; }
+#pocket-phone-root #pp-members .pp-member small { display:block; color:var(--pp-muted); margin-top:3px; text-align:left; }
+#pocket-phone-root #pp-members .pp-help { padding:12px; }
+#pocket-phone-root :is(.pp-face,.pp-speaker,.pp-member-photo button) {
+    padding:0; margin:0; min-width:0; min-height:0; height:auto; width:auto;
+    font:inherit; color:inherit; background:none; box-shadow:none; border:none; cursor:pointer;
+}
+#pocket-phone-root .pp-member-photo, #pocket-phone-root #pp-person-picture {
+    display:flex; gap:12px; align-items:center; justify-content:center;
+}
+#pocket-phone-root .pp-member-photo button { color:var(--window-accent); font-size:var(--pp-fs-sm); min-height:42px; }
+#pocket-phone-root #pp-person-picture .pp-msg-avatar { width:54px; height:54px; font-size:20px; }
+#pocket-phone-root .pp-msg-avatar.pp-initial {
+    display:inline-grid; place-items:center; flex:none;
+    color:hsl(var(--person) 44% 29%); background:hsl(var(--person) 58% 90%);
+    font-weight:600; font-size:14px; text-shadow:none;
+}
+#pocket-phone-root .pp-msg-row.pp-group-row { align-items:flex-start; gap:9px; }
+#pocket-phone-root .pp-group-row .pp-face { flex:none; display:flex; }
+#pocket-phone-root .pp-group-row [data-sender] {
+    touch-action: pan-y;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+}
+#pocket-phone-root .pp-group-row .pp-face > * { pointer-events:none; -webkit-user-drag:none; }
+#pocket-phone-root .pp-group-row [data-sender].pp-holding { opacity:.68; }
+#pocket-phone-root .pp-group-row:not(:has(.pp-face)) .pp-msg-main { max-width:100%; }
+#pocket-phone-root .pp-group-row .pp-speaker {
+    display:block; text-align:left; font-weight:500; line-height:1.42;
+    max-width:100%; overflow-wrap:anywhere; white-space:normal;
+    font-size:max(10px,calc(11px * var(--pp-font-scale)));
+    margin:0 0 4px; padding:0 5px; border-radius:4px;
+    color:color-mix(in srgb,var(--pp-text) 42%,hsl(var(--person) 65% 42%));
+    background:color-mix(in srgb,hsl(var(--person) 78% 65%) 17%,var(--pp-panel));
+}
+#pocket-phone-root .pp-group-typing { align-self:flex-start; color:var(--pp-text); font-size:var(--pp-fs-sm); opacity:.8; }
+#pocket-phone-root[data-theme="line"] .pp-group-row .pp-speaker { color:color-mix(in srgb,#162740 65%,hsl(var(--person) 79% 36%)); }
+#pocket-phone-root[data-theme="ios"] .pp-group-row .pp-speaker { padding-left:6px; }
+#pocket-phone-root:is(.pp-stationery,[data-theme="ink"]) .pp-member-voice { border-style:dashed; }
+#pocket-phone-root #pp-members .pp-member > .pp-initial { margin-right:0; flex:none; }
+#pocket-phone-root .pp-heart-name {
+    display:block; font-weight:600; margin:6px 0 2px;
+}
+#pocket-phone-root .pp-heart-name:first-child { margin-top:0; }
+#pocket-phone-root .pp-pay-to { font-size:var(--pp-fs-sm); color:var(--pp-text); text-align:right; margin-bottom:4px; }
+
+/* A continuous run keeps the original skin's bubble spacing and avatar column. */
+#pocket-phone-root .pp-group-row.pp-same-sender .pp-speaker { display:none; }
+#pocket-phone-root .pp-group-row.pp-same-sender .pp-face { visibility:hidden; height:0; width:34px; }
+#pocket-phone-root[data-theme] #pocket-phone-messages > :is(.pp-msg-row,.pp-bubble-with-receipt) + .pp-group-row:not(.pp-same-sender) { margin-top:6px; }
+#pocket-phone-root[data-theme="line"] #pocket-phone-messages > :is(.pp-msg-row,.pp-bubble-with-receipt) + .pp-group-row:not(.pp-same-sender) { margin-top:-2px; }
+#pocket-phone-root .pp-group-row .pp-think-panel { white-space:normal; }
+#pocket-phone-root .pp-group-row .pp-think-panel-body { white-space:pre-wrap; }
+
+/* Inline mentions keep the theme's accent even on custom bubble colours. */
+#pocket-phone-root .pocket-phone-bubble .pp-mention {
+    --mention-accent: var(--pp-depth, var(--pp-preset-accent));
+    color: color-mix(in srgb, var(--mention-accent) 78%, #111);
+    background-color: color-mix(in srgb, var(--mention-accent) 13%, white);
+    font-weight: 650;
+    border-radius: .28em;
+    padding: 0 .16em;
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+    overflow-wrap: anywhere;
+}
+#pocket-phone-root[data-theme="ink"] .pocket-phone-bubble .pp-mention {
+    --mention-accent: var(--pp-tone, var(--pp-text));
+    border-radius: .14em;
+    box-shadow: inset 0 -.09em color-mix(in srgb, currentColor 45%, transparent);
+}
+#pocket-phone-root[data-theme="ios"][data-ios-dark] .pocket-phone-bubble .pp-mention {
+    color: color-mix(in srgb, var(--ios-blue) 40%, white);
+    background-color: color-mix(in srgb, var(--ios-blue) 24%, #101014);
+}

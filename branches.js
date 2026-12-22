@@ -1,3 +1,6 @@
+import { scanWorldInfo } from './world-scan.js';
+import * as Groups from './groups.js';
+
 // A branch has no Tavern chat ID. Its background, notes, summaries and SMS
 // are stored together, including the exact messages covered by each summary.
 // Keep the relationship in the editable scene, never in a scripted SMS.
@@ -52,8 +55,83 @@ export function memoryText(record, historyEnd = record.messages.length) {
 }
 
 // Never run Tavern's chat builder or macro engine on an isolated conversation.
-// Whitelist static card fields and phone variables. No chat overlays, world
-// info, first message, author notes, variables or extension injections.
+// Load only the main book and additional books assigned to this card. Using
+// getWorldInfoPrompt here would also read the active Tavern chat and mutate
+// its sticky/cooldown state, even for an independent phone conversation.
+export async function branchLore({ card, user, data, settings, loadWorldInfo, getTokenCountAsync, getStringHash, maxContext, tags, onOverflow }) {
+    const filename = card.avatar?.replace(/\.[^/.]+$/, '');
+    const extra = settings.world_info?.charLore?.find(item => item.name === filename)?.extraBooks;
+    const names = new Set([card.data?.extensions?.world, ...(extra || [])].filter(Boolean));
+    if (!names.size) return;
+    const entries = [];
+    for (const world of names) {
+        const book = await loadWorldInfo(world);
+        if (!book?.entries) throw new Error('无法读取绑定的世界书「' + world + '」');
+        for (const { uid, ...fields } of Object.values(book.entries)) entries.push({ uid, ...fields, world });
+    }
+    const history = data.scanHistory;
+    const chat = history.map(({name, text}) => settings.world_info_include_names ? name + ': ' + text : text).reverse();
+    // The history limit controls visible text. Timers still count the actual
+    // SMS positions, including older messages that have been summarized.
+    const messageCount = data.scanLength ?? chat.length;
+    const namesOnly = text => String(text || '').replace(/{{\s*(char|user)\s*}}/gi, (_, k) => k.toLowerCase() === 'char' ? card.name : user.name);
+    const globalScanData = {
+        trigger: data.trigger || 'normal', personaDescription: namesOnly(user.description),
+        characterDescription: namesOnly(card.description), characterPersonality: namesOnly(card.personality),
+        scenario: namesOnly(sceneBackground(data.branch.scene)),
+        characterDepthPrompt: namesOnly(card.data?.extensions?.depth_prompt?.prompt),
+        creatorNotes: namesOnly(card.data?.creator_notes),
+    };
+    // Never call Tavern substituteParams here. Its message and variable
+    // macros are bound to the open main chat.
+    const macros = {
+        char: card.name, user: user.name, persona: globalScanData.personaDescription,
+        description: globalScanData.characterDescription, personality: globalScanData.characterPersonality,
+        scenario: globalScanData.scenario, lastmessage: history.at(-1)?.text,
+        lastusermessage: history.findLast(m => m.user)?.text, lastcharmessage: history.findLast(m => !m.user)?.text,
+        lastmessageid: messageCount - 1,
+    };
+    const substituteParams = text => String(text || '').replace(/{{\s*([^{}]+?)\s*}}/g, (_, name) => {
+        const key = name.toLowerCase();
+        return Object.hasOwn(macros, key) ? macros[key] ?? '' : '';
+    });
+    const metadata = { timedWorldInfo: structuredClone(data.previousEffects) };
+    const result = await scanWorldInfo({ entries, settings, chat, messageCount, filename, tags, maxContext, getTokenCountAsync,
+        getStringHash, substituteParams, globalScanData, chat_metadata: metadata, onOverflow });
+    return { ...result, effects: metadata.timedWorldInfo };
+}
+
+// Split only the history portion of a prompt when an entry requires a
+// specific depth/role. The current user input counts as the newest turn.
+function insertDepth(messages, lore, lines, historyIndex, hasInput) {
+    if (!lore?.WIDepthEntries?.length) return;
+    const history = lines.join('\n');
+    const row = messages[historyIndex];
+    const start = history && row ? row.content.indexOf(history) : -1;
+    let offset = 0;
+    const parts = [];
+    for (const { depth = 4, role, entries } of [...lore.WIDepthEntries].sort((a,b) => b.depth - a.depth)) {
+        const item = { role: ['system','user','assistant'][role] || 'system', content: entries.join('\n') };
+        if (depth === 0) { messages.push(item); continue; }
+        if (start < 0) {
+            const lastUser = messages.findLastIndex(m => m.role === 'user');
+            messages.splice(lastUser < 0 ? messages.length : lastUser, 0, item);
+            continue;
+        }
+        const n = Math.min(lines.length, Math.max(0, lines.length + Number(hasInput) - depth));
+        const end = start + lines.slice(0,n).join('\n').length;
+        const content = row.content.slice(offset,end);
+        if (content.trim()) parts.push({role: row.role, content});
+        parts.push(item);
+        offset = end;
+    }
+    if (parts.length) {
+        const content = row.content.slice(offset);
+        if (content.trim()) parts.push({role: row.role, content});
+        messages.splice(historyIndex, 1, ...parts);
+    }
+}
+
 export function branchMessages({ prompts, order, card, user, data, scene, legacyPin = '' }) {
     const vars = {
         char: card.name, user: user.name, persona: user.description,
@@ -61,22 +139,30 @@ export function branchMessages({ prompts, order, card, user, data, scene, legacy
         phoneInput: data.phoneInput, phoneHistory: data.phoneHistory,
         phonePinnedMemory: data.phonePinnedMemory, phoneMemory: data.phoneMemory,
         phoneStickers: data.phoneStickers, Language: data.Language,
+        phoneGroupTitle: data.phoneGroupTitle, phoneGroupScene: data.phoneGroupScene,
+        phoneGroupMembers: data.phoneGroupMembers, phoneGroupLock: data.phoneGroupLock,
+        phoneGroupLanguages: data.phoneGroupLanguages, phoneGroupMentions: data.phoneGroupMentions,
     };
     const expandNames = text => String(text || '').replace(/{{(char|user)}}/gi, (_, k) => vars[k.toLowerCase()]);
     for (const k of ['persona', 'description', 'personality', 'mesExamples']) vars[k] = expandNames(vars[k]);
     const openingLines = [];
     vars.scenario = expandNames(sceneBackground(scene, openingLines));
+    const lore = data.lore;
+    const examples = position => lore?.EMEntries.filter(e => e.position === position).map(e => e.content) || [];
+    const format = text => text && data.wiFormat?.trim() ? data.wiFormat.replaceAll('{0}', () => text) : text;
     const markers = {
+        worldInfoBefore: format(lore?.worldInfoBefore), worldInfoAfter: format(lore?.worldInfoAfter),
         charDescription: vars.description, charPersonality: vars.personality,
-        dialogueExamples: vars.mesExamples, personaDescription: vars.persona,
+        dialogueExamples: [...examples(0),vars.mesExamples,...examples(1)].filter(Boolean).join('\n'), personaDescription: vars.persona,
     };
     const byId = new Map(prompts.map(p => [p.identifier, p]));
     const result = [];
     const used = new Set();
+    let historyIndex = -1;
     for (const item of order) {
         if (!item.enabled) continue;
         const p = byId.get(item.identifier);
-        if (!p || ['chatHistory', 'worldInfoBefore', 'worldInfoAfter', 'scenario'].includes(p.identifier)) continue;
+        if (!p || ['chatHistory', 'scenario'].includes(p.identifier)) continue;
         let content = String(p.content || '');
         // Omit just the empty SMS envelope. Retain personal additions, role and order.
         if (data.branchOpening && !p.marker) {
@@ -85,6 +171,11 @@ export function branchMessages({ prompts, order, card, user, data, scene, legacy
         if (Object.hasOwn(markers, p.identifier)) content = markers[p.identifier];
         else if (p.marker) continue;
         else content = content.replace(/{{\s*([^{}]+?)\s*}}/g, (_, k) => {
+            if (k.startsWith('outlet::')) {
+                const outlet = lore?.outletEntries?.[k.slice(8).trim()];
+                return Array.isArray(outlet) ? outlet.join('\n') : '';
+            }
+            if (k === 'phoneHistory') historyIndex = result.length;
             if (!Object.hasOwn(vars, k)) return '';
             used.add(k);
             return vars[k] || '';
@@ -94,16 +185,19 @@ export function branchMessages({ prompts, order, card, user, data, scene, legacy
     }
     if (!used.has('phoneInput')) throw new Error('missing phoneInput');
     const context = [
-        '【独立小手机支线】仅以本窗口的背景、记忆和短信为准。角色卡提供身份和性格，若关系或经历有冲突，以本支线为准。不要替对方发言。',
+        data.group ? '【独立群聊支线】以本窗口的关系、背景、记忆和短信为准。' : '【独立小手机支线】仅以本窗口的背景、记忆和短信为准。角色卡提供身份和性格，若关系或经历有冲突，以本支线为准。不要替对方发言。',
         vars.scenario,
+        ...(lore?.ANBeforeEntries || []),
         legacyPin,
+        ...(lore?.ANAfterEntries || []),
         !used.has('phoneMemory') && vars.phoneMemory,
         !used.has('phoneHistory') && vars.phoneHistory,
     ].filter(Boolean).join('\n\n');
     result.unshift({ role: 'system', content: context });
     if (data.branchOpening) {
-        result.push({ role: 'user', content: expandNames([firstMessage, ...openingLines].join('\n\n')) });
+        result.push({ role: 'user', content: expandNames([data.group ? '由群内成员主动开场，按群聊格式署名，不编造用户此前的言行。' : firstMessage, ...openingLines].join('\n\n')) });
     }
+    insertDepth(result, lore, data.historyLines || [], historyIndex + 1, !!data.phoneInput);
     return result;
 }
 
@@ -123,19 +217,25 @@ function portableRecord(record) {
     const messages = record.messages.filter(m => m.role !== 'meta').map(m => {
         if (!['char', 'user', 'sticker', 'voice', 'photo'].includes(m.role) || typeof m.text !== 'string') throw new Error('invalid message');
         const row = { role: m.role, ts: time(m.ts), text: m.text };
+        if (record.group) {
+            if (m.role !== 'user') row.speaker = Groups.cleanName(m.speaker) || '未知成员';
+            if (m.role === 'user' && Groups.cleanName(m.recipient)) row.recipient = m.recipient;
+        }
         if (m.role === 'user' && m.stickerUrl) row.text = '[表情] ' + m.text;
         if (m.photoPath || string(m.photoSummary)) row.photoSummary = string(m.photoSummary) || '原图仅保存在原设备';
         if (m.quote && string(m.quote.text)) {
-            row.quote = { text: m.quote.text, name: string(m.quote.name), user: string(m.quote.user), sourceId: string(m.quote.sourceId) };
+            row.quote = { text: m.quote.text, ...(record.group ? { group: true } : {}), name: string(m.quote.name), user: string(m.quote.user), sourceId: string(m.quote.sourceId) };
         }
         for (const key of ['replyGroupId', 'quoteId', 'thinking', 'heart']) if (string(m[key])) row[key] = m[key];
         if (['hidden', 'seen', 'local', 'char'].includes(m.recall)) row.recall = m.recall;
+        if (m.role === 'user' && m.typedVoice === true) row.typedVoice = true;
         if (m.role === 'user' && m.pending === true) row.pending = true;
         if (ids.has(m.archivedIn)) row.archivedIn = m.archivedIn;
         return row;
     });
     return {
-        title: record.title.trim(), scene: string(record.scene), pinnedMemory: string(record.pinnedMemory),
+        ...(record.group ? { group: Groups.portable(record.group) } : {}),
+        title: record.title.trim(), scene: [string(record.scene), string(record.group?.supplement)].filter(Boolean).join('\n'), pinnedMemory: string(record.pinnedMemory),
         updatedAt: time(record.updatedAt), messages, segments,
     };
 }

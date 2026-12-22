@@ -1,4 +1,4 @@
-import { mapVoiceDirections, plainSpeech, splitTranslation, stripVoicePauses } from './conversation.js';
+import { minimaxSound, elevenCue, mapVoiceDirections, plainSpeech, splitTranslation, stripVoicePauses } from './conversation.js';
 
 export const voiceDefaults = {
     openai: { name: 'alloy', id: 'alloy' },
@@ -48,8 +48,6 @@ export function saveCharacterVoiceIds(override, ids) {
     }
 }
 
-const MINIMAX_SOUND = /^(?:laughs|chuckle|coughs|clear-throat|groans|breath|pant|inhale|exhale|gasps|sniffs|sighs|snorts|burps|lip-smacking|humming|hissing|emm|sneezes)$/;
-
 export function voiceScript(raw, family, model) {
     const { original } = splitTranslation(raw);
     // A compatible gateway may prefix the provider and use dashed model IDs.
@@ -60,7 +58,7 @@ export function voiceScript(raw, family, model) {
         let emotion;
         const words = mapVoiceDirections(original, (cue, offset, parenthetical) => {
             const name = cue.toLowerCase();
-            if (parenthetical) return v28 && MINIMAX_SOUND.test(name) ? '(' + name + ')' : ' ';
+            if (parenthetical) return v28 && minimaxSound.test(name) ? '(' + name + ')' : ' ';
             if (offset === 0 && (/^(happy|sad|angry|fearful|disgusted|surprised|calm)$/.test(name)
                 || (name === 'fluent' && (v26 || v28)) || (name === 'whisper' && v26))) emotion = name;
             return ' ';
@@ -70,7 +68,7 @@ export function voiceScript(raw, family, model) {
     if (family === 'elevenlabs' && /^eleven_v[34]/.test(model)) {
         const text = mapVoiceDirections(original, (cue, offset, parenthetical) => {
             if (parenthetical) return ' ';
-            return /^(laughs|laughing|chuckles|sighs|whispers|whispering|whisper|softly|playfully|nervous|excited|worried|curious|frustrated|sorrowful|calm|mischievously|shouts|shouting|tired|clears throat|gasps|pause|short pause|long pause)$/i.test(cue)
+            return elevenCue.test(cue)
                 ? '[' + cue + ']' : ' ';
         });
         return { text: stripVoicePauses(text).trim() };

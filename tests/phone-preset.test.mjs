@@ -2,6 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import * as Groups from '../groups.js';
 import * as rules from '../conversation.js';
 import * as stickers from '../stickers.js';
 
@@ -25,7 +26,7 @@ function setup(old = {}, selectedPreset = preset, orderId = 100001, host = {}) {
         getPresetManager: () => ({getSelectedPresetName: () => name, findPreset: n => n === name ? 0 : undefined}),
     };
     const deps = {
-        ...rules, ...stickers, document: {addEventListener(){}}, window: {addEventListener(){}},
+        Groups, ...rules, ...stickers, document: {addEventListener(){}}, window: {addEventListener(){}},
         getStringHash: text => text === preset.prompts.find(p=>p.identifier==='sms_voice').content ? 8722645537026525 : 0,
         user_avatar:'', power_user:{}, getContext:()=>context, extension_settings:{'st-pocket-phone':{phonePresetName:name, ...old}},
         saveSettingsDebounced(){}, saveSettings(){}, getChatCompletionPreset:structuredClone, promptManager:pm, ...host,
@@ -192,7 +193,7 @@ test('phoneStickers is opt-in and only exposes enabled meanings during the phone
 
 test('v1.2 places payments between stickers and recall above history in both orders', () => {
     const names = v12.prompts.map(p => p.name);
-    assert.equal(names.length, 42);
+    assert.equal(names.length, 50);
     assert.equal(new Set(names.filter(n => n !== '📱不使用')).size, names.length - 3);
     for (const name of names) assert.match(name, /^\p{Extended_Pictographic}\uFE0F?\s*.+/u);
     const ids = v12.prompts.map(p => p.identifier);
@@ -201,7 +202,8 @@ test('v1.2 places payments between stickers and recall above history in both ord
         const order = rows.map(row => row.identifier);
         assert.deepEqual([...order].sort(), ids.filter(id => character_id !== 100001 || id !== 'sms_start').sort());
         const start = order.indexOf(sequence[0]);
-        assert.deepEqual(order.slice(start, start + sequence.length), sequence);
+        const expected = character_id === 100001 ? [...sequence.slice(0,3), ...sequence.slice(4), sequence[3]] : sequence;
+        assert.deepEqual(order.slice(start, start + sequence.length), expected);
     }
 });
 
@@ -361,7 +363,7 @@ for (const group of [100000, 100001]) {
         const entry = p.cfg.prompts.find(e => e.identifier === id);
         const row = p.order.find(e => e.identifier === id);
         assert.equal(entry.role, 'system');
-        assert.equal(entry.content, '{{phonePinnedMemory}}');
+        assert.equal(entry.content, '这是希望角色着重记住的内容：{{phonePinnedMemory}}');
         assert.equal(row.enabled, true);
         p.setPhoneMemorySummary('旧短信摘要');
         const data = p.phoneDataForTurn('问候', 0);
@@ -378,7 +380,9 @@ for (const group of [100000, 100001]) {
         data.phonePinnedMemory = '长岛 {{char}}';
         const text = await render();
         assert.equal(row.enabled, true);
-        assert.match(text, /我写的标题\n长岛 \{\u200B\{char}}\s+【短信长期记忆】\n旧短信摘要/);
+        assert.match(text, group === 100000
+            ? /我写的标题\n长岛 \{\u200B\{char}}\s+【短信长期记忆】\n旧短信摘要/
+            : /【短信长期记忆】\n旧短信摘要[\s\S]*<\/ChatHistory>[\s\S]*我写的标题\n长岛 \{\u200B\{char}}/);
         assert.doesNotMatch(text, /【置顶记忆】/);
         assert.equal(text.split('长岛').length, 2);
         assert.equal(p.macros.phonePinnedMemory(), '');
@@ -478,7 +482,7 @@ test('v1.2 sticker instructions follow available packs per character, independen
         });
         assert.equal(p.cfg.prompts.filter(e => e.content?.includes('{{phoneStickers}}')).length, 1);
         assert.equal(order.filter(e=>e.enabled).at(-1).identifier, group === 100000 ? 'pp_phone_heart' : 'sms_user_input');
-        assert.equal(slot.enabled, group === 100001);
+        assert.equal(slot.enabled, false);
         slot.enabled = true; // stale persisted preset switch
         assert.doesNotMatch(await assemble(),/可用表情|<表情>|表情包 ·/);
         assert.equal(slot.enabled,false);

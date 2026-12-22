@@ -143,15 +143,15 @@ export function actOnPayment(entries, messages, message, key, peer, action, refu
     message.text = paymentText(p, false);
     messages.push({
         role: 'meta', ts: now, text: `你已${verbs[action]}了${paymentLabel(kind)}。`,
-        paymentNotice: { action, kind, cents },
+        paymentNotice: { action, kind, cents, ...(message.speaker ? { peer } : {}) },
     });
     return '';
 }
 
-export function paymentUpdate({ action, kind, cents }) {
+export function paymentUpdate({ action, kind, cents, peer }) {
     if (!Object.hasOwn(verbs, action) || !['packet', 'transfer'].includes(kind)
         || !Number.isSafeInteger(cents) || cents <= 0 || cents > LIMIT) return '';
-    return `【用户已${verbs[action]}了你发来的${paymentLabel(kind)}（¥${money(cents)}）。】`;
+    return `【用户已${verbs[action]}了${peer || '你'}发来的${paymentLabel(kind)}（¥${money(cents)}）。】`;
 }
 
 // Scan on opening the wallet only. Deleted and successfully rerolled offers

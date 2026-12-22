@@ -112,7 +112,7 @@ export function account({ entries, pending, name, filter, recipient }) {
         </div>
         ${recipient ? `<div class="pp-wallet-recipient">发给 <b>${text(recipient)}</b></div><nav class="pp-settings-group pp-pay-shortcuts">${sendKeys()}</nav>`
             : '<p class="pp-help">进入角色对话后即可转账或发红包。</p>'}
-        ${pending.length ? `<h3>待领取 · ${pending.length}</h3><div class="pp-settings-group">${pending.map(({key, message})=>record(message.payment, name(key), true)).join('')}</div>` : ''}
+        ${pending.length ? `<h3>待领取 · ${pending.length}</h3><div class="pp-settings-group">${pending.map(({key, message})=>record(message.payment, message.speaker || name(key), true)).join('')}</div>` : ''}
         <div class="pp-wallet-heading"><h3>零钱明细</h3><div class="pp-wallet-tabs" role="group" aria-label="筛选明细">
             ${filters.map(([id,label])=>`<button type="button" data-wallet-act="filter" data-filter="${id}" aria-pressed="${filter === id}">${label}</button>`).join('')}
         </div></div>

@@ -4,6 +4,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as rules from '../conversation.js';
 import * as stickers from '../stickers.js';
+import * as Groups from '../groups.js';
+import * as Voice from '../voice-api.js';
 import * as Branches from '../branches.js';
 
 const source = readFileSync(new URL('../index.js', import.meta.url), 'utf8');
@@ -32,7 +34,7 @@ function setup(t, saved = {}, order = 100001) {
     };
     const summarize = t.mock.fn(async () => '本段摘要');
     const requests = [];
-    const deps = { ...rules, ...stickers, Branches, Generation, promptManager, user_avatar: '',
+    const deps = { TavernWorldInfo: { getWorldInfoSettings: () => ctx.worldSettings }, ...rules, ...stickers, ...Voice, Groups, Branches, Generation, promptManager, user_avatar: '',
         power_user: { persona_description: '在读研究生' }, document: doc, window: doc, getContext: () => ctx,
         saveSettings: noop, saveSettingsDebounced: noop, showHomeClock: noop,
         toastr: { success: noop, info: noop, warning: noop, error: noop },
@@ -43,7 +45,7 @@ function setup(t, saved = {}, order = 100001) {
             requests.push(JSON.parse(options.body));
             if (ctx.saveFile) return ctx.saveFile(url, requests.at(-1));
             if (ctx.down) throw Error('offline');
-            return new Response(JSON.stringify({ choices: [{ message: { content: '<msg>支线回复</msg>' } }] }));
+            return new Response(JSON.stringify({ choices: [{ message: { content: ctx.reply || '<msg>支线回复</msg>' } }] }));
         },
     };
     const api = new Function(...Object.keys(deps),
@@ -51,12 +53,12 @@ function setup(t, saved = {}, order = 100001) {
         phoneSessionActive = true;
         Object.assign(getSettings(), { phonePresetName: '📱 sample', apiModel: 'test', apiKey: 'dummy', apiUrl: 'https://example.invalid' });
         showView = screen => { field('pocket-phone-root').dataset.screen = screen; };
-        renderMessages = applyChatBackground = exitPhonePresetSession = stopPhoneOverlayGuard = unmountStPresetUi = () => {};
+        updateHeader = renderMessages = applyChatBackground = exitPhonePresetSession = stopPhoneOverlayGuard = unmountStPresetUi = () => {};
         generateViaMemoryModel = summarize;
         mainChatExists = (ctx, id) => ctx.files?.includes(id);
         restorePhonePresetWithRetry = () => {};
         loadThread();
-        return { connectBranchOffline, orderSmsInPrompt, currentBranch, onChatContextChanged, loadThread, openCharacterConversation, resumeWindow, deleteBubbleAt, createNewThread, currentRecord, switchToThread, persistThread,
+        return { renderBubbleInnerHtml, expandedMedia, renderThinkChrome, voiceConfig, groupHeartHtml, getPhoneImportState, connectBranchOffline, orderSmsInPrompt, currentBranch, onChatContextChanged, loadThread, openCharacterConversation, resumeWindow, deleteBubbleAt, createNewThread, currentRecord, switchToThread, persistThread,
             listCharacterThreads, phoneDataForTurn, generateModelReply, rerollBubbleAt, clearReplyFailures, compressBranch, prepareThreadChange,
             setPhoneMemorySummary, getPhoneMemorySummary, closePhone, mainChatPositions,
             manual: () => importPhoneThreadToMainChat({ force: true }), settings: getSettings() };`
@@ -290,7 +292,8 @@ for (const order of [100000, 100001]) for (const transport of ['st', 'custom']) 
         const text = ui.requests[0].messages.map(m => m.content).join('\n');
         assert.match(text, /<#0\.4#>/);
         assert.equal(text.split('置顶约定').length, 2);
-        assert.match(text, /置顶约定\s+【短信长期记忆】\n段落一/);
+        assert.match(text, order === 100000 ? /置顶约定\s+【短信长期记忆】\n段落一/
+            : /【短信长期记忆】\n段落一[\s\S]*<\/ChatHistory>[\s\S]*这是希望角色着重记住的内容：置顶约定/);
         assert.doesNotMatch(text, /【置顶记忆】|{{phonePinnedMemory}}/);
         for (const word of ['主动添加', '真实身份', '用户手改内容', '修琴师', '在读研究生', '置顶约定', '段落一', '试一下']) assert.ok(text.includes(word), word);
         assert.doesNotMatch(text, /主线|主聊秘密|私密开场|支线一秘密|另一个开场|停用记忆|lastMessage/);
@@ -617,4 +620,281 @@ test('a group handoff creates and registers a distinct group file before opening
     assert.equal(endpoint, '/api/chats/group/save');
     assert.equal(rec.mainChatId,file.id);
     assert.deepEqual(group.chats,['main-a',file.id]);
+});
+
+for (const order of [100000,100001]) test('group uses separate rules, preserves both saved orders, no voices in prompt ' + order, async t => {
+    const ui = setup(t, {}, order);
+    const rec = ui.createNewThread(Groups.scenes[0]);
+    const profile = { name:'小林', language:'ja', voiceMinimax:'member-id' };
+    ui.settings.characterOverrides[key] = { voiceMinimax:'card-id',groupProfiles:[profile] };
+    rec.group = { members:[{name:'小林',aliases:['小川']}], voiceMinimax:'group-id', locked:true };
+    const prompt = ui.cfg.prompts.map(p=>p.content);
+    const orders = ui.cfg.prompt_order.map(o=>o.order.map(e=>e.identifier));
+    ui.ctx.reply = '<thinking>这是一句轻快的问候。</thinking>\n<心理话>小林：早安。</心理话>\n小川：<voice>はい</voice>\n用户甲：<msg>不应显示</msg>\n陌生人：<msg>不应显示</msg>';
+    await ui.generateModelReply([], { branchOpening:true });
+    assert.equal(ui.requests.length,1);
+    const text = ui.requests[0].messages.map(m=>m.content).join('\n');
+    assert.match(text,/小林.*小川.*日语/);
+    assert.match(text,/群内成员主动开场/);
+    assert.match(text,/正文开头 @用户甲 或 @群成员/);
+    assert.match(text,/<thinking>我是 Venus。.*各位发言人.*<\/thinking>/);
+    assert.equal((text.match(/<thinking>/g) || []).length,1);
+    const buttons = ui.renderThinkChrome(rec.messages[0]);
+    assert.match(buttons,/data-think-toggle="thinking".*?思考/s);
+    assert.match(buttons,/data-think-toggle="heart".*?心理话/s);
+    assert.equal(rec.messages[0].thinking,'这是一句轻快的问候。');
+    assert.equal(rec.messages[0].heart,'小林：早安。');
+    assert.doesNotMatch(ui.phoneDataForTurn('好',1).phoneHistory,/轻快的问候|早安/);
+    assert.doesNotMatch(text,/member-id|group-id|card-id|正在手机上私聊|正文不加署名|第一条私信|主聊短信/);
+    assert.deepEqual(ui.cfg.prompts.map(p=>p.content),prompt);
+    assert.deepEqual(ui.cfg.prompt_order.map(o=>o.order.map(e=>e.identifier)),orders);
+    assert.deepEqual(rec.messages.map(m=>m.speaker),['小林']);
+    assert.match(ui.phoneDataForTurn('好',1).phoneHistory,/小林: \[语音\] はい/);
+    const voice = () => ui.voiceConfig('minimax','custom',rec.messages[0]).voiceId;
+    assert.equal(voice(),'member-id');
+    delete profile.voiceMinimax;
+    assert.equal(voice(),'group-id');
+    delete rec.group.voiceMinimax;
+    assert.equal(voice(),'card-id');
+    profile.avatarDataUrl='image-data';
+    rec.group.showAvatars = true;
+    const heart = ui.groupHeartHtml('小川：不想说。\n小林：<秘密>');
+    assert.match(heart,/小林/);
+    assert.doesNotMatch(heart,/img|avatar|image-data|<秘密>/);
+});
+
+test('private and two linked groups keep independent summaries, pins, imports and transcripts across reload', async t => {
+    const ui = setup(t);
+    const main = ui.currentRecord();
+    ui.setPhoneMemorySummary('私聊记忆');
+    const groups = [];
+    for (const title of ['甲群','乙群']) {
+        const rec = ui.createNewThread({title,scene:''});
+        rec.group = {members:[]};
+        delete rec.kind;
+        rec.mainChatId = main.mainChatId;
+        ui.switchToThread(rec);
+        rec.pinnedMemory = title + '置顶';
+        ui.setPhoneMemorySummary(title + '摘要');
+        rec.messages.push({role:'char',speaker:'阿明',text:'周五见',ts:123});
+        assert.equal(ui.getPhoneImportState().lastMsgTs,0);
+        assert.equal(await ui.prepareThreadChange(),true);
+        assert.equal(ui.getPhoneImportState().lastMsgTs,123);
+        assert.match(ui.ctx.chat.at(-1).mes, new RegExp(title+'.*\\n<phone>\\n阿明: 周五见'));
+        groups.push(rec);
+    }
+    assert.notEqual(groups[0].group.importState,groups[1].group.importState);
+    const again = setup(t,structuredClone(ui.settings));
+    assert.equal(again.getPhoneMemorySummary(),'乙群摘要');
+    again.loadThread({connect:true});
+    assert.equal(again.currentRecord().id,main.id);
+    assert.equal(again.getPhoneMemorySummary(),'私聊记忆');
+    assert.equal(again.getPhoneImportState().lastMsgTs,0);
+    for (const item of again.listCharacterThreads().filter(r=>r.group)) {
+        again.switchToThread(item);
+        assert.equal(again.getPhoneMemorySummary(),item.title+'摘要');
+        assert.equal(again.phoneDataForTurn('hi',1).phonePinnedMemory,item.title+'置顶');
+        assert.equal(again.getPhoneImportState().lastMsgTs,123);
+    }
+});
+
+for (const order of [100000,100001]) test('group hearts use one shared block and switch independently of reading '+order, async t => {
+    const ui = setup(t, {}, order);
+    const rec = ui.createNewThread(Groups.scenes[0]);
+    rec.group = {members:[]};
+    const rows = ui.cfg.prompt_order.find(g=>g.character_id===order).order;
+    const slot = id=>rows.find(row=>row.identifier==='pp_group_'+id);
+    slot('thinking').groupEnabled = false;
+    const hearts = '甲：偏偏没叫我。\n乙：总算等到这句了。';
+    ui.ctx.reply = '<心理话>\n'+hearts+'\n</心理话>\n甲：<msg>好的</msg>\n乙：<msg>好呀</msg>';
+    await ui.generateModelReply([], {branchOpening:true});
+    const prompt = () => ui.requests.at(-1).messages.map(m=>m.content).join('\n');
+    assert.ok(prompt().includes(Groups.rules.heart.replaceAll('{{user}}','用户甲')));
+    assert.equal(prompt().match(/<心理话>/g)?.length,1);
+    assert.doesNotMatch(prompt(),/【心理话】|<thinking>/);
+    assert.deepEqual(rec.messages.map(m=>m.heart).filter(Boolean),[hearts]);
+    slot('heart').groupEnabled = false;
+    slot('thinking').groupEnabled = true;
+    rec.messages.push({role:'user',text:'收到',pending:true});
+    ui.ctx.reply = '甲：<msg>好</msg>';
+    await ui.generateModelReply(['收到']);
+    assert.equal(ui.requests.length,2);
+    assert.match(prompt(),/<thinking>/);
+    assert.doesNotMatch(prompt(),/【群聊心理话】|<心理话>|偏偏没叫我|总算等到这句了/);
+});
+
+for (const order of [100000,100001]) test('group translation has its own language variables and respects both switches '+order, async t => {
+    const ui = setup(t, {}, order);
+    const rec = ui.createNewThread(Groups.scenes[1]);
+    rec.group = {members:[],language:'en'};
+    ui.settings.characterOverrides[key] = {groupProfiles:[{name:'甲',language:'ja'},{name:'乙',language:'ko'}]};
+    ui.ctx.reply = '甲：<msg>早</msg>';
+    const rows = ui.cfg.prompt_order.find(g=>g.character_id===order).order;
+    const slot = id=>rows.find(row=>row.identifier==='pp_group_'+id);
+    const ask = async () => {
+        rec.messages.push({role:'user',text:'你好',pending:true});
+        await ui.generateModelReply(['你好']);
+        const text=ui.requests.at(-1).messages.map(m=>m.content).join('\n');
+        assert.doesNotMatch(text,/{{(?:phoneGroup\w+|Language)}}/);
+        return text;
+    };
+    assert.match(await ask(),/【群聊翻译】\n群默认语言为「英语」。.*「无」/);
+    rec.group.members = [
+        {name:'甲',language:'fr',aliases:[]},{name:'乙',aliases:['小乙']},
+        {name:'丙',language:'en',aliases:[]},{name:'丁',aliases:[],language:'自定义语'},
+    ];
+    slot('members').groupEnabled=false;
+    const mixed=await ask();
+    assert.match(mixed,/【群聊翻译】\n群默认语言为「英语」。.*「甲（法语）、乙（韩语）、丁（自定义语）」/);
+    assert.doesNotMatch(mixed,/甲（日语）|丙（英语）|小乙/);
+    for (const tag of ['msg','voice','ima']) assert.ok(mixed.includes('</i18n></'+tag+'>'));
+    slot('members').groupEnabled=true;
+    rec.group.translate=false;
+    const off=await ask();
+    assert.match(off,/甲 · 法语\n乙（别名 小乙） · 韩语\n丙 · 英语/);
+    assert.doesNotMatch(off,/【群聊翻译】/);
+    rec.group.translate=true;
+    slot('translation').groupEnabled=false;
+    assert.doesNotMatch(await ask(),/【群聊翻译】/);
+});
+
+test('inline mentions highlight both sides, aliases and the longest matching group name only', t => {
+    const ui = setup(t);
+    const rec = ui.createNewThread(Groups.scenes[0]);
+    const render = ui.renderBubbleInnerHtml;
+    const mark = name => '<span class="pp-mention">'+name+'</span>';
+    const msg = {role:'user',text:'问问@林川，＠小川 @Ann Lee @林！'};
+    assert.equal(render(msg),msg.text);
+    rec.group = { members:[
+        {name:'林',aliases:[]},{name:'林川',aliases:['小川']},
+        {name:'Ann',aliases:['Ann Lee']},{name:'A&B',aliases:['A.+']},
+    ] };
+    const before = structuredClone(msg);
+    assert.equal(render(msg),'问问'+mark('@林川')+'，'+mark('＠小川')+' '+mark('@Ann Lee')+' '+mark('@林')+'！');
+    assert.deepEqual(msg,before);
+    const literal = 'hi@Ann.com a@Ann @Anna https://site.example/@Ann @未知 @';
+    assert.equal(render({role:'char',text:literal}),literal);
+    assert.equal(render({role:'char',text:'<b>@A&B</b> @A.+'}),'&lt;b&gt;'+mark('@A&amp;B')+'&lt;/b&gt; '+mark('@A.+'));
+    const reply = {role:'char',text:'@用户甲 hello<i18n>@用户甲 你好</i18n>'};
+    assert.equal(render(reply).split(mark('@用户甲')).length,3);
+    const voice = {role:'voice',text:'[softly] @林川 早安'};
+    ui.expandedMedia.add(voice);
+    assert.ok(render(voice).includes(mark('@林川')));
+    assert.equal(rules.messageContent(voice),'[语音] @林川 早安');
+    assert.ok(render({...msg,quote:{name:'林',text:'@用户甲 在吗'}}).includes(mark('@用户甲')));
+    delete rec.group;
+    assert.equal(render(msg),msg.text);
+});
+
+for (const group of [false,true]) for (const order of [100000,100001]) test('isolated card lore at request boundary, group='+group+' order='+order,async t=>{
+    const ui=setup(t,{},order);
+    const rec=ui.createNewThread(group ? Groups.scenes[0] : Branches.scenes[0]);
+    if (group) rec.group = {members:[{name:'小林',aliases:['阿林']},{name:'小季',aliases:[]}]};
+    const {ctx}=ui;
+    ctx.characters[0].data={extensions:{world:'mainBook'}};
+    ctx.worldSettings={world_info_include_names:true,world_info_recursive:true,world_info_depth:2,
+        world_info:{charLore:[{name:'card',extraBooks:['extra','mainBook']},{name:'other',extraBooks:['wrong']}] }};
+    ctx.chatMetadata={world_info:'chatBook',timedWorldInfo:{sticky:{private:'主聊秘密'}}};
+    ctx.extensionPrompts={note:{scan:true,value:'主聊注释'}};
+    const initial=structuredClone(ctx.chatMetadata);
+    const books=[];
+    ctx.getTokenCountAsync=async text=>text.length;
+    ctx.loadWorldInfo=async name=>{
+        books.push(name);
+        return {entries:(name==='mainBook' ? [
+            {constant:true,content:'常驻{{char}}，年龄34岁，{{user}}',position:0},
+            {constant:true,content:'禁用信息',disable:true},
+            {key:['主聊短信','主聊注释','主线剧情','未来内容'],content:'串线'},
+            {key:['/几岁|多大/u'],selective:true,keysecondary:['用户甲'],content:'本轮命中'},
+            {key:['本轮命中'],content:'递归命中'},
+            {key:['一名修琴师'],matchCharacterDescription:true,content:'卡片命中'},
+            {constant:true,content:'宏{{lastMessage}} {{getvar::secret}}'},
+        ]:[{constant:true,content:'附加世界书'}]).map((e,uid)=>({uid,position:1,order:100,...e}))};
+    };
+    ctx.reply=(group?'小林：':'')+'<msg>[softly]34岁(laughs)<i18n>三十四岁。</i18n></msg>';
+    const text=group?'＠阿林 你多大了啊':'你多大了啊';
+    rec.messages.push({role:'user',text,pending:true,quote:{user:'用户甲',text:'@小季',name:'小林',group}});
+    await ui.generateModelReply([rules.messageContent(rec.messages.at(-1))]);
+    assert.deepEqual(books,['mainBook','extra']);
+    assert.equal(ui.requests.length,1);
+    const prompt=ui.requests[0].messages.map(m=>m.content).join('\n');
+    for (const item of ['常驻小季，年龄34岁，用户甲','本轮命中','递归命中','卡片命中','附加世界书','宏用户甲回复',text]) assert.ok(prompt.includes(item),item);
+    assert.doesNotMatch(prompt,/主聊秘密|主聊注释|串线|禁用信息|主线剧情|主聊短信|getvar::|{{phoneGroupMentions}}/);
+    assert.deepEqual(ctx.chatMetadata,initial);
+    assert.equal(ctx.generate.mock.callCount(),0);
+    if (group) {
+        assert.match(prompt,/【本轮用户直接点名】第1条 → 小林/);
+        assert.doesNotMatch(prompt,/→ 小季|→ 小林、/);
+    } else assert.doesNotMatch(prompt,/本轮用户直接点名/);
+    assert.equal(rec.messages.at(-1).text,'34岁<i18n>三十四岁。</i18n>');
+    const rows=ui.cfg.prompt_order.find(g=>g.character_id===order).order;
+    rows.find(e=>e.identifier==='worldInfoBefore').enabled=false;
+    rec.messages.push({role:'user',text:'现在呢',pending:true});
+    await ui.generateModelReply(['现在呢']);
+    const next=ui.requests.at(-1).messages.map(m=>m.content).join('\n');
+    assert.doesNotMatch(next,/常驻小季|本轮用户直接点名|本轮命中|递归命中/);
+    assert.match(next,/附加世界书/);
+});
+
+test('old ordinary replies strip sound cues in display and history without modifying storage or user messages',t=>{
+    const ui=setup(t);
+    const rec=ui.createNewThread(Groups.scenes[0]);
+    rec.group={members:[{name:'林川',aliases:[]}]};
+    const text='@林川 怒ってる。\n(laughs)<i18n>生气了。(sighs)</i18n>';
+    const m={role:'char',speaker:'林川',text};
+    rec.messages.push(m);
+    const html=ui.renderBubbleInnerHtml(m);
+    assert.match(html,/pp-mention/);
+    assert.match(html,/生气了。/);
+    assert.doesNotMatch(html+ui.phoneDataForTurn('好',1).phoneHistory,/laughs|sighs/);
+    assert.equal(m.text,text);
+    assert.match(ui.renderBubbleInnerHtml({role:'user',text}),/laughs/);
+});
+
+for (const group of [false,true]) test('independent phone clock for openings and historical rerolls, group='+group,async t=>{
+    const ui=setup(t,{realTimeAwareness:true});
+    const rec=ui.createNewThread(group?Groups.scenes[0]:Branches.scenes[0]);
+    if(group)rec.group={members:[]};
+    ui.ctx.reply=(group?'阿林：':'')+'<msg>你好</msg>';
+    await ui.generateModelReply([],{branchOpening:true});
+    const prompt=()=>ui.requests.at(-1).messages.map(m=>m.content).join('\n');
+    assert.equal(prompt().match(/\[\d{4}-\d\d-\d\d 周. \d\d:\d\d\]/g)?.length,1);
+    assert.doesNotMatch(prompt(),/用户本地时间|已过|报时|跨日/);
+    const at=new Date(2024,8,20,22,3).getTime();
+    rec.messages[0].ts=at-47*60000;
+    rec.messages.push({role:'user',text:'在吗',ts:at-1000},{role:'char',text:'在',ts:at,replyGroupId:'old'},
+                      {role:'user',text:'还有明天',ts:at+86400000});
+    await ui.rerollBubbleAt(2);
+    assert.equal(ui.requests.length,2);
+    assert.equal(prompt().split('2024-09-20').length,2);
+    assert.match(prompt(),/\[2024-09-20 周五 21:16\]/);
+    assert.match(prompt(),/\[22:03\] 【用户甲 本轮发出的短信】\n<UserInput>\n在吗/);
+    assert.doesNotMatch(prompt(),/用户本地时间|距本窗口|已过|间隔原因|报时/);
+    assert.doesNotMatch(JSON.stringify(ui.requests.at(-1).messages),/还有明天/);
+    assert.doesNotMatch(JSON.stringify(rec.messages)+JSON.stringify(ui.cfg.prompts),/用户本地时间|21:16|22:03/);
+});
+
+test('a new exchange uses the last visible SMS clock, with exact time for direct questions only', async t=>{
+    const now=new Date(2026,11,22,22,53).getTime();
+    t.mock.timers.enable({apis:['Date'],now});
+    const ui=setup(t,{realTimeAwareness:true});
+    const rec=ui.createNewThread(Branches.scenes[0]);
+    rec.messages.push({role:'char',text:'晚安',ts:now-4*3600000},{role:'user',text:'我回来啦',ts:now-5*60000});
+    const ask=async text=>{
+        rec.messages.push({role:'user',text,pending:true,ts:Date.now()});
+        await ui.generateModelReply([text]);
+        return ui.requests.at(-1).messages.map(m=>m.content).join('\n');
+    };
+    const first=await ask('我在啦');
+    assert.match(first,/\[2026-12-22 周二 18:53\] 小季: 晚安/);
+    assert.match(first,/\[22:48\] 用户甲: 我回来啦/);
+    assert.doesNotMatch(first,/22:53|用户本地时间|已过|报时/);
+    const second=await ask('现在几点了');
+    assert.equal(second.split('2026-12-22').length,2);
+    assert.match(second,/\[22:53\] 【用户甲 本轮发出的短信】/);
+    ui.settings.smsHistoryCount=0;
+    assert.match(await ask('好的'),/\[2026-12-22 周二 22:53\] 【用户甲 本轮发出的短信】/);
+    ui.settings.realTimeAwareness=false;
+    ui.settings.smsHistoryCount=50;
+    assert.doesNotMatch(await ask('几点啦'),/2026-12-22|22:53|22:48/);
 });
