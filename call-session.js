@@ -1,4 +1,5 @@
-import { terminal, outcomes } from './calls.js';
+import { terminal, outcomes, speechParts } from './calls.js';
+import { randomBubbleGapMs, splitTranslation } from './conversation.js';
 
 // One call owns one ledger and at most one in-flight turn. Invalidate the
 // request before aborting, including on barge-in and host chat switches.
@@ -69,20 +70,64 @@ export function startCall({ id, incoming, rows, ui, request, save, finish, invit
         const ctrl = pending = new AbortController();
         retry = null;
         draw();
-        try {
-            const result = await request(turn, ctrl.signal, text => {
-                if (pending !== ctrl || phase !== 'talk' || !text || partial?.text === text) return;
+        // Read the network continuously. A single timer paces the latest snapshot,
+        // including providers that return the entire answer in one chunk.
+        const ringUntil = turn.kind === 'dial' ? turn.at + 2200 + Math.random()*1500 : 0;
+        let parts = [], result, shown = 0, length = 0, started, waiting = false;
+        function wait(ms) {
+            waiting = true;
+            timer = setTimeout(() => { waiting = false; play(); }, ms);
+        }
+        function play() {
+            if (pending !== ctrl || waiting) return;
+            if (phase === 'dial') {
+                const until = result?.declined === 'unanswered' ? turn.at + 12000 : ringUntil;
+                if (until > now()) return wait(until - now());
+                if (result?.declined) return deliver(turn, result);
+                connect();
+                draw();
+            }
+            if (!parts.length) {
+                if (result) deliver(turn, result);
+                return;
+            }
+            if (!shown) { shown = 1; started = now(); }
+            const visible = parts.slice(0, shown);
+            const { original } = splitTranslation(visible.at(-1));
+            const chars = Array.from(original);
+            length += Math.max(3, Math.ceil(chars.length / 24));
+            const growing = length < chars.length;
+            if (growing) visible[visible.length-1] = chars.slice(0,length).join('');
+            else length = chars.length;
+            const text = visible.join('\n');
+            if (partial?.text !== text) {
                 partial = {text,turn};
                 ui.preview(text,turn.replace);
+            }
+            if (growing) return wait(65);
+            if (shown < parts.length) {
+                const gap = randomBubbleGapMs({role:'char', text:parts[shown]});
+                const remaining = Math.max(0, gap - (now() - started));
+                shown++;
+                length = 0;
+                started = now() + remaining;
+                return wait(remaining);
+            }
+            if (result) deliver(turn, result);
+        }
+        try {
+            result = await request(turn, ctrl.signal, text => {
+                if (pending !== ctrl || !text) return;
+                parts = speechParts(text);
+                play();
             });
             if (pending !== ctrl) return;
             if (!result.declined && !result.text && !result.hang && !result.sound) throw Error('empty');
-            if (phase === 'dial') {
-                const duration = result.declined === 'unanswered' ? 12000 : 2200 + Math.random()*1500;
-                timer = setTimeout(() => deliver(turn, result), Math.max(0, duration - (now()-turn.at)));
-            } else deliver(turn, result);
+            parts = speechParts(result.text);
+            play();
         } catch (e) {
             if (pending !== ctrl) return;
+            clearTimeout(timer);
             pending = null;
             retry = partial ? {...turn,replace:true} : turn;
             keepPartial();

@@ -32,14 +32,15 @@ export const prompts = {
 
 【通话中】
 像平时打电话那样，顺着对方的话和当下发生的事自然往下说。说几句、在哪儿停，随角色的性格、情绪和话题变化，不限句数。但通常保持在2-3句，跟随角色的情绪可以只说一句，或者连说很多句。
-把说出口的话写在 <通话>…</通话> 里。连着说的话可以写在一起，有明显停顿或转折时也可以分段。
+把说出口的话写在 <通话>…</通话> 里。每次自然停顿、转折或接着问下一句话时，另起一行写一组新的 <通话>…</通话>。
 
 示例 · 对方问「还在听吗？」
 <通话>嗯，在听。</通话>
 
 示例 · 对方说「我就在南门啊，怎么没看见你？」
-<通话>我也在南门啊。你旁边是不是有家花店？我就在花店门口，穿的那件灰外套。</通话>
-<通话>哎，等会儿……我看见你了！你往左看。不是，你的左边。</通话>
+<通话>我也在南门啊。</通话>
+<通话>你旁边是不是有家花店？</通话>
+<通话>哎，等会儿……我看见你了！</通话>
 
 需要附译时，在每段原话后、</通话> 前写出对应的完整中文口语译文。
 <通话>Wait, I see you. Turn around.<i18n>等一下，我看见你了。回头。</i18n></通话>
@@ -215,6 +216,13 @@ export function copyFields(m, row) {
     for (const key of ['elapsed','connected']) if (Number.isSafeInteger(m[key]) && m[key] >= 0) row[key] = m[key];
 }
 
+// Use the same boundaries for playback and the saved call. Never split a subtitle.
+export function speechParts(text) {
+    return String(text || '').split(/(?<=<\/i18n>)\s*(?=\S)|\n(?!\s*<i18n>)(?![^<]*<\/i18n>)/i)
+        .flatMap(line => /<i18n>/i.test(line) ? [line] : line.split(/(?<=[。！？])(?=[^。！？…」』”’\s])/u))
+        .filter(Boolean);
+}
+
 // Only progressively reveal speech after complete optional prefatory blocks.
 // Unclosed reasoning, examples, stage directions and partial tags stay private.
 export function streamingSpeech(raw) {
@@ -222,6 +230,7 @@ export function streamingSpeech(raw) {
         .replace(/(?:＜|&lt;)\s*\/?\s*(?:声(?:音)?)?\s*(?:&g?t?)?$/i, '')
         .replace(/&l?t?$/i, '');
     while (true) {
+        text = text.replace(/^(?:\{接听\}|<电话>\s*接听\s*<\/电话>)\s*/, '');
         const block = /^<(thinking|think|心理话|心里话|声音|analysis|reasoning)>[\s\S]*?<\/\1>\s*/i.exec(text);
         if (!block) break;
         text = text.slice(block[0].length);

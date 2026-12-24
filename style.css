@@ -8067,7 +8067,11 @@ body.pocket-phone-open dialog[open] {
     mask-image:linear-gradient(transparent,#000 10px); padding:12px 2% 6px;
 }
 .pp-call .pp-captions > section { min-height:100%; display:flex; flex-flow:column; justify-content:flex-end; padding-bottom:0; }
-.pp-call .pp-cue:last-child { animation:pp-call-enter .26s ease-out; }
+.pp-call .pp-captions .pp-cue.peer {
+    align-self:flex-start; max-width:94%; padding:7px 12px; border-radius:16px 16px 16px 5px;
+    background:rgb(255 255 255 / 12%);
+}
+.pp-call .pp-cue:is(.pp-live-cue,.own):last-child { animation:pp-call-enter .26s ease-out; }
 .pp-call[data-phase="done"] { animation:pp-call-exit .77s ease-in forwards; pointer-events:none; }
 @keyframes pp-call-exit { 0%,50% { opacity:1; } to { opacity:0; } }
 .pp-cue { text-align:left; white-space:pre-wrap; line-height:1.55; font-size:clamp(17px,5.1cqw,22px); overflow-wrap:anywhere; margin:0 0 14px; }

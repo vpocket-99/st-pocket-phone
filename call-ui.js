@@ -1,4 +1,4 @@
-import { callLine, outcomes, duration, preferences } from './calls.js';
+import { callLine, outcomes, duration, preferences, speechParts } from './calls.js';
 import { splitTranslation } from './conversation.js';
 
 const icon = name => '<i aria-hidden="true" class="fa-solid fa-' + name + '"></i>';
@@ -22,7 +22,7 @@ export function card(m, idx) {
 }
 function speechHtml(text) {
     // Preserve the pairing in streamed captions, old transcripts and imports.
-    const paragraphs = String(text || '').split(/(?<=<\/i18n>)\s*(?=\S)|\n(?!\s*<i18n>)(?![^<]*<\/i18n>)/i);
+    const paragraphs = speechParts(text);
     return paragraphs.map(part => {
         const {original, translation} = splitTranslation(part);
         return escape(original) + (translation ? '<div class="pp-call-translation" lang="zh-CN">'+escape(translation)+'</div>' : '');
@@ -30,6 +30,11 @@ function speechHtml(text) {
 }
 function caption(row) {
     const m = callLine(row);
+    const parts = m.role === 'char' ? speechParts(m.text) : [];
+    if (parts.length < 2) return singleCaption(m);
+    return parts.map((text,i) => singleCaption(i ? {role:'char',text} : {...m,text})).join('');
+}
+function singleCaption(m) {
     const own = m.role === 'user';
     const extra = [['思考',m.thinking,'brain'],['心理话',m.heart,'heart']].filter(([,v])=>v)
         .map(([title,v,glyph])=>'<details><summary>'+icon(glyph)+title+'</summary>'+escape(v)+'</details>').join('');
@@ -386,15 +391,26 @@ export function mount(root, { name, avatar, poster, ring, vibrate, compact, exit
     }
     function preview(text,replace) {
         const pinned = lines.scrollHeight-lines.scrollTop-lines.clientHeight < 65;
-        let cue = find('.pp-live-cue');
-        if (!cue) {
-            cue = document.createElement('div');
-            cue.className = 'pp-cue peer pp-live-cue';
-            const section = lines.querySelector('section');
-            if (replace) section.lastElementChild?.remove();
-            section.append(cue);
+        const section = lines.querySelector('section');
+        const cues = [...section.querySelectorAll('.pp-live-cue')];
+        if (!cues.length && replace) {
+            const count = speechParts(callLine(state.lines.at(-1)).text).length || 1;
+            for (let i=0; i<count; i++) section.lastElementChild?.remove();
         }
-        cue.innerHTML = speechHtml(text);
+        const parts = speechParts(text);
+        while (cues.length > parts.length) cues.pop().remove();
+        parts.forEach((part,i) => {
+            let cue = cues[i];
+            if (!cue) {
+                cue = document.createElement('div');
+                cue.className = 'pp-cue peer pp-live-cue';
+                section.append(cue);
+            }
+            if (cue.dataset.speech !== part) {
+                cue.dataset.speech = part;
+                cue.innerHTML = speechHtml(part);
+            }
+        });
         if (pinned) lines.scrollTop = lines.scrollHeight;
     }
     return { bind, update, preview, close };

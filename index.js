@@ -8613,7 +8613,11 @@ function replyApiError(error, status = 0) {
     } else if (http === 400) {
         reason = '请求参数被拒绝，请检查模型和预设';
     }
-    return new PhoneReplyError(prefix + reason);
+    const failure = new PhoneReplyError(prefix + reason);
+    failure.streamUnsupported = [400,422].includes(http)
+        && /\bstream(?:ing)?\b|流式/i.test(hint)
+        && /unsupported|not support|doesn't support|must be false|不支持|不允许/i.test(hint);
+    return failure;
 }
 
 async function replyHttpError(response) {
@@ -9331,13 +9335,21 @@ async function requestCallTurn(turn, signal, preview) {
     let raw = '';
     const delta = chunk => {
         raw += chunk;
-        if (preview && kind !== 'dial' && raw.includes('<通话>')) preview(Calls.streamingSpeech(raw));
+        if (preview && raw.includes('<通话>')) preview(Calls.streamingSpeech(raw));
     };
     const s = getSettings();
-    if (s.apiMode === 'custom') {
-        await generateViaCustomApiStream(messages, delta, () => {}, signal, data.parameters,
-            {url:s.apiUrl, key:s.apiKey, model:s.apiModel});
-    } else await sendStMessages(messages, delta, () => {}, signal, data.parameters);
+    const send = stream => {
+        const params = { ...data.parameters, stream_openai:stream };
+        return s.apiMode === 'custom'
+            ? generateViaCustomApiStream(messages, delta, () => {}, signal, params,
+                {url:s.apiUrl, key:s.apiKey, model:s.apiModel})
+            : sendStMessages(messages, delta, () => {}, signal, params);
+    };
+    try { await send(true); }
+    catch (error) {
+        if (raw || signal.aborted || !error.streamUnsupported) throw error;
+        await send(false);
+    }
     signal.throwIfAborted();
     const {clean, thinking} = extractThinkingFromText(stripPhotoMemories(raw));
     let heart;

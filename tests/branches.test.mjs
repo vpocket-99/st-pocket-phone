@@ -913,6 +913,23 @@ test('a new exchange uses the last visible SMS clock, with exact time for direct
     assert.doesNotMatch(await ask('几点啦'),/2026-12-22|22:53|22:48/);
 });
 
+test('call previews real SSE chunks and retries only explicit stream rejection',async t=>{
+    const ui=setup(t);
+    ui.createNewThread(Branches.scenes[0]);
+    const send=preview=>ui.requestCallTurn({kind:'dial',input:'来电',historyEnd:0},new AbortController().signal,preview);
+    const frames=['{接听}\n<通话>喂','？</通话>'].map(content=>
+        'data: '+JSON.stringify({choices:[{delta:{content}}]})+'\n\n');
+    ui.ctx.saveFile=()=>new Response(frames.join('')+'data: [DONE]\n\n',{headers:{'Content-Type':'text/event-stream'}});
+    const seen=[];
+    assert.equal((await send(text=>seen.push(text))).text,'喂？');
+    assert.deepEqual(seen,['喂','喂？']);
+    ui.ctx.saveFile=(_,body)=>body.stream
+        ? Response.json({error:{message:'streaming is not supported'}},{status:400})
+        : Response.json({choices:[{message:{content:'<通话>你好</通话>'}}]});
+    assert.equal((await send()).text,'你好');
+    assert.deepEqual(ui.requests.map(r=>r.stream),[true,true,false]);
+});
+
 test('call sound switch controls the actual prompt and consecutive replies without changing old rows',async t=>{
     const ui=setup(t);
     const rec=ui.createNewThread(Branches.scenes[0]);
@@ -953,6 +970,7 @@ for (const order of [100000,100001]) for (const transport of ['st','custom']) {
         const old=structuredClone(ui.cfg);
         const result=await ui.requestCallTurn({kind:'talk',input:'出门了',historyEnd:1},new AbortController().signal);
         assert.equal(result.text,'带伞了吗？');
+        assert.equal(ui.requests[0].stream,true);
         assert.equal(result.sound,'雨声');
         const prompt=ui.requests[0].messages.map(m=>m.content).join('\n');
         for (const word of ['只说一句口语','约好周五见','在南门等','修琴师','你到了吗','出门了','是否接通以本轮事件为准','[电话]']) assert.ok(prompt.includes(word),word);

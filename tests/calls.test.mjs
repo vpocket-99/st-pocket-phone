@@ -139,17 +139,68 @@ test('speech protocol, translations and sounds stay separate from call actions',
 const flush = () => new Promise(r=>setImmediate(r));
 function fixture(t,incoming=true) {
     t.mock.timers.enable({apis:['Date','setTimeout'],now:10000});
-    const f={rows:[],requests:[],ends:[],tick:n=>t.mock.timers.tick(n)};
+    const f={rows:[],requests:[],ends:[],previews:[],tick:n=>t.mock.timers.tick(n)};
     f.call=startCall({id:'call-one',incoming,rows:f.rows,
         request(turn,signal,preview) {
             const request = Promise.withResolvers();
             f.requests.push({...request,signal,turn,preview});
             return request.promise;
         },
-        ui:{bind:actions=>f.actions=actions,update:state=>f.state=state,close(){},preview(){}},
+        ui:{bind:actions=>f.actions=actions,update:state=>f.state=state,close(){},preview:text=>f.previews.push(text)},
         finish:status=>f.ends.push(status),save(){}});
     return f;
 }
+test('outgoing greeting streams after ringing, before completion, without private blocks',async t=>{
+    const f=fixture(t,false);
+    const raw='<thinking>示例<通话>秘密</通话></thinking>{接听}\n<通话>喂？';
+    assert.equal(Calls.streamingSpeech(raw),'喂？');
+    assert.equal(Calls.streamingSpeech('{拒接}<通话>别显示'),'');
+    f.requests[0].preview(Calls.streamingSpeech(raw));
+    assert.deepEqual(f.previews,[]);
+    f.tick(4000);
+    assert.equal(f.state.phase,'talk');
+    assert.deepEqual(f.previews,['喂？']);
+    f.requests[0].resolve({text:'喂？'});
+    await flush();
+    assert.equal(f.rows[1].text,'喂？');
+});
+test('a complete response still reveals words and pauses between sentences',async t=>{
+    const f=fixture(t);
+    f.actions.accept();
+    f.requests[0].resolve({text:'我还在听。你呢？',hang:true});
+    await flush();
+    assert.deepEqual(f.previews,['我还在']);
+    f.tick(100);
+    assert.equal(f.previews.at(-1),'我还在听。');
+    assert.ok(f.state.busy);
+    f.tick(3000);
+    assert.equal(f.previews.at(-1),'我还在听。\n你呢？');
+    assert.equal(f.state.phase,'ending');
+    assert.equal(f.rows[1].text,'我还在听。你呢？');
+    assert.equal(details(f.rows,f.rows[1]).match(/pp-cue peer/g).length,2);
+});
+test('barge-in during a gap drops queued lines and a queued hangup',async t=>{
+    const f=fixture(t);
+    f.actions.accept();
+    f.requests[0].preview('Hi<i18n>你好</i18n>\nBye');
+    f.requests[0].resolve({text:'Hi<i18n>你好</i18n>\nBye',hang:true});
+    await flush();
+    f.tick(500);
+    f.actions.speak('等等');
+    f.tick(10000);
+    assert.deepEqual(f.previews,['Hi<i18n>你好</i18n>']);
+    assert.deepEqual(f.rows.slice(1).map(m=>m.text),['Hi<i18n>你好</i18n>','等等']);
+    assert.equal(f.state.phase,'talk');
+});
+test('time spent waiting for the next streamed line counts toward the gap',t=>{
+    const f=fixture(t);
+    f.actions.accept();
+    f.requests[0].preview('嗯');
+    f.tick(5000);
+    f.requests[0].preview('嗯\n在听');
+    f.tick(1);
+    assert.equal(f.previews.at(-1),'嗯\n在听');
+});
 test('no generation for timeout or decline and no repeated accept',t=>{
     const f=fixture(t);
     f.tick(30000);
