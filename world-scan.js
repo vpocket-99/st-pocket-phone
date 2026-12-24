@@ -134,7 +134,7 @@ function parseDecorators(content) {
 const escapeRegex = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 export async function scanWorldInfo({
-    entries, chat, messageCount = chat.length, globalScanData, maxContext, settings, chat_metadata,
+    entries, prepared = false, chat, messageCount = chat.length, globalScanData, maxContext, settings, chat_metadata,
     filename, tags, getTokenCountAsync, getStringHash, substituteParams, onOverflow,
 }) {
     const {
@@ -143,7 +143,8 @@ export async function scanWorldInfo({
         world_info_max_recursion_steps, world_info_overflow_alert, world_info_recursive,
         world_info_min_activations, world_info_min_activations_depth_max,
     } = settings;
-    const sortedEntries = entries.map(entry => {
+    // Linked chats already have Tavern’s sorted entries with decorators and stable hashes.
+    const sortedEntries = prepared ? entries : entries.map(entry => {
         const [decorators, content] = parseDecorators(entry.content || '');
         const row = { ...entry, decorators, content };
         return { ...row, hash: getStringHash(JSON.stringify(row)) };

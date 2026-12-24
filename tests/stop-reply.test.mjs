@@ -1,3 +1,7 @@
+import * as Calls from '../calls.js';
+import { linkedMessages } from '../linked-prompt.js';
+import * as Groups from '../groups.js';
+import * as Presets from '../preset-sync.js';
 import * as Generation from '../generation.js';
 // Exercise the real composer, generation, SSE and cancellation code. Replace
 // the host DOM and model endpoints only. No account, chat files or network.
@@ -58,8 +62,11 @@ function setup(t, mode = 'st') {
         generateQuietPrompt: t.mock.fn(()=>new Promise(()=>{})),
         stopGeneration: t.mock.fn(),
     };
-    const deps = {
-        ...rules, ...stickers, Wallet, WalletUI, Generation, user_avatar:'', power_user:{}, getContext:()=>ctx, document:doc, window:doc, extension_settings:{}, saveSettingsDebounced(){},
+    const preset = { prompts:[{identifier:'sms_user_input',role:'user',content:'{{phoneInput}}'}],
+        prompt_order:[{character_id:100001,order:[{identifier:'sms_user_input',enabled:true}]}] };
+    const world = {};
+    const deps = { Presets, linkedMessages, Groups, TavernHost:{getCharacterCardFields:()=>({})},TavernWorldInfo:world,
+        Calls, ...rules, ...stickers, Wallet, WalletUI, Generation, user_avatar:'', power_user:{}, getContext:()=>ctx, document:doc, window:doc, extension_settings:{}, saveSettingsDebounced(){},
         requestAnimationFrame:fn=>fn(),
         event_types:{CHAT_COMPLETION_PROMPT_READY:'prompt',GENERATE_AFTER_DATA:'after'},
         eventSource:{on:(event,fn)=>hooks.set(event,fn),removeListener:event=>hooks.delete(event)},
@@ -93,12 +100,12 @@ function setup(t, mode = 'st') {
           thread:()=>activeThread, typing:()=>phoneTyping, busy:()=>!!activeReply};
     `);
     const api=load(...Object.values(deps));
-    Object.assign(api.settings,{apiMode:mode,apiKey:'test',apiUrl:'https://example.org',apiModel:'test'});
+    Object.assign(api.settings,{calls:{incoming:'off'},phonePresetName:"test",phonePresets:{test:{settings:preset}},apiMode:mode,apiKey:'test',apiUrl:'https://example.org',apiModel:'test'});
     const input=element('pocket-phone-input');
     const type=text=>{input.value=text;input.input({});};
     const visible = () => [...element('pocket-phone-messages').innerHTML.matchAll(/data-idx="(\d+)"|pp-typing"/g)]
         .map(match => match[1] == null ? 'typing' : Number(match[1]));
-    return { ...api, type, ctx, input, hooks, errors, notices, requests, visible, build:deps.createGenerationParameters,
+    return { ...api, preset, world, type, ctx, input, hooks, errors, notices, requests, visible, build:deps.createGenerationParameters,
         doc, autoToggle:element('pp-auto-enabled'),
         html:()=>element('pocket-phone-messages').innerHTML,
         button:element('pocket-phone-reply'), tick:ms=>t.mock.timers.tick(ms) };
@@ -116,7 +123,7 @@ test('the display window does not format hidden bubbles, trim the transcript or 
     assert.deepEqual(ui.visible(),Array.from({length:50},(_,i)=>i+53));
     assert.match(ui.html(),/加载前 50 条/);
     assert.equal(ui.thread().length,103);
-    assert.deepEqual(ui.smsPromptParts(103).tail,messages.slice(23));
+    assert.deepEqual(ui.smsPromptParts(103).tail,messages);
     messages.push({role:'user',text:'newest'});
     ui.renderMessages();
     assert.deepEqual(ui.visible(),Array.from({length:50},(_,i)=>i+54));
@@ -610,10 +617,10 @@ test('stop between bubbles cancels the gap and drops remaining audio and photos'
 
 test('stop during preset assembly removes hooks before any fetch or fallback',async t=>{
     const ui=setup(t);
-    ui.ctx.generate=()=>new Promise(()=>{});
+    ui.world.getSortedEntries=()=>new Promise(()=>{});
     ui.type('question');
     const done=ui.requestModelReply();
-    assert.equal(ui.hooks.size,2);
+    assert.equal(ui.hooks.size,0);
     ui.button.click();
     await done;
     assert.equal(ui.hooks.size,0);
@@ -625,20 +632,18 @@ test('stop during preset assembly removes hooks before any fetch or fallback',as
 
 test('native retry leaves a disabled wallet rule out of the request', async t => {
     const ui = setup(t);
-    const chat = [{role:'system', content:'<msg>短信</msg>'}, {role:'user', content:'问题'}];
-    const expected = structuredClone(chat);
-    ui.ctx.generateQuietPrompt = async () => {
-        ui.hooks.get('prompt')({chat, dryRun:false});
-        return '<msg>回复</msg>';
-    };
     ui.type('问题');
     const done = ui.requestModelReply();
     await flush();
     ui.requests[0].reject(new Error('simulate streaming failure'));
+    await flush();
+    assert.deepEqual(JSON.parse(ui.requests[1].body).messages,JSON.parse(ui.requests[0].body).messages);
+    assert.equal(JSON.parse(ui.requests[1].body).stream,false);
+    ui.requests[1].resolve(Response.json({choices:[{message:{content:'<msg>回复</msg>'}}]}));
     await done;
     assert.deepEqual(ui.errors, []);
     assert.equal(ui.thread().at(-1).text, '回复');
-    assert.deepEqual(chat, expected);
+    assert.equal(ui.ctx.generateQuietPrompt.mock.callCount(),0);
 });
 
 test('native fallback stops exactly once, without losing the previous reply during reroll',async t=>{
@@ -650,12 +655,17 @@ test('native fallback stops exactly once, without losing the previous reply duri
     await flush();
     ui.requests[0].reject(new Error('simulate streaming failure'));
     await flush();
-    assert.equal(ui.ctx.generateQuietPrompt.mock.callCount(),1);
+    assert.deepEqual(JSON.parse(ui.requests[1].body).messages,JSON.parse(ui.requests[0].body).messages);
+    assert.equal(JSON.parse(ui.requests[1].body).stream,false);
+    ui.requests[1].signal.addEventListener("abort",()=>ui.requests[1].reject(ui.requests[1].signal.reason));
+    assert.equal(ui.ctx.generateQuietPrompt.mock.callCount(),0);
+    assert.equal(ui.requests.length,2);
     assert.deepEqual(ui.visible(),[0,'typing']);
     ui.button.click();
     assert.deepEqual(ui.visible(),[0,1]);
     await done;
-    assert.equal(ui.ctx.stopGeneration.mock.callCount(),1);
+    assert.equal(ui.ctx.stopGeneration.mock.callCount(),0);
+    assert.ok(ui.requests[1].signal.aborted);
     assert.deepEqual(ui.thread(),before);
     assert.deepEqual(ui.errors,[]);
 });
@@ -683,7 +693,7 @@ test('switching conversations ends the old turn without clearing the new one',as
 
 test('custom chat sends the live preset reply limit on each request, including rerolls', async t=>{
     const ui=setup(t,'custom');
-    Object.assign(ui.ctx.chatCompletionSettings,{openai_max_context:2000000,openai_max_tokens:12000});
+    Object.assign(ui.preset,{openai_max_context:2000000,openai_max_tokens:12000});
     ui.type('hello');
     const first=ui.requestModelReply();
     await flush();
@@ -693,7 +703,7 @@ test('custom chat sends the live preset reply limit on each request, including r
 
     const cases=[['16384',16384],[512,512],[undefined],[0],[-1],[1.5],['invalid']];
     for (const [value,expected] of cases) {
-        ui.ctx.chatCompletionSettings.openai_max_tokens=value;
+        ui.preset.openai_max_tokens=value;
         const done=ui.rerollBubbleAt(1);
         await flush();
         const req=ui.requests.at(-1);
@@ -710,7 +720,7 @@ test('custom chat through the local Tavern proxy uses the edited limit when retr
     const ui=setup(t,'custom');
     ui.doc.location=new URL('http://127.0.0.1:8000');
     ui.ctx.getRequestHeaders=()=>({});
-    ui.ctx.chatCompletionSettings.openai_max_tokens=256;
+    ui.preset.openai_max_tokens=256;
     ui.type('hello');
     const first=ui.requestModelReply();
     await flush();
@@ -720,7 +730,7 @@ test('custom chat through the local Tavern proxy uses the edited limit when retr
     await first;
     assert.match(ui.thread().at(-1).text,/已达到输出上限/);
     assert.equal(ui.requests.length,1);
-    ui.ctx.chatCompletionSettings.openai_max_tokens=8192;
+    ui.preset.openai_max_tokens=8192;
     const retry=ui.requestModelReply();
     await flush();
     assert.equal(JSON.parse(ui.requests[1].body).max_tokens,8192);
@@ -816,7 +826,7 @@ for (const [name, mode, reply, reason] of [
 
 test('reroll tells the user when assembly failed before any request',async t=>{
     const ui=setup(t);
-    ui.ctx.generate=async()=>{};
+    ui.preset.prompt_order[0].order=[];
     ui.thread().push({role:'user',text:'q'},{role:'char',text:'original'});
     await ui.rerollBubbleAt(1);
     assert.equal(ui.requests.length,0);
@@ -1182,7 +1192,7 @@ for (const mode of ['st', 'custom']) {
 
     test(mode + ' photos share one completion, map summaries to photos, and reroll with text only', async t => {
         const ui = setup(t, mode);
-        ui.ctx.chatCompletionSettings.inline_image_quality='low';
+        ui.preset.inline_image_quality='low';
         ui.settings.autoReplyEnabled = false;
         ui.queuePhoto(photoPath(1));
         ui.type('哪个好？');
@@ -1302,10 +1312,8 @@ for (const mode of ['st', 'custom']) {
     test(mode + ' uses only the edited recall instructions and freezes each recall at its own percentage', async t => {
         const ui = setup(t, mode);
         const override = ui.settings.characterOverrides['char:A'] = { recallSeenPercent: 0 };
-        ui.ctx.generate = async () => ui.hooks.get('prompt')({chat:[
-            {role:'user', content:'自定义规则 <撤回>原话</撤回>'},
-            {role:'user', content:ui.turnInput()},
-        ]});
+        ui.preset.prompts.push({identifier:'pp_phone_recall',role:'user',content:'自定义规则 <撤回>原话</撤回>'});
+        ui.preset.prompt_order[0].order.unshift({identifier:'pp_phone_recall',enabled:true});
         for (const [idx, text] of ['不许看到', '可以看到'].entries()) {
             override.recallSeenPercent = idx * 100;
             ui.type(text);
@@ -1406,11 +1414,8 @@ for (const mode of ['st', 'custom']) {
         const row = preset.prompt_order[1].order.find(p => p.identifier === id);
         const original = entry.content;
         const own = '测试规则 <转账>1</转账>';
-        ui.ctx.generate = async () => ui.hooks.get('prompt')({chat:[
-            {role:'system', content:'<msg>短信</msg>'},
-            ...(row.enabled ? [{role:entry.role,content:entry.content}] : []),
-            {role:'user',content:ui.turnInput()},
-        ]});
+        ui.preset.prompts.push(entry);
+        ui.preset.prompt_order[0].order.unshift(row);
         for (const [index, expected] of [original, own, null, own].entries()) {
             if (index === 1) entry.content = own;
             row.enabled = expected !== null;
@@ -1516,7 +1521,7 @@ test('a failed generation keeps the payment update through reload and retry', as
 
 test('custom chat follows live generation settings and never sends unrelated preset data',async t=>{
     const ui=setup(t,'custom');
-    const cfg=ui.ctx.chatCompletionSettings;
+    const cfg=ui.preset;
     Object.assign(cfg,{
         temp_openai:0,temperature:1.6,top_p_openai:0.91,top_k_openai:0,top_a_openai:0.1,min_p_openai:0.04,
         freq_pen_openai:-0.2,pres_pen_openai:0,repetition_penalty_openai:1.16,openai_max_tokens:8234,
@@ -1555,7 +1560,7 @@ test('custom chat follows live generation settings and never sends unrelated pre
 for(const mode of ['chat','custom'])test('compression inherits each preset and stores only sparse overrides, '+mode,async t=>{
     const ui=setup(t,'custom');
     Object.assign(ui.settings,{memoryApiMode:mode,memoryApiUrl:'https://memory.example/v1',memoryApiKey:'own',memoryApiModel:'other'});
-    const cfg=ui.ctx.chatCompletionSettings;
+    const cfg=ui.preset;
     const ask=async()=>{
         const pending=ui.generateViaMemoryModel('summarize only');
         await flush();
@@ -1588,7 +1593,7 @@ test('a separate memory endpoint cannot inherit chat credentials from another UR
 test('native compression applies only edited generation fields and leaves Tavern settings intact',async t=>{
     const ui=setup(t);
     const live={temp_openai:1.2,top_p_openai:0.7,reasoning_effort:'low',stream_openai:true,openai_max_tokens:1222,n:1};
-    Object.assign(ui.ctx.chatCompletionSettings,live);
+    Object.assign(ui.preset,live);
     ui.settings.memoryGeneration={temperature:0,reasoning_effort:'high',stream:false,max_tokens:7234,n:2};
     const pending=ui.generateViaMemoryModel('summary');
     await flush();
@@ -1598,7 +1603,7 @@ test('native compression applies only edited generation fields and leaves Tavern
     assert.equal(JSON.parse(ui.requests[0].body).stream,false);
     ui.requests[0].resolve(Response.json({choices:[{message:{content:'ok'}}]}));
     assert.equal(await pending,'ok');
-    assert.deepEqual(ui.ctx.chatCompletionSettings,live);
+    assert.deepEqual(ui.ctx.chatCompletionSettings,{});
 });
 
 test('custom chat passes resolved generation controls, preserving explicit non-v1 routes',async t=>{
@@ -1622,7 +1627,7 @@ test('local proxy keeps all sampling fields and OpenRouter effort independent of
     ui.doc.location=new URL('http://127.0.0.1:8000');
     ui.ctx.getRequestHeaders=()=>({});
     ui.settings.apiUrl='https://test.invalid/openrouter/api/v1';
-    Object.assign(ui.ctx.chatCompletionSettings,{temp_openai:0.37,show_thoughts:false,reasoning_effort:'high',
+    Object.assign(ui.preset,{temp_openai:0.37,show_thoughts:false,reasoning_effort:'high',
         top_a_openai:0.4,top_k_openai:27,min_p_openai:0.02,stream_openai:false,enable_web_search:true});
     const done=ui.generateViaMemoryModel('summary');
     await flush();
@@ -1733,16 +1738,14 @@ test('native fallback reuses the original clock without duplicates even across m
     const ui=setup(t);
     ui.settings.realTimeAwareness=true;
     t.mock.timers.setTime(new Date(2025,11,31,23,59,58).getTime());
-    const chat=[{role:'user',content:'晚安'}];
-    ui.ctx.generateQuietPrompt=async()=>{
-        for(let i=0;i<2;i++) ui.hooks.get('prompt')({chat,dryRun:false});
-        return '<msg>晚安</msg>';
-    };
     ui.type('晚安');
     const done=ui.requestModelReply();
     await flush();
     ui.tick(3000);
     ui.requests[0].reject(new Error('stream failure'));
+    await flush();
+    const chat=JSON.parse(ui.requests[1].body).messages;
+    ui.requests[1].resolve(Response.json({choices:[{message:{content:'<msg>晚安</msg>'}}]}));
     await done;
     assert.deepEqual(chat,JSON.parse(ui.requests[0].body).messages);
     assert.deepEqual(chat,[{role:'user',content:'[2025-12-31 周三 23:59] 晚安'}]);

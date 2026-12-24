@@ -1,3 +1,4 @@
+import * as Presets from '../preset-sync.js';
 import * as Generation from '../generation.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -91,7 +92,7 @@ function backupUI(store, account, initial = {}, confirm = true) {
     const errors = [];
     const input = { value: '' };
     const doc = { addEventListener() {}, getElementById: () => input };
-    const env = {
+    const env = { Presets,
         ...stickers, Wallet, createIdleReply, Generation, getCurrentUserHandle: () => account, createVoiceKeyStore: () => store,
         extension_settings: { 'st-pocket-phone': initial }, saveSettingsDebounced() {},
         window: { ...doc, confirm: () => confirm }, document: doc,

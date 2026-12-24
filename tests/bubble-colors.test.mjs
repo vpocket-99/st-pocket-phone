@@ -127,7 +127,7 @@ function backgrounds(items) {
         style: {setProperty:(k,v)=>vars.set(k,v), removeProperty:k=>vars.delete(k)},
     };
     const start = source.indexOf('function getBackgroundLibrary(');
-    const end = source.indexOf('const ST_PRESET_NODE_IDS',start);
+    const end = source.indexOf('function openPresetGuide',start);
     const apply = new Function('getSettings','document',source.slice(start,end)+';return applyChatBackground;')(
         ()=>settings, {getElementById:()=>box});
     return {settings,vars,flags,apply};

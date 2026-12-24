@@ -1,194 +1,130 @@
-// SillyTavern edits chatCompletionSettings, but exports and reloads the named
-// preset. Mirror explicit edits only. Generations also modify live prompt_order.
-export function bindPhonePresetEdits({
-    doc, getManager, getLive, accept, events, types, jquery, onError, onChange,
-    getFullPreset, onUpdated, onRemove, onWrongPreset, allowToggle, saveSwitch,
-}) {
-    const pending = new Map();
-    const failed = new Set();
-    let switching = 0;
-    let deletion;
-    let editor;
+// The host is a read-only migration source, never the working copy.
+import * as Generation from './generation.js';
+import { hasPhoneSlots } from './preset-rules.js';
 
-    function current() {
-        if (switching) return;
-        const manager = getManager();
-        const name = manager?.getSelectedPresetName?.();
-        if (!name || !accept(name)) return;
-        const live = getLive();
-        if (live?.preset_settings_openai !== name || !Array.isArray(live.prompts)) return;
-        const saved = manager.getCompletionPresetByName?.(name);
-        if (!Array.isArray(saved?.prompts)) return;
-        return { manager, name, saved, live };
+export function validPreset(p) {
+    return Array.isArray(p?.prompts) && p.prompts.length > 0 && p.prompts.every(e =>
+        typeof e?.identifier === 'string' && (e.content == null || typeof e.content === 'string'))
+        && Array.isArray(p.prompt_order) && p.prompt_order.length > 0 && p.prompt_order.every(g =>
+            Array.isArray(g?.order) && g.order.every(e => typeof e?.identifier === 'string'));
+}
+
+export function names(s, includeArchived = false) {
+    return Object.keys(s.phonePresets || {}).filter(name => {
+        const record = s.phonePresets[name];
+        return (includeArchived || !record?.archived) && validPreset(record?.settings);
+    });
+}
+
+export function uniqueName(store, base) {
+    const used = new Set(Object.keys(store).map(n => n.normalize().toLowerCase()));
+    let name = base;
+    for (let i = 2; used.has(name.normalize().toLowerCase()) || name in Object.prototype; i++) name = base + ' ' + i;
+    return name;
+}
+
+export function selectedOrder(record) {
+    const orders = record.settings.prompt_order;
+    return orders.find(g => String(g.character_id) === String(record.orderId ?? 100001)) || orders[0];
+}
+
+// Do not carry URLs, headers, model bindings or proxy secrets into the library.
+// Preserve custom prompt properties, two independent orders and extension data.
+export function portable(preset) {
+    const out = structuredClone(preset);
+    for (const key of Object.keys(out)) {
+        if (key === 'openrouter_middleout' && ['auto','on','off'].includes(out[key])) continue;
+        if (/^(?:chat_completion_source|custom_.*|reverse_proxy|proxy_password|openrouter_.*|vertexai_.*|azure_.*|.*_model|.*_models|.*_endpoint|.*_api_key|api_?key|show_external_models|bypass_status_check|bind_preset_to_connection|preset_settings_openai)$/i.test(key)) delete out[key];
     }
+    return out;
+}
 
-    // Publish synchronously for an immediate native export or preset switch.
-    // Each subsequent request starts after the previous write has finished.
-    function write({ manager, name, saved }, full = false) {
-        const prior = pending.get(name);
-        const next = (prior || Promise.resolve()).then(async () => {
-            try {
-                if (pending.get(name) !== next || manager.getCompletionPresetByName(name) !== saved) return;
-                await manager.savePreset(name, structuredClone(saved), { skipUpdate: true });
-                failed.delete(name);
-                if (full) onUpdated?.(name);
-            } catch {
-                failed.add(name);
-                if (pending.get(name) === next) onError(name);
-            } finally {
-                if (pending.get(name) === next) pending.delete(name);
+export function add(s, name, settings, orderId) {
+    name = uniqueName(s.phonePresets, name);
+    s.phonePresets[name] = { name, savedAt: Date.now(), settings: portable(settings), orderId };
+    s.phonePresetName = name;
+    return name;
+}
+
+export function migrate(s, manager, bundle, defaultName, live) {
+    if (s.independentPresets) return false;
+    const list = manager?.getPresetList?.();
+    if (!list?.preset_names || !Object.keys(list.preset_names).length) return false;
+    const chosen = s.phonePresetName;
+    const store = structuredClone(s.phonePresets || {});
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    for (const [name, record] of Object.entries(store)) {
+        if (!validPreset(record?.settings)) continue;
+        record.settings = portable(record.settings);
+        // Old versions could cache ordinary main-chat presets. Retain them
+        // in backups without offering unusable entries in the phone picker.
+        if (name !== chosen && !name.startsWith('📱') && !hasPhoneSlots(record.settings)) record.archived = true;
+    }
+    const available = Array.isArray(list.preset_names) ? list.preset_names : Object.keys(list.preset_names);
+    for (const name of available) {
+        if (typeof name !== 'string' || name in Object.prototype) continue;
+        if (!name.startsWith('📱') && name !== '口袋小手机预设-v1' && name !== chosen && !Object.hasOwn(store, name)) continue;
+        const original = manager.getCompletionPresetByName(name);
+        if (!validPreset(original) || (!name.startsWith('📱') && name !== chosen && !hasPhoneSlots(original))) continue;
+        const settings = portable(original);
+        if (Object.hasOwn(store, name) && !same(store[name].settings, settings)) {
+            const old = uniqueName(store, name + '（旧缓存）');
+            store[old] = { ...store[name], name: old };
+        }
+        store[name] = { name, savedAt: Date.now(), settings };
+        if (name === chosen && validPreset(live)) {
+            // Save unsaved edits separately. Ignore projected switches when
+            // deciding whether a second copy is needed.
+            const copy = portable(live);
+            const sequence = p => p.prompt_order.map(g => g.order.map(row => row.identifier));
+            const changed = Object.keys(copy).some(k => k !== 'prompt_order' && copy[k] !== undefined && !same(copy[k],settings[k]));
+            if (changed || !same(sequence(copy),sequence(settings))) {
+                const extra = uniqueName(store, name + '（运行时）');
+                store[extra] = { name: extra, savedAt: Date.now(), settings: copy };
             }
-        });
-        pending.set(name, next);
-        onChange?.(name, saved);
+        }
     }
-
-    function edit(ctx, id) {
-        const entry = ctx.live.prompts.find(p => p.identifier === id);
-        if (!entry) return;
-        const list = ctx.saved.prompts;
-        const index = list.findIndex(p => p.identifier === id);
-        if (!failed.has(ctx.name) && JSON.stringify(list[index]) === JSON.stringify(entry)) return;
-        list[index < 0 ? list.length : index] = structuredClone(entry);
-        write(ctx);
+    if (!validPreset(store[chosen]?.settings) && !validPreset(store[defaultName]?.settings)) {
+        if (!validPreset(bundle)) return false;
+        store[defaultName] = { name: defaultName, savedAt: Date.now(), settings: portable(bundle) };
     }
+    s.phonePresets = store;
+    s.phonePresetName = validPreset(store[chosen]?.settings) ? chosen : defaultName;
+    s.independentPresets = true;
+    delete s.phoneSessionBorrowed;
+    delete s.outsidePresetName;
+    return true;
+}
 
-    // Footer deletion is asynchronous. Wait for the host to actually remove
-    // this exact definition. Detaching it from one order is a separate action.
-    function checkDeletion() {
-        if (!deletion) return;
-        const { ctx, id, prompts } = deletion;
-        if (prompts !== ctx.live.prompts || ctx.manager.getCompletionPresetByName(ctx.name) !== ctx.saved) {
-            deletion = null;
-            return;
+export function restore(s, data) {
+    const store = s.phonePresets;
+    const incoming = names(data, true);
+    const reserved = { ...store, ...data.phonePresets };
+    for (const name of incoming) {
+        if (name in Object.prototype) continue;
+        const record = data.phonePresets[name];
+        const old = store[name];
+        const settings = portable(record.settings);
+        if (old && (JSON.stringify(old.settings) !== JSON.stringify(settings) || old.orderId !== record.orderId)) {
+            const copy = uniqueName(reserved, name + '（导入前）');
+            reserved[copy] = store[copy] = { ...old, name:copy };
         }
-        if (prompts.some(p => p.identifier === id)) return;
-        deletion = null;
-        ctx.saved.prompts = ctx.saved.prompts.filter(p => p.identifier !== id);
-        for (const settings of [ctx.live, ctx.saved]) {
-            for (const group of settings.prompt_order || []) {
-                group.order = group.order.filter(p => p?.identifier !== id);
-            }
-            onRemove?.(settings, id);
-        }
-        write(ctx);
+        store[name] = { ...record, name, settings };
+        if (name !== data.phonePresetName && !name.startsWith('📱') && !hasPhoneSlots(settings)) store[name].archived = true;
     }
+    const choices = names(s);
+    if (choices.includes(data.phonePresetName)) s.phonePresetName = data.phonePresetName;
+    else if (!choices.includes(s.phonePresetName) && choices.length) s.phonePresetName = choices[0];
+    if (choices.length) s.independentPresets = true;
+}
 
-    function applyOrder(ctx, before, action, id) {
-        const { live, saved } = ctx;
-        let changed = false;
-        for (const group of live.prompt_order || []) {
-            const old = before.find(g => g.character_id === group.character_id)?.order;
-            if (!old || JSON.stringify(old) === JSON.stringify(group.order)) continue;
-            const target = saved.prompt_order?.find(g => g.character_id === group.character_id);
-            if (!target) continue;
-            const byId = new Map(target.order.map(row => [row.identifier, row]));
-            const row = group.order.find(p => p?.identifier === id);
-            if (action === 'toggle' && row && byId.has(id)) {
-                const target = byId.get(id);
-                if (!saveSwitch?.(row, target)) target.enabled = row.enabled;
-            } else if (action === 'detach' && !row) {
-                target.order = target.order.filter(p => p.identifier !== id);
-            } else if (action === 'append' && row && !byId.has(id)) {
-                const entry = live.prompts.find(p => p.identifier === id);
-                if (!entry) continue;
-                if (!saved.prompts.some(p => p.identifier === id)) saved.prompts.push(structuredClone(entry));
-                target.order.splice(group.order.indexOf(row), 0, structuredClone(row));
-            } else if (action === 'sort') {
-                // Reorder existing rows without freezing automatic voice or language switches.
-                const rows = group.order.map(p => byId.get(p?.identifier)).filter(Boolean);
-                const moved = new Set(rows);
-                let index = 0;
-                target.order = target.order.map(p => moved.has(p) ? rows[index++] : p);
-            } else continue;
-            changed = true;
-        }
-        if (changed) write(ctx);
+// Translate only generation fields into the host transport's live key names.
+// The transport receives the current connection, never the main chat's prompts.
+export function parameters(preset, connection = {}) {
+    const out = Generation.withOverrides(connection, preset);
+    for (const key of ['openai_max_context', 'max_context_unlocked', 'openrouter_middleout', 'inline_image_quality', 'function_calling', 'bias_preset_selected',
+        'use_sysprompt', 'assistant_prefill', 'tool_reasoning_mode', 'tool_call_recurse_limit', 'media_inlining']) {
+        if (Object.hasOwn(preset, key)) out[key] = preset[key];
     }
-
-    const captures = new WeakMap();
-    doc.addEventListener('click', event => {
-        checkDeletion();
-        // Confirming the host's asynchronous delete dialog can precede its
-        // debounced settings event by several seconds.
-        if (deletion) setTimeout(checkDeletion, 0);
-        if (event.target.closest?.('.prompt-manager-edit-action, .completion_prompt_manager_footer .fa-plus-square')) {
-            editor = current()?.saved;
-            return;
-        }
-        const button = event.target.closest?.('#completion_prompt_manager_popup_entry_form_save, ' +
-            '.prompt-manager-toggle-action, .prompt-manager-detach-action, ' +
-            '.completion_prompt_manager_footer .fa-chain, .completion_prompt_manager_footer .caution, #update_oai_preset');
-        if (!button) return;
-        const ctx = current();
-        if (button.id === 'completion_prompt_manager_popup_entry_form_save' && editor && ctx?.saved !== editor) {
-            event.preventDefault();
-            event.stopImmediatePropagation();
-            onWrongPreset?.();
-            return;
-        }
-        if (!ctx) return;
-        if (button.id === 'update_oai_preset') {
-            // Use Tavern's serializer only for an explicit whole-preset update.
-            // Queue it with per-entry saves so a slower POST cannot roll them back.
-            if (!getFullPreset) return;
-            const preset = getFullPreset(ctx.live);
-            event.preventDefault();
-            event.stopImmediatePropagation();
-            Object.assign(ctx.saved, preset);
-            write(ctx, true);
-            return;
-        }
-        if (button.id === 'completion_prompt_manager_popup_entry_form_save') {
-            const id = button.dataset.pmPrompt;
-            editor = null;
-            captures.set(event, () => edit(ctx, id));
-            return;
-        }
-        const id = button.closest('[data-pm-identifier]')?.dataset.pmIdentifier
-            || doc.getElementById('completion_prompt_manager_footer_append_prompt')?.value;
-        if (!id) return;
-        if (button.matches('.completion_prompt_manager_footer .caution')) {
-            if (ctx.live.prompts.some(p => p.identifier === id)) deletion = { ctx, id, prompts: ctx.live.prompts };
-            return;
-        }
-        const action = button.matches('.prompt-manager-toggle-action') ? 'toggle'
-            : button.matches('.prompt-manager-detach-action') ? 'detach' : 'append';
-        if (action === 'toggle' && allowToggle?.(id) === false) {
-            event.preventDefault();
-            event.stopImmediatePropagation();
-            return;
-        }
-        const before = structuredClone(ctx.live.prompt_order || []);
-        captures.set(event, () => applyOrder(ctx, before, action, id));
-    }, true);
-    doc.addEventListener('click', event => captures.get(event)?.());
-    doc.addEventListener('focusout', event => {
-        const id = /^(main|nsfw|jailbreak)_prompt_quick_edit_textarea$/.exec(event.target.id)?.[1];
-        if (!id) return;
-        const ctx = current();
-        if (ctx) edit(ctx, id);
-    });
-    jquery?.(doc).on('sortupdate.pocketPhone', '#completion_prompt_manager_list', () => {
-        const ctx = current();
-        if (!ctx) return;
-        const before = structuredClone(ctx.live.prompt_order || []);
-        queueMicrotask(() => {
-            if (current()?.saved === ctx.saved) applyOrder(ctx, before, 'sort');
-        });
-    });
-    events.on(types.SETTINGS_UPDATED, checkDeletion);
-    events.on(types.OAI_PRESET_CHANGED_BEFORE, () => {
-        checkDeletion();
-        deletion = null;
-        switching++;
-    });
-    events.on(types.OAI_PRESET_CHANGED_AFTER, () => { switching = Math.max(0, switching - 1); });
-    doc.defaultView?.addEventListener('beforeunload', event => {
-        if (pending.size || failed.size) {
-            event.preventDefault();
-            event.returnValue = true;
-        }
-    });
-    return { pending, checkDeletion };
+    return out;
 }

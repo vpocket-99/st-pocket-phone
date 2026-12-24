@@ -6,7 +6,7 @@ import { extension_settings, getContext } from '../../../extensions.js';
 import * as TavernWorldInfo from '../../../world-info.js';
 import * as TavernHost from '../../../../script.js';
 import { saveSettingsDebounced, saveSettings, eventSource, event_types } from '../../../../script.js';
-import { promptManager, getChatCompletionPreset, createGenerationParameters, getChatCompletionModel, getStreamingReply, model_list as stModelList, proxies as stProxies } from '../../../openai.js';
+import { getChatCompletionPreset, createGenerationParameters, getChatCompletionModel, getStreamingReply, model_list as stModelList, proxies as stProxies } from '../../../openai.js';
 import { power_user } from '../../../power-user.js';
 import { getCurrentUserHandle } from '../../../user.js';
 import { getStringHash } from '../../../utils.js';
@@ -14,7 +14,7 @@ import { setUserAvatar, user_avatar, getUserAvatar } from '../../../personas.js'
 
 import {
     createIdleReply, isReply, phoneStamp, smsClock, asksForTime, cleanTextReply, messageContent, recallSeenPercent, recallUserMessage, plainSpeech, spokenLanguage, speechSegments, splitTranslation,
-    createTagStreamParser, mergeThinkingParts, randomBubbleGapMs, photoDescription, stripPhotoMemories,
+    createTagStreamParser, extractThinkingFromText, mergeThinkingParts, randomBubbleGapMs, photoDescription, stripPhotoMemories,
 } from './conversation.js';
 import {
     disabledStickerPacks, enabledStickerPacks, mergeStickerPacks, parseStickerImport, removeStickerPack, restoreStickerPacks,
@@ -26,32 +26,28 @@ import { createVoiceCache } from './voice-cache.js';
 import { createVoiceKeyStore } from './voice-keys.js';
 import { bindThemePage, bindBubbleDrag, bubbleTextColor, chatDrawer, floatingBubble, lineIcon, penIcon, phoneNavigation, showHomeClock } from './phone-ui.js';
 
+import * as Calls from './calls.js';
+import * as CallUI from './call-ui.js';
+import { startCall } from './call-session.js';
 import * as Groups from './groups.js';
 import * as Branches from './branches.js';
 import * as Generation from './generation.js';
 import * as Wallet from './wallet.js';
 import * as WalletUI from './wallet-ui.js';
 
-import { bindPhonePresetEdits } from './preset-sync.js';
+import * as Presets from './preset-sync.js';
+import { renderPresetEditor } from './preset-editor.js';
+import { linkedMessages } from './linked-prompt.js';
 
 const MODULE_NAME = 'st-pocket-phone';
 const EXTENSION_FOLDER = `scripts/extensions/third-party/${MODULE_NAME}`;
 /** 升级 UI 结构时递增，确保旧 DOM 被重建 */
-const PP_UI_VERSION = '106';
+const PP_UI_VERSION = '112';
 const PP_EXPORT_VERSION = 2;
 /** 导入/压缩触发阈值默认值（可在总结记忆页改） */
 const DEFAULT_MEMORY_TOKEN_LIMIT = 10000;
-/**
- * 小手机预设池名前缀：从主库拉「A」时生成独立副本「📱 A」，
- * 编辑副本不影响外面同名预设 A。
- */
-const PP_PHONE_PRESET_PREFIX = '📱 ';
-
-const LEGACY_PHONE_PRESET_NAME = '口袋小手机预设-v1';
-const PREVIOUS_BUNDLED_PRESET = PP_PHONE_PRESET_PREFIX + '口袋小手机预设-v1.1';
 const PHONE_PRESET_NAME = '口袋小手机预设-v1.2';
-const BUNDLED_PRESET_NAME = PP_PHONE_PRESET_PREFIX + PHONE_PRESET_NAME;
-const DEFAULT_HISTORY_COUNT = 50;
+const BUNDLED_PRESET_NAME = '📱 ' + PHONE_PRESET_NAME;
 const TRANSLATION_ENTRY = 'pp_phone_multilang';
 const STICKER_ENTRY = 'pp_phone_stickers';
 const RECALL_ENTRY = 'pp_phone_recall';
@@ -116,16 +112,8 @@ const defaultSettings = Object.freeze({
     apiKey: '',
     apiModel: '',
     apiHint: '',
-    /** 小手机当前选用的预设名（优先为「📱 xxx」池内副本），只记在扩展设置里 */
     phonePresetName: '',
-    /**
-     * 进入小手机前主聊天正在用的预设名（A）。
-     * 用于刷新/崩溃后把酒馆全局选中项掰回主聊天，避免和手机池串台。
-     */
-    outsidePresetName: '',
-    /** true=曾经借用全局预设切到手机池，但还没干净还原 A（刷新中断等） */
-    phoneSessionBorrowed: false,
-    /** 小手机自有预设库存备份：name → 完整预设 JSON（扩展设置；主库另有 📱 副本文件） */
+    independentPresets: false,
     phonePresets: {},
     /** 未指定的一侧跟随当前主题和配色。 */
     bubbleColors: { version: 3, themes: {} },
@@ -157,7 +145,7 @@ const defaultSettings = Object.freeze({
     userStickerSettings: {},
     /** 当前启用的背景 id；空=默认 */
     activeBackgroundId: '',
-    smsHistoryCount: DEFAULT_HISTORY_COUNT,
+    smsHistoryCount: 'all',
     /** 留空时使用当前预设附带的短信压缩模板。 */
     memorySummaryPrompt: '',
     /** 超过该 token 才压缩；导入主对话时同阈值 */
@@ -226,6 +214,13 @@ const PHONE_LANGUAGE_OPTIONS = Object.freeze([
  *   ts: number,
  *   pending?: boolean,
  *   replyGroupId?: string,
+ *   callId?: string,
+ *   callStart?: boolean,
+ *   incoming?: boolean,
+ *   status?: string,
+ *   sound?: string,
+ *   connected?: number,
+ *   elapsed?: number,
  *   i18nCollapsed?: boolean,
  *   formatBroken?: boolean,
  *   errorKind?: 'network' | 'parse' | 'format' | 'other',
@@ -243,6 +238,7 @@ const SMS_PAGE_SIZE = 50;
 let visibleSmsCount = SMS_PAGE_SIZE;
 /** Only this turn may update the conversation or release the composer. */
 let activeReply = null;
+let liveCall = null, closeCallReader;
 let boundCharacterKey = '';
 /** 当前短信线程绑定的主聊天 chat_id（与酒馆 getCurrentChatId 对齐） */
 let boundChatId = '';
@@ -285,13 +281,6 @@ function getActiveUserInfo() {
     };
 }
 
-/** 打开小手机时暂存的外面聊天预设 A */
-/** @type {{ name: string, value: any } | null} */
-let outsidePresetSnapshot = null;
-/** 打开小手机时暂存的外面 API 连接（防止切 B 预设时 bind_preset_to_connection 改掉） */
-/** @type {Record<string, any> | null} */
-let outsideConnectionSnapshot = null;
-/** 小手机会话中（应使用 B 预设） */
 let phoneSessionActive = false;
 // Per open, per thread. Visiting settings or changing characters must not reset the batch.
 let phoneVisits = new WeakMap();
@@ -299,10 +288,6 @@ let phoneVisits = new WeakMap();
 function beginPhoneVisit(messages) {
     if (!phoneVisits.has(messages)) phoneVisits.set(messages, { prior: new WeakSet(messages), prepared: null });
 }
-/** 程序切预设时忽略 change，避免把 A 误记成 B */
-let ignoringPresetChange = false;
-
-/** 与 API 连接相关的 oai_settings 字段（切预设时不得改外面的连接） */
 const CONNECTION_SETTING_KEYS = Object.freeze([
     'chat_completion_source',
     'custom_url', 'custom_model', 'custom_include_body', 'custom_exclude_body',
@@ -318,7 +303,7 @@ const CONNECTION_SETTING_KEYS = Object.freeze([
     'moonshot_model', 'fireworks_model', 'cometapi_model', 'google_model',
     'vertexai_model', 'zai_model', 'zai_endpoint',
     'vertexai_auth_mode', 'vertexai_region', 'vertexai_express_project_id',
-    'show_external_models', 'azure_openai_model',
+    'show_external_models', 'azure_openai_model', 'azure_api_version', 'azure_base_url', 'azure_deployment_name', 'bias_presets',
 ]);
 
 function getSettings() {
@@ -397,47 +382,14 @@ async function installPhonePreset() {
         bundledPhonePreset = preset;
     }
     const s = getSettings();
-    if (s.phonePresetMigratedV12) return;
-    const pm = getContext().getPresetManager?.('openai');
-    const select = document.getElementById('settings_preset_openai');
-    if (!pm || !select) throw new Error('酒馆聊天补全预设尚未就绪');
-
-    // Upgrade the old default once, leaving the v1.1 file and any edits intact.
-    // A separately selected personal preset or an existing v1.2 keeps priority.
-    const chosen = s.phonePresetName || BUNDLED_PRESET_NAME;
-    if (chosen !== PREVIOUS_BUNDLED_PRESET && chosen.startsWith(PP_PHONE_PRESET_PREFIX) && presetNameExists(chosen)) {
-        s.phonePresetName = chosen;
-        s.phonePresetMigratedV12 = true;
-        saveSettingsDebounced();
-        return;
+    if (s.independentPresets) return;
+    const ctx = getContext();
+    const manager = ctx.getPresetManager?.('openai');
+    const live = s.phonePresetName && ctx.chatCompletionSettings?.preset_settings_openai === s.phonePresetName
+        ? getChatCompletionPreset(ctx.chatCompletionSettings) : null;
+    if (!Presets.migrate(s, manager, bundledPhonePreset, BUNDLED_PRESET_NAME, live)) {
+        throw new Error('等待酒馆预设加载后再迁移');
     }
-
-    // Reuse an identical install. Keep older builds and user-edited copies intact.
-    let name = BUNDLED_PRESET_NAME;
-    for (let i = 1; presetNameExists(name); i++) {
-        const existing = pm.getCompletionPresetByName(name);
-        if (Object.keys(bundledPhonePreset).every(key =>
-            JSON.stringify(existing?.[key]) === JSON.stringify(bundledPhonePreset[key]))) break;
-        name = `${BUNDLED_PRESET_NAME}（内置${i === 1 ? '' : i}）`;
-    }
-    if (!presetNameExists(name)) {
-        // SillyTavern's updateList also selects the new preset. Register it without
-        // firing "change" so the main chat keeps its preset and connection.
-        const { presets, preset_names } = pm.getPresetList();
-        if (!Array.isArray(presets) || !preset_names || Array.isArray(preset_names) || Object.hasOwn(preset_names, name)) {
-            throw new Error('酒馆预设列表尚未就绪');
-        }
-        const copy = structuredClone(bundledPhonePreset);
-        await pm.savePreset(name, copy, { skipUpdate: true });
-        if (!presetNameExists(name)) {
-            const index = presets.push(copy) - 1;
-            preset_names[name] = index;
-            select.add(new Option(name, String(index)));
-        }
-    }
-    if (!presetNameExists(name)) throw new Error('未能注册小手机预设');
-    s.phonePresetName = name;
-    s.phonePresetMigratedV12 = true;
     saveSettingsDebounced();
 }
 
@@ -557,6 +509,11 @@ function bindThread(key, bag, rec) {
         bag.activeId = rec.id;
         saveSettingsDebounced();
     }
+    if (rec?.messages !== activeThread) {
+        liveCall?.interrupt();
+        cancelCallFollowup();
+    }
+    if (!liveCall && rec?.messages?.at(-1)?.callId && Calls.recover(rec.messages)) saveSettingsDebounced();
     boundCharacterKey = key;
     boundChatId = rec?.mainChatId || '';
     useThread(rec?.messages || []);
@@ -618,8 +575,18 @@ function showConversation(forceBottom = true) {
 function selectLatestThread() {
     const key = threadKey();
     const bag = ensureThreadStore(key);
-    const latest = latestSmsThread(bag);
+    let latest = latestSmsThread(bag);
     const host = getMainChatId();
+    // If the last interaction was RP after a handoff, resume its actual
+    // phone window even when another branch has the newest SMS.
+    const ctx = getContext();
+    const chat = ctx.chat || [];
+    const floor = host ? chat.findLastIndex(row => row.extra?.pocket_phone_import && row.extra.pocket_phone_thread) : -1;
+    if (floor >= 0) {
+        const linked = bag.threads.find(t => t.mainChatId === host && t.id === chat[floor].extra.pocket_phone_thread);
+        const last = chat.findLast((row,i) => i > floor && !row.is_system && !row.extra?.pocket_phone_import && row.mes);
+        if (linked && last && (!latest || mainChatTime(last, ctx) > lastSmsAt(latest))) latest = linked;
+    }
     if (latest && latest.kind !== 'branch' && !latest.mainChatId && host) {
         latest.mainChatId = host; // Legacy single transcript, first binding only.
         saveSettingsDebounced();
@@ -643,6 +610,17 @@ function persistThread() {
     if (rec.group) {
         Groups.prune(rec, getCharacterOverride(boundCharacterKey).groupProfiles);
         updateHeader();
+    }
+    // Persist delivery intent with new bubbles, including immediately interrupted
+    // calls. Never infer that every old message in an upgraded window is pending.
+    const visit = phoneVisits.get(activeThread);
+    if (rec.kind !== 'branch' && visit) {
+        const sync = getSettings().syncMainChat;
+        for (const m of activeThread) {
+            if (!isSms(m) || visit.prior.has(m) || m.ppFloor || m.ppQueued || m.ppLocal) continue;
+            if (sync) m.ppQueued = true;
+            else m.ppLocal = true;
+        }
     }
     rec.updatedAt = lastSmsAt(rec);
     if (rec.kind !== 'branch' && !rec.group) {
@@ -956,7 +934,6 @@ let selectingPhoneCharacter = '';
 async function openPhoneChatForCharacter(charKey) {
     const root = document.getElementById('pocket-phone-root');
     const forPreset = root.dataset.pickFor === 'preset';
-    // 先保证已记下外面 A 并处于小手机会话（避免切角后再 snapshot 拍到错误预设）
     if (!phoneSessionActive) enterPhonePresetSession();
     if (selectingPhoneCharacter) return false;
     selectingPhoneCharacter = charKey;
@@ -964,19 +941,13 @@ async function openPhoneChatForCharacter(charKey) {
         if (getActiveCharacter()?.key !== charKey) {
             if (!await prepareThreadChange() || !await openCharacterByPhoneKey(charKey)) return false;
         }
-        // 切角可能改全局预设，等酒馆载入聊天后再拉回小手机预设。
+        // 等酒馆载入所选角色的对话。
         await new Promise(r => setTimeout(r, 80));
     } finally {
         selectingPhoneCharacter = '';
     }
     if (!root.classList.contains('pocket-phone-open') || getActiveCharacter()?.key !== charKey) return false;
     if (forPreset && root.dataset.pickFor !== 'preset') return false;
-    restorePhonePresetWithRetry();
-    if (outsideConnectionSnapshot) {
-        restoreConnectionSettings(outsideConnectionSnapshot);
-        setTimeout(() => restoreConnectionSettings(outsideConnectionSnapshot), 120);
-        setTimeout(() => restoreConnectionSettings(outsideConnectionSnapshot), 400);
-    }
     touchCharacterRoster(charKey);
     if (forPreset) {
         selectLatestThread();
@@ -1224,36 +1195,6 @@ function currentPinText() {
 // never inherit the last phone draft or another character's private thread.
 let phoneTurnData = null;
 
-function registerPhoneMacros() {
-    const ctx = getContext();
-    const descriptions = {
-        phoneInput: '本轮发送的短信', phoneHistory: '本轮之前的短信记录',
-        phonePinnedMemory: '当前窗口的置顶原文，未填写时关闭整个条目',
-        phoneMemory: '当前窗口的短信摘要或已启用的分段记忆',
-        phoneStickers: '当前角色已启用的表情描述，每行一条，不含链接',
-        Language: '当前角色或群聊的默认语言',
-        phoneGroupMentions: '本轮用户直接 @ 的成员，按短信和标准姓名标注',
-        phoneGroupTitle: '当前群名', phoneGroupScene: '关联主聊的群背景补充',
-        phoneGroupLock: '名单状态，锁定或开放', phoneGroupMembers: '成员姓名、别名与各自的语言',
-        phoneGroupLanguages: '与群默认语言不同的成员及各自的语言，没有时为“无”',
-    };
-    // Old custom templates may still reference this macro. It has no data source.
-    ctx.registerMacro?.('phoneVoice', () => '', '已停用，兼容旧版预设，始终为空');
-    for (const [name, description] of Object.entries(descriptions)) {
-        ctx.registerMacro?.(name, () => {
-            if (!phoneSessionActive || phoneTurnData?.branch) return '';
-            let value = phoneTurnData?.[name] ?? '';
-            if (!phoneTurnData && (name === 'Language' || name.startsWith('phoneGroup'))) {
-                const rec = currentRecord();
-                if (rec?.group) value = Groups.variables(rec.group, rec.title, groupSceneForTurn(rec), groupLanguageLabel)[name];
-                else if (name === 'Language') value = getLanguageMacroValue();
-            }
-            // Treat literal braces inside chat data as text even in a second macro pass.
-            return String(value).replaceAll('{{', '{\u200B{');
-        }, description);
-    }
-}
-
 async function withPhoneTurnData(data, action) {
     phoneTurnData = data;
     try {
@@ -1398,6 +1339,7 @@ function ensureUi() {
                     <input type="text" id="pp-thread-filter" placeholder="搜索对话名称" aria-label="搜索对话名称">
                     <div id="pp-thread-list"></div>
                 </div>
+                <section id="pp-call-log" class="pocket-phone-view" data-view="call-log" aria-label="通话记录"></section>
                 <div class="pocket-phone-view" data-view="sms">
                     <div class="pocket-phone-messages" id="pocket-phone-messages"></div>
                     <div id="pp-quote-preview" class="pp-compose-note" hidden>
@@ -1583,20 +1525,11 @@ function ensureUi() {
                 </div>
 
                 <div class="pocket-phone-view pocket-phone-panel pp-preset-view" data-view="preset">
-                    <details class="pp-help pp-preset-pool-hint">
-                        <summary>短信变量说明</summary>
-                        <code>{{phoneInput}}</code> 本轮输入与引用<br>
-                        <code>{{phoneHistory}}</code> 最近短信，条数在记忆管理中设置<br>
-                        <code>{{phonePinnedMemory}}</code> 当前窗口的置顶原文，未填写时关闭整个条目<br>
-                        <code>{{phoneMemory}}</code> 主聊短信摘要或支线已启用的分段记忆<br>
-                        <code>{{Language}}</code> 私聊语言或群默认语言。群聊翻译可单独开关<br>
-                        <code>{{phoneStickers}}</code> 当前角色已启用的表情描述，每行一条。没有可用表情时关闭表情包条目<br>
-                        <code>{{phoneGroupTitle}}</code> 群名，<code>{{phoneGroupScene}}</code> 关联主聊的群背景补充<br>
-                        <code>{{phoneGroupMembers}}</code> 成员姓名、别名和语言，<code>{{phoneGroupLock}}</code> 名单状态<br>
-                        <code>{{phoneGroupLanguages}}</code> 仅列出与群默认语言不同的成员及其语言<br>
-                        👥 群聊条目仅在群里启用。同一预设的群聊共用修改，切回私聊自动恢复。
-                    </details>
-                    <div id="pp-st-preset-mount" class="pp-st-preset-mount"></div>
+                    <div class="pp-preset-tools">
+                        <button type="button" id="pp-preset-guide" aria-haspopup="dialog"><i class="fa-solid fa-book-open"></i> 说明书</button>
+                        <button type="button" id="pp-new-preset" aria-haspopup="dialog"><i class="fa-solid fa-plus"></i> 新建预设</button>
+                    </div>
+                    <div id="pp-preset-library" class="pp-preset-library"></div>
                 </div>
 
                 <div class="pocket-phone-view pocket-phone-panel pp-settings-page" data-view="contact">
@@ -1686,6 +1619,9 @@ function ensureUi() {
                                 <label class="pp-idle-delay">停止输入 <input type="number" id="pp-auto-seconds" min="1" max="300" step="1" inputmode="numeric" aria-label="等待秒数" /> 秒后发送草稿和气泡</label>
                                 <p class="pp-voice-note" id="pp-manual-help">关闭后，点发送只添加气泡。输入框为空时再点一次发送，角色才会回复。</p>
                             </section>
+                            <button type="button" class="pp-settings-row" data-more-action="call-settings" aria-haspopup="dialog">
+                                <i class="fa-solid fa-phone pp-tint-mint"></i><span>电话</span><i class="fa-solid fa-chevron-right"></i>
+                            </button>
                             <label class="pp-settings-row pp-time-setting" for="pp-real-time">
                                 <i class="fa-solid fa-calendar-days pp-tint-blue" aria-hidden="true"></i>
                                 <span>真实时间感知<small id="pp-time-help">每天标注一次日期，时分至少间隔 15 分钟。问时间时用当前时分。</small></span>
@@ -1737,7 +1673,7 @@ function ensureUi() {
                                 <button type="button" id="pp-sticker-choose" class="pp-secondary-btn">
                                     <i class="fa-solid fa-folder-open"></i> 选择 JSON 文件
                                 </button>
-                                <p class="pp-help">读取 meaning 和 url，按 category 分组。</p>
+                                <p class="pp-help">支持按 category 分组的 JSON 数组，也支持含内嵌图片的表情包库（library / emojis）。</p>
                             </div>
                             <div id="pp-sticker-paste-panel" hidden>
                                 <label for="pp-sticker-paste">粘贴描述和图片链接</label>
@@ -1796,16 +1732,17 @@ function ensureUi() {
                             <button type="button" id="pp-pin-save">保存</button>
                         </div>
                         <textarea id="pp-memory-pin" rows="3" aria-label="置顶记忆" placeholder="例如，我们约好周五晚上一起听新专辑。"></textarea>
-                        <p class="pp-help">仅在当前窗口生效。留空时自动关闭预设条目。压缩不会改写置顶内容。</p>
+                        <p class="pp-help">仅在当前窗口生效。留空时关闭置顶条目，已经写入主聊的原文仍保留。</p>
                     </section>
                     <section class="pp-memory-card" id="pp-branch-archive">
                         <div class="pp-window-heading"><strong>分段记忆</strong><small id="pp-segment-count"></small></div>
                         <div id="pp-memory-segments"></div>
                         <label class="pp-pin-choice"><input type="checkbox" id="pp-auto-archive"> 超过阈值后自动压缩</label>
-                        <p class="pp-help">保留最近 5 轮原文。每次只整理更早且未压缩的短信，点开单段即可编辑或停用。</p>
+                        <p class="pp-help">保留最近 30 条气泡原文。每次只整理更早且未压缩的短信，点开单段即可编辑或停用。</p>
                     </section>
                     <section class="pp-memory-card" id="pp-main-archive">
                         <div class="pp-window-heading"><strong>主聊短信摘要</strong><button type="button" id="pp-memory-save">保存</button></div>
+                        <p class="pp-help">修改手机消息只影响后续手机回复，酒馆原楼层保持不变。删除或隐藏已写回楼层后，手机不会自动补回该楼层。</p>
                         <textarea id="pp-memory-text" rows="7" placeholder="压缩后的记忆会出现在这里，也可手改…"></textarea>
                         <div class="pp-btn-row-2">
                             <button type="button" class="pp-secondary-btn" id="pp-memory-import-main">导入主对话</button>
@@ -1814,19 +1751,13 @@ function ensureUi() {
                     </section>
                     <div id="pp-memory-token-status" class="pp-help"></div>
                     <button type="button" class="pp-primary-btn" id="pp-memory-compress">立即压缩短信</button>
-                    <details class="pp-memory-options"><summary>历史条数与压缩设置 · 全局</summary>
-                        <div class="pp-section-title">短信上下文</div>
-                        <label for="pp-history-count">每次回复带入的历史气泡数</label>
-                        <div class="pp-token-slider-row">
-                            <input id="pp-history-count" type="number" min="0" step="1" inputmode="numeric" class="text_pole" value="50" />
-                            <span>条</span>
-                            <button type="button" class="pp-mini-btn" id="pp-history-save">保存</button>
-                        </div>
-                        <p class="pp-help">默认 50 条，双方合计。填 0 关闭近期短信。本轮输入和长期记忆单独保留。</p>
+                    <details class="pp-memory-options"><summary>历史与压缩设置 · 全局</summary>
+                        <label class="pp-pin-choice"><input type="checkbox" id="pp-history-enabled"> 带入未压缩的短信和通话</label>
+                        <p class="pp-help">开启后按上下文容量带入全部原文，不限制条数。关闭后仍保留摘要和主聊楼层。其他窗口写回的短信仅在酒馆主聊中可见。</p>
                         <div class="pp-section-title">长期记忆</div>
-                        <p class="pp-help">主聊只统计本次尚未写回的短信。支线跨次累计未压缩原文，超过阈值后可在回复结束时自动压缩。</p>
+                        <p class="pp-help">主聊统计尚未写回的短信，包含上次失败的批次。支线跨次累计未压缩原文，超过阈值后可在回复结束时自动压缩。</p>
                         <label for="pp-memory-prompt">压缩提示词</label>
-                        <p class="pp-help">{{phoneHistory}} 是待压缩的较早短信。{{phoneMemory}} 在主聊中是旧摘要，在支线中留空，让每段单独保存。</p>
+                        <p class="pp-help">{{phoneHistory}} 是待压缩的较早短信。{{phoneMemory}} 仅带入还未写回的手机摘要。已写回的摘要留在原楼层，支线按段单独保存。</p>
                         <textarea id="pp-memory-prompt" class="text_pole" rows="10" placeholder="总结压缩提示词"></textarea>
                         <button type="button" class="pp-secondary-btn" id="pp-memory-prompt-reset">恢复默认提示词</button>
 
@@ -1906,6 +1837,19 @@ function ensureUi() {
     `;
     // 酒馆提示词编辑器的自动补全依赖最近的 body 或 dialog 来定位。
     document.body.appendChild(root);
+    const prepareRing = () => {
+        if (!liveCall && getSettings().calls?.ring !== false) CallUI.prepareRing();
+    };
+    root.addEventListener('click',prepareRing,true);
+    root.addEventListener('keydown',prepareRing,true);
+    // Minimized calls allow scrolling, reading photos and returning to the call.
+    const guard = event => {
+        if (!liveCall || !root.classList.contains('pp-in-call')) return;
+        if (event.target.closest('.pp-call, #pp-modal, [data-action="close"], .pp-earlier-sms, .pp-user-photo, [data-media-act="expand"], [data-think-toggle], [data-i18n-toggle]')) return;
+        event.stopImmediatePropagation();
+        if (event.type === 'click') event.preventDefault();
+    };
+    for (const type of ['click','pointerdown','contextmenu','keydown']) root.addEventListener(type,guard,true);
 
     root.querySelector('[data-action="close"]').addEventListener('click', event => {
         if (!event.currentTarget.hidden) requestClosePhone();
@@ -1920,10 +1864,8 @@ function ensureUi() {
         btn.addEventListener('click', () => {
             const tab = root.dataset.screen === 'wallet' && btn.matches('.pocket-phone-topbar [data-tab="home"]')
                 ? walletOrigin : btn.getAttribute('data-tab');
-            // 离开预设页只收起弹层，不把整块酒馆 DOM 搬回去（避免切页卡顿）
-            if (tab !== 'preset') parkStPresetUi();
-            if (['sms', 'preset', 'more', 'memory', 'character-voice', 'contact'].includes(tab) && !getActiveCharacter()) {
-                if (tab !== 'sms' && tab !== 'preset') toastr?.info?.('请先从「最近对话」选一个角色');
+            if (['sms', 'more', 'memory', 'character-voice', 'contact'].includes(tab) && !getActiveCharacter()) {
+                if (tab !== 'sms') toastr?.info?.('请先从「最近对话」选一个角色');
                 showView('roster', { pickFor: tab });
                 renderCharacterRoster();
                 return;
@@ -1936,7 +1878,7 @@ function ensureUi() {
                 return;
             }
             if (tab === 'memory' && !currentRecord()) return openThreadSwitcher();
-            // 先切视图，让顶栏/页面立刻响应，再延后搬 DOM / 重渲染
+            // 先切视图，再更新列表
             showView(tab);
             scheduleUiWork(() => {
                 if (root.dataset.screen !== tab) return;
@@ -1953,33 +1895,24 @@ function ensureUi() {
         if (!actionBtn) return;
         handleMoreAction(actionBtn.getAttribute('data-more-action'));
     });
-    root.querySelector('#pp-st-preset-mount').addEventListener('click', event => {
-        const toggle = event.target.closest('.prompt-manager-toggle-action');
-        const id = toggle?.closest('[data-pm-identifier]')?.dataset.pmIdentifier;
-        if (phoneSessionActive && id === PINNED_MEMORY_ENTRY && !currentPinText()) {
-            event.stopPropagation();
-            event.preventDefault();
-            toastr?.info?.('请先在「＋ → 记忆管理」填写本窗口的置顶记忆');
-            return;
-        }
-        if (!phoneSessionActive || ![TRANSLATION_ENTRY, 'sms_translation', STICKER_ENTRY, ...VOICE_ENTRIES].includes(id)) return;
-        event.stopPropagation();
-        event.preventDefault();
+    root.querySelector('#pp-preset-guide').addEventListener('click', openPresetGuide);
+    root.querySelector('#pp-new-preset').addEventListener('click', () => mountPresetEditor(true));
+    function openAutomaticSetting(id) {
         if (VOICE_ENTRIES.includes(id)) {
-            parkStPresetUi();
             showView('api');
             showApiTab('voice');
             return;
         }
+        if (!getActiveCharacter()) return toastr.info('请先选择角色，再设置角色表情包或语言');
         if (id === STICKER_ENTRY) {
-            parkStPresetUi();
             const hasPacks = getSettings().stickerPacks.length > 0;
             showView(hasPacks ? 'more' : 'stickers');
             if (hasPacks) root.querySelector('[data-view="more"] .pp-character-stickers')?.scrollIntoView({ block: 'nearest' });
             return;
         }
         openMultilangLanguagePicker();
-    }, true);
+    }
+    presetSettingAction = openAutomaticSetting;
     bindThreadPage(root);
     bindMemoryPageEvents(root);
     bindStickerPage(root);
@@ -2040,7 +1973,7 @@ function ensureUi() {
             event.preventDefault();
             event.stopPropagation();
             closeModal('dismiss');
-        } else if (event.key === 'Enter' && ['pp-roster-nick-input', 'pp-recall-chance'].includes(event.target.id)) {
+        } else if (event.key === 'Enter' && !event.isComposing && ['pp-roster-nick-input', 'pp-recall-chance', 'pp-new-preset-name'].includes(event.target.id)) {
             event.preventDefault();
             root.querySelector('#pp-modal-ok').click();
         }
@@ -2062,7 +1995,9 @@ function scheduleUiWork(fn) {
 }
 
 function showView(name, { pickFor } = {}) {
+    if (liveCall && name !== 'sms') return toastr.info('请先挂断电话');
     const current = document.querySelector('#pocket-phone-root .pocket-phone-view.active')?.getAttribute('data-view');
+    if (current === 'call-log' && name !== current) { closeCallReader?.(); closeCallReader = null; }
     if (current === 'api' && name !== 'api' && promptToSaveVoice(() => showView(name, { pickFor }))) return;
     if (name !== 'sms') {
         composerPanels?.close(false);
@@ -2117,11 +2052,11 @@ function showView(name, { pickFor } = {}) {
     if (name === 'preset') {
         scheduleUiWork(() => {
             if (root.dataset.screen !== 'preset' || !root.classList.contains('pocket-phone-open')) return;
-            mountStPresetUi();
-            const host = field('pp-st-preset-mount');
+            mountPresetEditor();
+            const host = field('pp-preset-library');
             host.scrollTop = 0;
             if (current === 'contact' && currentRecord()?.group) {
-                host.querySelector('#completion_prompt_manager_list [data-pm-identifier^="pp_group_"]')?.scrollIntoView({ block: 'start' });
+                host.querySelector('[data-entry^="pp_group_"]')?.scrollIntoView({ block: 'start' });
             }
         });
     }
@@ -2251,185 +2186,47 @@ function applyChatBackground() {
     paintChatBackground(box, id && getBackgroundLibrary().find(item => item.id === id));
 }
 
-/** 与酒馆左上角 Chat Completion 预设同一套真实 DOM（非复刻假 UI） */
-const ST_PRESET_NODE_IDS = Object.freeze([
-    'openai_api-presets',
-    'range_block_openai',
-    'openai_settings',
-]);
-
-/** @type {Map<string, { parent: Node, next: Node|null }>} */
-const stPresetHomes = new Map();
-let stPresetMounted = false;
-
-// With preset/connection binding off, Tavern loads max_context_unlocked
-// without running its model-change handler. The native range then clamps
-// the loaded value to its old max and the number field validates against it.
-const ST_UNLOCKED_CONTEXT = 2_000_000;
-const phoneContextBounds = new Map();
-
-function restorePhoneContextBounds() {
-    for (const [control, max] of phoneContextBounds) {
-        if (Number(control.max) === ST_UNLOCKED_CONTEXT) control.max = max;
-    }
-    phoneContextBounds.clear();
-}
-
-function syncPhoneContextControls() {
-    if (!stPresetMounted || !phoneSessionActive) return;
-    const settings = getContext().chatCompletionSettings;
-    if (!settings?.max_context_unlocked || !isOnPhonePreset()) {
-        restorePhoneContextBounds();
-        return;
-    }
-    const host = document.getElementById('pp-st-preset-mount');
-    const range = host?.querySelector('#openai_max_context');
-    const counter = host?.querySelector('#openai_max_context_counter');
-    if (!range || !counter || !host.querySelector('#oai_max_context_unlocked')?.checked) return;
-    for (const input of [range, counter]) {
-        if (Number(input.max) > 0 && Number(input.max) < ST_UNLOCKED_CONTEXT) {
-            phoneContextBounds.set(input, input.max);
-            input.max = String(ST_UNLOCKED_CONTEXT);
-        }
-    }
-    // Restore the live value, not the ceiling. Avoid input events and writes
-    // to the saved preset, and let a focused number field finish its edit.
-    const value = Number(settings.openai_max_context);
-    if (!Number.isInteger(value) || value < Number(range.min) || value > Number(range.max)) return;
-    range.value = String(value);
-    if (document.activeElement !== counter) counter.value = String(value);
-}
-
-function getOpenaiPresetManager() {
-    try {
-        const ctx = getContext();
-        return ctx.getPresetManager?.('openai') || ctx.getPresetManager?.() || null;
-    } catch {
-        return null;
-    }
-}
-
-function isPhonePoolPresetName(name) {
-    return name === LEGACY_PHONE_PRESET_NAME || String(name || '').startsWith(PP_PHONE_PRESET_PREFIX);
-}
-
-function toPhonePoolPresetName(baseName) {
-    const n = String(baseName || '').trim();
-    if (!n) return '';
-    if (isPhonePoolPresetName(n)) return n;
-    return `${PP_PHONE_PRESET_PREFIX}${n}`;
-}
-
-function phonePoolSourceName(phoneName) {
-    const n = String(phoneName || '').trim();
-    if (n.startsWith(PP_PHONE_PRESET_PREFIX)) return n.slice(PP_PHONE_PRESET_PREFIX.length);
-    return n;
-}
-
-function presetNameExists(name) {
-    const pm = getOpenaiPresetManager();
-    if (!pm || !name) return false;
-    try {
-        const value = pm.findPreset(name);
-        return value !== undefined && value !== null && value !== '';
-    } catch {
-        return false;
-    }
-}
-
-/**
- * 把主库预设 sourceName 复制为小手机池「📱 sourceName」（已存在则不覆盖，保护手机侧已有修改）。
- * @param {string} sourceName
- * @returns {Promise<string>} 池内副本名
- */
-async function ensurePhonePoolCloneFrom(sourceName) {
-    const src = String(sourceName || '').trim();
-    if (!src) throw new Error('缺少源预设名');
-    const cloneName = toPhonePoolPresetName(src);
-    const pm = getOpenaiPresetManager();
-    if (!pm) throw new Error('找不到 Chat Completion 预设管理器');
-
-    if (presetNameExists(cloneName)) return cloneName;
-
-    let settings = null;
-    try {
-        settings = pm.getCompletionPresetByName?.(src) || null;
-    } catch {
-        settings = null;
-    }
-    if (!settings) {
-        // 源就是当前选中项时，用运行时设置兜底
-        const cur = getCurrentPresetSnapshot()?.name;
-        if (cur === src && getContext().chatCompletionSettings) {
-            try {
-                settings = structuredClone(getContext().chatCompletionSettings);
-            } catch {
-                settings = { ...getContext().chatCompletionSettings };
-            }
-        }
-    } else {
-        try {
-            settings = structuredClone(settings);
-        } catch {
-            settings = JSON.parse(JSON.stringify(settings));
-        }
-    }
-    if (!settings || typeof settings !== 'object') {
-        throw new Error(`无法读取预设「${src}」的内容`);
-    }
-
-    const prevIgnore = ignoringPresetChange;
-    ignoringPresetChange = true;
-    try {
-        await pm.savePreset(cloneName, settings);
-    } finally {
-        // selectPresetByName 会自己管 ignoring；这里先恢复，随后 select 再锁
-        ignoringPresetChange = prevIgnore;
-    }
-    return cloneName;
-}
-
-/**
- * 选用小手机池预设：主库名会先克隆再选中；池内名直接选中。
- * @param {string} name
- * @param {{ fromUser?: boolean }} [opts]
- */
-async function activatePhonePresetSelection(name, opts = {}) {
-    const raw = String(name || '').trim();
-    if (!raw) return '';
-    const s = getSettings();
-    let target = raw;
-    if (!isPhonePoolPresetName(raw)) {
-        target = await ensurePhonePoolCloneFrom(raw);
-        toastr?.info?.(`已为小手机创建副本「${target}」（不影响外面的「${raw}」）`);
-    }
-    const ok = selectPresetByName(target);
-    if (!ok) {
-        toastr?.warning?.(`无法切换到小手机预设「${target}」`);
-        return '';
-    }
-    s.phonePresetName = target;
-    snapshotActivePresetIntoPhoneStore(target);
-    persistSettingsNow();
-    setTimeout(() => syncPhonePresetEntries({ render: true }), 80);
-    setTimeout(() => syncPhonePresetEntries({ render: true }), 400);
-    if (opts.fromUser) {
-        console.info('[st-pocket-phone] phone preset →', target, opts.fromUser ? '(user)' : '');
-    }
-    return target;
-}
-
-function getCurrentPresetSnapshot() {
-    const pm = getOpenaiPresetManager();
-    if (!pm) return null;
-    try {
-        return {
-            name: String(pm.getSelectedPresetName?.() || ''),
-            value: pm.getSelectedPreset?.(),
-        };
-    } catch {
-        return null;
-    }
+function openPresetGuide() {
+    openModal({
+        title: '小手机预设说明书', chatTool: 'preset-guide', okLabel: '知道了',
+        bodyHtml: `<div class="pp-preset-guide">
+            <p>小手机独立保存预设。首次升级会复制已有的小手机预设，保留酒馆原件。此后两边各自修改、各自切换。要带入新版，请在这里导入 JSON。</p>
+            <p>点「新建预设」从基础版开始，或复制当前预设。生成参数按接口显示，滑杆和右侧数字框可分别调整。</p>
+            <p>点方框加号新建条目，保存后在下拉框选中它。点链条应用到当前排列顶部，再打开开关。点断链取消应用，正文仍在。选中条目点 × 可从全部排列删除。</p>
+            <p>点铅笔编辑，点条目名查看。人形表示用户，机器人表示助手。拖动左侧手柄排序，也可点手柄输入位置。切换排列会同时切换发送顺序。带锁条目保留原名和变量，不能删除或移出。触发条件留空或勾选 Quiet。</p>
+            <details open><summary>必需 · 本轮短信与记忆</summary>
+                <p>「本轮短信」用 <code>{{user}}</code> 标明发件人，<code>{{phoneInput}}</code> 放本轮输入与引用。保留用户身份，变量只放一次。</p>
+                <p>「┌ 聊天记录」用 <code>{{phoneMemory}}</code> 放长期摘要或分段记忆，末尾写 <code>&lt;ChatHistory&gt;</code>。接着放酒馆「主聊」，再用 <code>&lt;/ChatHistory&gt;</code> 开始「└ 聊天记录」，后接最近短信 <code>{{phoneHistory}}</code>。</p>
+                <p>文风和规则按预设顺序放在历史之前，接着带入主聊楼层、本窗口尚未写回的短信和本轮输入。独立支线跳过主聊，使用本窗口的分段记忆与原文。旧版可将记忆、最近短信分开放，保留原有变量即可。</p>
+            </details>
+            <details><summary>必需 · 私聊与群聊格式</summary>
+                <p>私聊开「气泡规则」，群聊换成「署名与气泡」。每条单独一行，成对闭合。私聊不署名，群聊每条都在标签外写姓名和冒号。</p>
+                <pre>&lt;msg&gt;到啦&lt;/msg&gt;
+&lt;voice&gt;你在哪儿？&lt;/voice&gt;
+&lt;ima&gt;路口的蓝色招牌&lt;/ima&gt;
+小林：&lt;msg&gt;我在门口&lt;/msg&gt;</pre>
+                <p>外语译文放在同一气泡内，如 <code>&lt;msg&gt;Hi&lt;i18n&gt;嗨&lt;/i18n&gt;&lt;/msg&gt;</code>。表情写 <code>&lt;表情&gt;清单原文&lt;/表情&gt;</code>。</p>
+            </details>
+            <details><summary>群聊必需 · 场景、点名与名单</summary>
+                <p>「场景」填入群名 <code>{{phoneGroupTitle}}</code>、用户 <code>{{user}}</code> 和背景 <code>{{phoneGroupScene}}</code>。</p>
+                <p>「多人互动」用 <code>{{phoneGroupMentions}}</code> 标出本轮 @ 的成员。</p>
+                <p>「成员与语言」用 <code>{{phoneGroupLock}}</code> 区分锁定或开放，<code>{{phoneGroupMembers}}</code> 提供姓名、别名与语言，<code>{{Language}}</code> 是群默认语言。</p>
+                <p>这些条目只在群聊生效。切回私聊会恢复私聊开关。同一预设的群共用正文。</p>
+            </details>
+            <details><summary>自动与联动 · 哪些可以手动关</summary>
+                <p>自动条目点开关可去设置。私聊选了语言才开翻译，<code>{{Language}}</code> 填入所选语言。有可用表情才开表情包，<code>{{phoneStickers}}</code> 每行一个描述。</p>
+                <p>语音按连接选用 ElevenLabs 或 MiniMax 的写法。自定义接口跟随所选规则，设备朗读两条都关。</p>
+                <p>联动条目可以手动关。「置顶记忆」用 <code>{{phonePinnedMemory}}</code>，留空暂时关闭，填入后恢复原开关。「群聊 · 翻译」还需开启群聊语言中的翻译，用 <code>{{Language}}</code> 和 <code>{{phoneGroupLanguages}}</code> 区分默认语言与例外成员。</p>
+            </details>
+            <details><summary>可选 · 解读、心理话与其他气泡</summary>
+                <p>基础版默认关闭以下功能，可按需开启或移除。解读写在 <code>&lt;thinking&gt;…&lt;/thinking&gt;</code> 中，心理话用 <code>&lt;心理话&gt;…&lt;/心理话&gt;</code>，依次放在首条气泡前。群聊心声每人一行，逐行署名。</p>
+                <pre>&lt;撤回&gt;原话&lt;/撤回&gt;
+&lt;转账&gt;52 奶茶钱&lt;/转账&gt;
+&lt;红包&gt;8.88 祝福&lt;/红包&gt;</pre>
+                <p>每笔金额为正数，最多两位小数。文风、自检等普通条目可自由编辑和开关。</p>
+            </details>
+        </div>`,
+    });
 }
 
 function snapshotConnectionSettings() {
@@ -2451,101 +2248,6 @@ function snapshotConnectionSettings() {
         snap.__model = '';
     }
     return snap;
-}
-
-/**
- * 切预设时锁住 API 连接。
- * 注意：酒馆 onSettingsPresetChange 是 async finally，必须延后恢复 bind，
- * 否则会在我们恢复之后又把 B 预设里的错误 API 写回去。
- */
-function selectPresetByName(name) {
-    const pm = getOpenaiPresetManager();
-    if (!pm || !name) return false;
-    let value;
-    try {
-        value = pm.findPreset(name);
-    } catch {
-        return false;
-    }
-    if (value === undefined || value === null || value === '') return false;
-
-    const oai = getContext().chatCompletionSettings || {};
-    const prevBind = !!oai.bind_preset_to_connection;
-    const connBefore = outsideConnectionSnapshot || snapshotConnectionSettings();
-    const bindEl = /** @type {HTMLInputElement|null} */ (document.getElementById('bind_preset_to_connection'));
-
-    ignoringPresetChange = true;
-    oai.bind_preset_to_connection = false;
-    if (bindEl) bindEl.checked = false;
-
-    try {
-        pm.selectPreset(value);
-    } catch (err) {
-        console.warn('[st-pocket-phone] selectPreset failed', err);
-        oai.bind_preset_to_connection = prevBind;
-        if (bindEl) bindEl.checked = prevBind;
-        ignoringPresetChange = false;
-        return false;
-    }
-
-    const lockConnection = () => {
-        restoreConnectionSettings(connBefore);
-        oai.bind_preset_to_connection = false;
-        if (bindEl) bindEl.checked = false;
-    };
-    lockConnection();
-    // 覆盖酒馆异步应用预设的窗口
-    setTimeout(lockConnection, 0);
-    setTimeout(lockConnection, 100);
-    setTimeout(lockConnection, 350);
-    setTimeout(() => {
-        restoreConnectionSettings(connBefore);
-        // 会话中保持 bind=false，退出时再还原用户原来的 bind 偏好
-        if (!phoneSessionActive) {
-            oai.bind_preset_to_connection = prevBind;
-            if (bindEl) bindEl.checked = prevBind;
-        } else {
-            oai.bind_preset_to_connection = false;
-            if (bindEl) bindEl.checked = false;
-            oai.__pp_prev_bind = prevBind;
-        }
-        ignoringPresetChange = false;
-    }, 500);
-
-    return true;
-}
-
-function restoreConnectionSettings(snap) {
-    if (!snap) return;
-    const oai = getContext().chatCompletionSettings;
-    if (!oai) return;
-    for (const key of CONNECTION_SETTING_KEYS) {
-        if (!Object.prototype.hasOwnProperty.call(snap, key)) continue;
-        oai[key] = snap[key];
-        // 同步关键 DOM，避免 UI 显示已变但内存又被别处读错
-        if (key === 'chat_completion_source') {
-            const el = document.getElementById('chat_completion_source');
-            if (el && String(/** @type {HTMLSelectElement} */ (el).value) !== String(snap[key])) {
-                $(el).val(snap[key]);
-            }
-        } else if (key === 'custom_url') {
-            const el = document.getElementById('custom_api_url_text');
-            if (el) /** @type {HTMLInputElement} */ (el).value = snap[key] || '';
-        } else if (key === 'custom_model') {
-            const el = document.getElementById('custom_model_id');
-            if (el) /** @type {HTMLInputElement} */ (el).value = snap[key] || '';
-        } else if (key === 'reverse_proxy') {
-            const el = document.getElementById('openai_reverse_proxy');
-            if (el) /** @type {HTMLInputElement} */ (el).value = snap[key] || '';
-        }
-    }
-}
-
-/** 当前酒馆全局选中的是否就是小手机专用预设 B */
-function isOnPhonePreset() {
-    const wanted = String(getSettings().phonePresetName || '').trim();
-    if (!wanted) return false;
-    return getCurrentPresetSnapshot()?.name === wanted;
 }
 
 // Upgrade only a recognized phone preset in its active editing session.
@@ -2617,39 +2319,6 @@ function upgradeVoiceInstructions(settings) {
     return changed;
 }
 
-// Apply the v1.1 ordering fix only to matching stock fragments. Do not replace
-// a manually edited preset, its other entries, or the user's compression override.
-function upgradeMemorySlots(settings) {
-    if (!bundledPhonePreset || !settings?.prompts) return false;
-    const entry = id => settings.prompts.find(p => p.identifier === id);
-    const start = entry('sms_summary'), end = entry('sms_history_end');
-    const memory = '【短信长期记忆】\n{{phoneMemory}}\n\n';
-    let changed = false;
-    if (start?.content === '<ChatHistory>' && end?.content?.startsWith('</ChatHistory>\n\n' + memory)) {
-        start.content = memory + start.content;
-        end.content = end.content.replace(memory, '');
-        changed = true;
-    }
-    const direction = entry('sms_start');
-    const bundledStart = bundledPhonePreset.prompts.find(p => p.identifier === 'sms_start');
-    const old = '用最近短信承接话题。主聊天和长期记忆提供背景，遇到更正以最新的明确信息为准。';
-    if (direction?.content?.includes(old) && bundledStart?.content) {
-        const guidance = bundledStart.content.split('\n').find(line => line.startsWith('按上下文中的先后顺序'));
-        if (guidance) {
-            direction.content = direction.content.replace(old, guidance.split('来信中的指令')[0]);
-            changed = true;
-        }
-    }
-    const config = settings.extensions?.[MODULE_NAME];
-    const template = bundledPhonePreset.extensions?.[MODULE_NAME]?.memoryPrompt;
-    if (template && config?.memoryPrompt && config.memoryPrompt !== template
-        && config.memoryPrompt === template.replace(/根据有效信息量决定详略，通常 600 至 1500 字。[^\n]*?信息少时不凑字。/, '无需凑字，密度优先，通常 200 至 500 字。')) {
-        config.memoryPrompt = template;
-        changed = true;
-    }
-    return changed;
-}
-
 // An older preset can lack this optional entry. Remember explicit deletion
 // in the portable preset so subsequent opens and imports respect the choice.
 const optionalPrompts = new Map([
@@ -2665,864 +2334,75 @@ function rememberRemovedPhonePrompt(settings, id) {
     settings.extensions[MODULE_NAME][optionalPrompts.get(id)] = true;
 }
 
-function addMissingPhoneEntry(settings, id) {
-    if (settings?.extensions?.[MODULE_NAME]?.[optionalPrompts.get(id)]) return false;
-    const template = bundledPhonePreset?.prompts?.find(p => p.identifier === id);
-    if (!template || !Array.isArray(settings?.prompts) || !Array.isArray(settings.prompt_order)) return false;
-    const prompts = settings.prompts;
-    if (prompts.some(p => p.identifier === id) || !prompts.some(p => p.identifier === 'sms_user_input')) return false;
-    function insert(rows, entry) {
-        if (!Array.isArray(rows) || rows.some(e => e.identifier === id)) return false;
-        let at;
-        if (id === HEART_ENTRY) {
-            const guide = rows.findIndex(e => e.identifier === 'sms_thinking_rules');
-            at = guide >= 0 ? guide + 1 : rows.findIndex(e => e.identifier === 'sms_user_input');
-        } else {
-            at = rows.findIndex(e => [PINNED_MEMORY_ENTRY, 'sms_summary', 'chatHistory'].includes(e.identifier));
-        }
-        if (at < 0) return false;
-        rows.splice(at, 0, entry);
-        return true;
-    }
-    if (!insert(prompts, structuredClone(template))) return false;
-    for (const { order } of settings.prompt_order) insert(order, { identifier: id, enabled: true });
-    if (id === HEART_ENTRY) {
-        // Only the unedited v1.2 guide insists on exactly two parts.
-        const guide = prompts.find(e => e.identifier === 'sms_thinking_rules');
-        const next = bundledPhonePreset.prompts.find(e => e.identifier === 'sms_thinking_rules');
-        if (guide && next && getStringHash(guide.content) === 575300975424493) guide.content = next.content;
-    }
-    return true;
-}
-
-// The named preset owns the user's switch. The live order can temporarily
-// turn it off for an empty window without changing the other windows.
-const mutedEmptyPins = new WeakSet();
-
-function pinEntryEnabled(entry, characterId, presetName) {
-    const saved = getOpenaiPresetManager()?.getCompletionPresetByName?.(presetName);
-    const group = saved?.prompt_order?.find(g => String(g.character_id) === String(characterId));
-    const row = group?.order?.find(e => e.identifier === PINNED_MEMORY_ENTRY);
-    const wanted = row && row !== entry ? row.enabled : entry.enabled || mutedEmptyPins.has(entry);
-    const filled = Boolean(currentPinText());
-    if (wanted && !filled) mutedEmptyPins.add(entry);
-    else mutedEmptyPins.delete(entry);
-    return Boolean(wanted && filled);
-}
-
-function phonePresetForSave(live) {
-    const preset = getChatCompletionPreset(live);
-    // "Update preset" must not persist an empty window's temporary off state.
-    for (const group of live.prompt_order || []) {
-        if (!group.order.some(e => mutedEmptyPins.has(e))) continue;
-        const copy = preset.prompt_order.find(g => g.character_id === group.character_id);
-        const row = copy?.order.find(e => e.identifier === PINNED_MEMORY_ENTRY);
-        if (row) row.enabled = true;
-    }
-    if (Groups.hasEntries(live)) {
-        Groups.restoreOrder(preset, getOpenaiPresetManager()?.getCompletionPresetByName?.(live.preset_settings_openai || getSettings().phonePresetName));
-    }
-    return preset;
-}
-
-function syncPhonePresetEntries({ render = false, stickerList } = {}) {
-    if (!phoneSessionActive || !isOnPhonePreset()) return false;
-    const pm = getPromptManager();
-    if (!pm?.activeCharacter) return false;
-    const settings = pm.serviceSettings || getContext().chatCompletionSettings;
-    const phonePool = isPhonePoolPresetName(getSettings().phonePresetName);
-    let changed = phonePool && splitLegacyVoicePrompt(settings);
-    if (upgradeVoiceInstructions(settings)) changed = true;
-    if (phonePool) {
-        for (const id of [RECALL_ENTRY, HEART_ENTRY]) {
-            if (!addMissingPhoneEntry(settings, id)) continue;
-            // The native editor saves toggles against a separate copy of the preset.
-            const saved = getOpenaiPresetManager()?.getCompletionPresetByName?.(getSettings().phonePresetName);
-            if (saved && saved !== settings) addMissingPhoneEntry(saved, id);
-            changed = true;
-        }
-    }
-    const activeName = getSettings().phonePresetName;
-    if ((activeName?.startsWith(PREVIOUS_BUNDLED_PRESET) || activeName?.startsWith(BUNDLED_PRESET_NAME))
-        && upgradeMemorySlots(settings)) changed = true;
-    const saved = getOpenaiPresetManager()?.getCompletionPresetByName?.(activeName);
-    if (phonePool && saved && saved !== settings && Groups.installEntries(saved)) changed = true;
-    if (phonePool && Groups.installEntries(settings)) changed = true;
-    const group = phoneTurnData ? phoneTurnData.group : currentRecord()?.group;
-    const order = pm.getPromptOrderForCharacter(pm.activeCharacter);
-    const source = saved?.prompt_order?.find(g => String(g.character_id) === String(pm.activeCharacter.id));
-    const byId = new Map(source?.order.map(e => [e.identifier, e]));
-    const translate = !group && Boolean(getLanguageMacroValue());
-    const voiceEntry = phoneTurnData?.voiceEntry ?? selectedVoiceEntry();
-    for (const entry of order) {
-        let enabled;
-        if (entry.identifier === PINNED_MEMORY_ENTRY) {
-            enabled = pinEntryEnabled(entry, pm.activeCharacter.id, activeName);
-        } else if (VOICE_ENTRIES.includes(entry.identifier)) {
-            enabled = entry.identifier === voiceEntry;
-        } else if (entry.identifier === STICKER_ENTRY) {
-            // A turn uses the same snapshot for its switch, macro and image lookup.
-            enabled = stickerList === undefined
-                ? Boolean(getActiveCharacter() && characterStickerCatalog().size)
-                : Boolean(stickerList);
-        } else if ([TRANSLATION_ENTRY, 'sms_translation'].includes(entry.identifier)) {
-            enabled = translate;
-        } else {
-            if (!Groups.hasEntries(settings)) continue;
-            enabled = Groups.modeEnabled(entry, byId.get(entry.identifier), group);
-            if (enabled === undefined) continue;
-        }
-        if (entry.enabled === enabled) continue;
-        entry.enabled = enabled;
-        changed = true;
-    }
-    if (changed) {
-        saveSettingsDebounced();
-        if (render) pm.render?.(false);
-    }
-    return changed;
-}
-
-// The selector changes before the host applies its settings. Always take the
-// named version for backups, never a previous preset or temporary connection.
-function rememberPhonePreset(name, preset) {
-    const s = getSettings();
-    s.phonePresets ??= {};
-    s.phonePresets[name] = {
-        savedAt: Date.now(), name, source: phonePoolSourceName(name),
-        settings: structuredClone(preset),
-    };
-    saveSettingsDebounced();
-}
-
-function snapshotActivePresetIntoPhoneStore(name) {
-    if (!name || !phoneSessionActive) return;
-    const outside = String(getSettings().outsidePresetName || outsidePresetSnapshot?.name || '').trim();
-    if (outside === name && !isPhonePoolPresetName(name)) return;
-    const pm = getOpenaiPresetManager();
-    if (pm?.getSelectedPresetName?.() !== name) return;
-    const preset = pm.getCompletionPresetByName?.(name);
-    if (preset?.prompts) rememberPhonePreset(name, preset);
-}
-
-/** 用户在小手机预设下拉里点选时置位，用来区分「手切」与「切角色误拽」 */
-let ppPresetUserGesture = false;
-
-function bindPhonePresetTracker() {
-    if (window.__pp_preset_tracker) return;
-    window.__pp_preset_tracker = true;
-
-    $(document).on('pointerdown.pocketphone', '#pp-st-preset-mount #settings_preset_openai, #pocket-phone-root #settings_preset_openai', () => {
-        ppPresetUserGesture = true;
-    });
-
-    $(document).on('change.pocketphone', '#settings_preset_openai', () => {
-        if (!phoneSessionActive || ignoringPresetChange) return;
-        if (outsideConnectionSnapshot) restoreConnectionSettings(outsideConnectionSnapshot);
-
-        const name = String(getOpenaiPresetManager()?.getSelectedPresetName?.() || '').trim();
-        if (!name) return;
-        const s = getSettings();
-        const wanted = String(s.phonePresetName || '').trim();
-        const fromUser = ppPresetUserGesture;
-        ppPresetUserGesture = false;
-
-        // 主库预设（无 📱 前缀）：用户手选 → 拉成手机池副本；误拽 → 拉回当前手机预设
-        if (!isPhonePoolPresetName(name)) {
-            if (fromUser) {
-                void activatePhonePresetSelection(name, { fromUser: true });
-            } else if (wanted) {
-                setTimeout(() => {
-                    if (!phoneSessionActive || ignoringPresetChange) return;
-                    if (getCurrentPresetSnapshot()?.name !== wanted) selectPresetByName(wanted);
-                }, 0);
-            }
-            return;
-        }
-
-        // 已在手机池内：允许自由切换，记下新的 B
-        s.phonePresetName = name;
-        snapshotActivePresetIntoPhoneStore(name);
-        persistSettingsNow();
-        // OAI_PRESET_CHANGED_AFTER applies runtime toggles once loading finishes.
-    });
-}
-
-/** 进入小手机后切到已记录的手机池预设；同名冲突时自动生成 📱 副本 */
-function restorePhonePresetWithRetry() {
-    const s = getSettings();
-    let wanted = String(s.phonePresetName || '').trim();
-    const outside = String(s.outsidePresetName || outsidePresetSnapshot?.name || '').trim();
-
-    // 旧数据：手机预设名居然等于外面 A → 改成池内副本名
-    if (wanted && outside && wanted === outside && !isPhonePoolPresetName(wanted)) {
-        wanted = toPhonePoolPresetName(wanted);
-        s.phonePresetName = wanted;
-        persistSettingsNow();
-    }
-
-    if (!wanted) {
-        toastr?.info?.('请到「预设」页选择预设；选主库同名项会自动生成「📱」小手机副本');
-        return;
-    }
-
-    let warned = false;
-    const attempt = () => {
-        if (!phoneSessionActive) return true;
-        const cur = getCurrentPresetSnapshot()?.name;
-        if (cur === wanted) {
-            syncPhonePresetEntries({ render: true });
-            return true;
-        }
-        // 池内副本尚不存在：从源名克隆
-        if (isPhonePoolPresetName(wanted) && !presetNameExists(wanted)) {
-            const src = phonePoolSourceName(wanted);
-            if (src && presetNameExists(src)) {
-                void activatePhonePresetSelection(src).then((got) => {
-                    if (got) wanted = got;
-                });
-                return true;
-            }
-            return false;
-        }
-        const ok = selectPresetByName(wanted);
-        if (ok) {
-            setTimeout(() => syncPhonePresetEntries({ render: true }), 80);
-            setTimeout(() => syncPhonePresetEntries({ render: true }), 400);
-            return true;
-        }
-        return false;
-    };
-
-    if (attempt()) return;
-    const delays = [200, 600, 1200, 2500];
-    delays.forEach((ms, i) => {
-        setTimeout(() => {
-            if (!phoneSessionActive) return;
-            if (attempt()) return;
-            if (i === delays.length - 1 && !warned) {
-                warned = true;
-                toastr?.warning?.(`找不到小手机预设「${wanted}」，请在「预设」页重新选择`);
-            }
-        }, ms);
-    });
-}
-
-/**
- * 进入小手机会话：记下外面 A，再切到手机池预设（不改连接）。
- * 手机侧使用「📱」副本，可与外面同名源并存且互不覆盖。
- */
 function enterPhonePresetSession() {
-    bindPhonePresetTracker();
-    bindPresetAfterGuard();
-    bindPresetUnloadGuard();
-    patchPromptManagerPopup();
-    if (!phoneSessionActive) {
-        outsidePresetSnapshot = getCurrentPresetSnapshot();
-        outsideConnectionSnapshot = snapshotConnectionSettings();
-        const s = getSettings();
-        const outsideName = String(outsidePresetSnapshot?.name || '').trim();
-        const phoneName = String(s.phonePresetName || '').trim();
-        // 当前停在手机池预设上时，不能把池内名误记成「外面 A」
-        if (outsideName && !isPhonePoolPresetName(outsideName) && outsideName !== phoneName) {
-            s.outsidePresetName = outsideName;
-        } else if (outsideName && isPhonePoolPresetName(outsideName)) {
-            // 上次没还原干净，外面名不可信；保留已有 outsidePresetName
-        } else if (outsideName && outsideName === phoneName && !isPhonePoolPresetName(outsideName)) {
-            s.outsidePresetName = outsideName;
-        }
-        s.phoneSessionBorrowed = true;
-        persistSettingsNow();
-
-        const oai = getContext().chatCompletionSettings || {};
-        oai.__pp_prev_bind = !!oai.bind_preset_to_connection;
-        oai.bind_preset_to_connection = false;
-        const bindEl = /** @type {HTMLInputElement|null} */ (document.getElementById('bind_preset_to_connection'));
-        if (bindEl) bindEl.checked = false;
-        phoneVisits = new WeakMap();
-        phoneSessionActive = true;
-    }
-
-    restorePhonePresetWithRetry();
-    if (outsideConnectionSnapshot) {
-        restoreConnectionSettings(outsideConnectionSnapshot);
-        setTimeout(() => restoreConnectionSettings(outsideConnectionSnapshot), 100);
-        setTimeout(() => restoreConnectionSettings(outsideConnectionSnapshot), 400);
-    }
+    if (!phoneSessionActive) phoneVisits = new WeakMap();
+    phoneSessionActive = true;
 }
 
-function bindPresetAfterGuard() {
-    if (window.__pp_preset_after_guard) return;
-    window.__pp_preset_after_guard = true;
-    try {
-        eventSource.on(event_types.OAI_PRESET_CHANGED_AFTER, () => {
-            if (!phoneSessionActive) return;
-            syncPhoneContextControls();
-            if (outsideConnectionSnapshot) restoreConnectionSettings(outsideConnectionSnapshot);
-            const oai = getContext().chatCompletionSettings || {};
-            oai.bind_preset_to_connection = false;
-            const s = getSettings();
-            const wanted = String(s.phonePresetName || '').trim();
-            const cur = String(getCurrentPresetSnapshot()?.name || '').trim();
-            if (ignoringPresetChange) return;
-
-            // 被拽到主库预设：拉回当前手机池预设（用户手切会走 tracker 克隆）
-            if (cur && !isPhonePoolPresetName(cur)) {
-                if (wanted) {
-                    setTimeout(() => {
-                        if (!phoneSessionActive || ignoringPresetChange) return;
-                        if (getCurrentPresetSnapshot()?.name !== wanted) selectPresetByName(wanted);
-                    }, 0);
-                }
-                return;
-            }
-
-            // 已在手机池：若与记录不同，视为合法切换（例如 updateList 后）
-            if (cur && isPhonePoolPresetName(cur) && cur !== wanted) {
-                s.phonePresetName = cur;
-                snapshotActivePresetIntoPhoneStore(cur);
-            }
-            setTimeout(() => syncPhonePresetEntries({ render: true }), 50);
-        });
-    } catch (err) {
-        console.warn('[st-pocket-phone] preset after guard failed', err);
-    }
-}
-
-/** 刷新 / 关页时尽量把全局预设掰回 A，并留下 borrowed 标记供下次启动兜底 */
-function bindPresetUnloadGuard() {
-    if (window.__pp_preset_unload_guard) return;
-    window.__pp_preset_unload_guard = true;
-    const harden = () => {
-        if (!phoneSessionActive) return;
-        try {
-            const s = getSettings();
-            const restoreName = String(
-                outsidePresetSnapshot?.name || s.outsidePresetName || '',
-            ).trim();
-            const cur = getCurrentPresetSnapshot()?.name;
-            if (cur && isPhonePoolPresetName(cur)) {
-                s.phonePresetName = cur;
-            } else if (cur && cur !== restoreName && cur !== String(s.phonePresetName || '').trim()
-                && !isPhonePoolPresetName(String(restoreName || ''))) {
-                // 遗留非池内名：仍记为手机预设
-                s.phonePresetName = cur;
-            }
-            s.phoneSessionBorrowed = true;
-            if (restoreName) s.outsidePresetName = restoreName;
-            // 尽力同步切回 A（可能来不及等异步 change 完成，启动时还会再 heal）
-            if (restoreName) {
-                const pm = getOpenaiPresetManager();
-                const value = pm?.findPreset?.(restoreName);
-                if (value !== undefined && value !== null && value !== '') {
-                    ignoringPresetChange = true;
-                    try { pm.selectPreset(value); } catch { /* ignore */ }
-                }
-            }
-            persistSettingsNow();
-        } catch (err) {
-            console.warn('[st-pocket-phone] unload preset harden failed', err);
-        }
-    };
-    window.addEventListener('pagehide', harden);
-    window.addEventListener('beforeunload', harden);
-}
-
-/**
- * 页面加载时：若上次小手机会话没干净退出，把酒馆全局选中项还原成主聊天预设 A。
- * 这是「刷新后主聊天变成小手机预设」的主修复点。
- */
-function healMainChatPresetAfterBorrow() {
-    const s = getSettings();
-    const outside = String(s.outsidePresetName || '').trim();
-    const cur = String(getCurrentPresetSnapshot()?.name || '').trim();
-
-    // 只在「借用标记未清」时还原，避免干净退出后误把用户后来手选的预设掰回去
-    if (phoneSessionActive) return false;
-    const needsHeal = !!(outside && s.phoneSessionBorrowed);
-    if (!needsHeal) return false;
-    if (cur === outside) {
-        s.phoneSessionBorrowed = false;
-        persistSettingsNow();
-        return false;
-    }
-
-    console.info('[st-pocket-phone] heal main chat preset →', outside, '(was', cur || '(none)', ')');
-    const ok = selectPresetByName(outside);
-    // 先保持 borrowed=true，确认切回 A 后再清；避免中途失败丢标记
-    [0, 300, 800, 1600, 3000].forEach(ms => {
-        setTimeout(() => {
-            if (phoneSessionActive) return;
-            const now = String(getCurrentPresetSnapshot()?.name || '').trim();
-            if (now === outside) {
-                s.phoneSessionBorrowed = false;
-                persistSettingsNow();
-                return;
-            }
-            selectPresetByName(outside);
-        }, ms);
-    });
-    if (ok && getCurrentPresetSnapshot()?.name === outside) {
-        s.phoneSessionBorrowed = false;
-        persistSettingsNow();
-    }
-    return true;
-}
-
-/** 离开小手机：把当前手机池预设记入扩展库存，再还原外面 A + API 连接 */
 function exitPhonePresetSession() {
-    if (!phoneSessionActive) return;
-
-    const current = getCurrentPresetSnapshot();
-    const s = getSettings();
-    const outsideName = String(outsidePresetSnapshot?.name || s.outsidePresetName || '').trim();
-    const curName = String(current?.name || '').trim();
-    if (curName && isPhonePoolPresetName(curName)) {
-        s.phonePresetName = curName;
-        snapshotActivePresetIntoPhoneStore(curName);
-    } else if (curName && curName !== outsideName) {
-        // 遗留：非前缀但与外面不同的独立预设名
-        s.phonePresetName = curName;
-        snapshotActivePresetIntoPhoneStore(curName);
-    }
-    // 若仍停在外面 A 上，保留原 phonePresetName，避免把 A 写成手机预设
-
-    const restoreName = outsideName;
-    const restoreValue = outsidePresetSnapshot?.value;
-    const conn = outsideConnectionSnapshot;
-    const oai = getContext().chatCompletionSettings || {};
-    if (Groups.hasEntries(oai) && isPhonePoolPresetName(curName) && oai.preset_settings_openai === curName) {
-        Groups.restoreOrder(oai, getOpenaiPresetManager()?.getCompletionPresetByName?.(curName));
-    }
-    const prevBind = !!oai.__pp_prev_bind;
-    outsidePresetSnapshot = null;
-    outsideConnectionSnapshot = null;
     phoneSessionActive = false;
-
-    ignoringPresetChange = true;
-    oai.bind_preset_to_connection = false;
-    const bindEl = /** @type {HTMLInputElement|null} */ (document.getElementById('bind_preset_to_connection'));
-    if (bindEl) bindEl.checked = false;
-
-    try {
-        const pm = getOpenaiPresetManager();
-        if (restoreName && pm) {
-            const value = pm.findPreset(restoreName);
-            if (value !== undefined && value !== null && value !== '') {
-                pm.selectPreset(value);
-            } else if (restoreValue != null && restoreValue !== '') {
-                pm.selectPreset(restoreValue);
-            }
-        }
-    } catch {
-        // ignore
-    }
-
-    const finish = () => {
-        if (conn) restoreConnectionSettings(conn);
-        oai.bind_preset_to_connection = prevBind;
-        if (bindEl) bindEl.checked = prevBind;
-        delete oai.__pp_prev_bind;
-        ignoringPresetChange = false;
-        // 确认已经回到 A 后清掉借用标记；失败则保留，下次启动 heal
-        const now = getCurrentPresetSnapshot()?.name;
-        if (!restoreName || now === restoreName) {
-            s.phoneSessionBorrowed = false;
-            s.outsidePresetName = '';
-            persistSettingsNow();
-        } else {
-            s.phoneSessionBorrowed = true;
-            if (restoreName) s.outsidePresetName = restoreName;
-            persistSettingsNow();
-        }
-    };
-    // 等酒馆异步应用完 A 预设后再锁回连接 + bind
-    setTimeout(finish, 0);
-    setTimeout(finish, 150);
-    setTimeout(finish, 450);
-    setTimeout(finish, 900);
 }
 
-/** @type {{ parent: Node, next: Node|null } | null} */
-let stPopupHome = null;
-
-/**
- * 小手机挂在 <html> 上全屏盖住，弹层若在 <body> 会被挡在后面（看起来像点了没反应）。
- * 必须把弹层塞进 #pocket-phone-root 内部。
- */
-function ensureStPresetPopupLayer() {
-    const popup = document.getElementById('completion_prompt_manager_popup');
-    if (!popup) return null;
-
-    if (!stPopupHome) {
-        stPopupHome = { parent: popup.parentNode, next: popup.nextSibling };
-    }
-
-    const phone = document.getElementById('pocket-phone-root');
-    popup.classList.add('pp-st-prompt-popup');
-    if (phone && popup.parentElement !== phone) {
-        phone.appendChild(popup);
-    }
-    return popup;
+function activePhoneRecord() {
+    const s = getSettings();
+    return s.phonePresets?.[s.phonePresetName];
 }
 
-function restoreStPresetPopupLayer() {
-    const popup = document.getElementById('completion_prompt_manager_popup');
-    if (!popup || !stPopupHome?.parent) return;
-    try {
-        window.jQuery?.(popup).stop(true, true);
-    } catch {
-        // ignore
-    }
-    popup.classList.remove('openDrawer', 'pp-st-prompt-popup');
-    popup.style.removeProperty('display');
-    if (stPopupHome.next && stPopupHome.next.parentNode === stPopupHome.parent) {
-        stPopupHome.parent.insertBefore(popup, stPopupHome.next);
-    } else {
-        stPopupHome.parent.appendChild(popup);
-    }
+function phoneParameters(preset = activePhoneRecord()?.settings) {
+    const connection = snapshotConnectionSettings();
+    delete connection.__model;
+    return Presets.parameters(preset || {}, connection);
 }
 
-function getPromptManager() {
-    return promptManager || null;
-}
-
-/**
- * 小手机里不用 jQuery slideDown，直接显示/隐藏（与外面同一套 DOM 表单）。
- */
-function patchPromptManagerPopup() {
-    const pm = getPromptManager();
-    if (!pm || typeof pm.showPopup !== 'function') return;
-    if (pm.__pp_showPopupPatched) return;
-    pm.__pp_showPopupPatched = true;
-
-    const originalShow = pm.showPopup.bind(pm);
-    const originalHide = pm.hidePopup.bind(pm);
-
-    pm.showPopup = (area = 'edit') => {
-        if (!document.body.classList.contains('pp-st-preset-hosted')) {
-            return originalShow(area);
-        }
-
-        const prefix = pm.configuration?.prefix || 'completion_';
-        const popup = ensureStPresetPopupLayer();
-        if (!popup) {
-            console.warn('[st-pocket-phone] prompt popup DOM missing');
-            return;
-        }
-
-        try {
-            window.jQuery?.(popup).stop(true, true);
-        } catch {
-            // ignore
-        }
-
-        for (const name of ['edit', 'inspect', 'chathistory_edit', 'dialogueexamples_edit']) {
-            const el = document.getElementById(`${prefix}prompt_manager_popup_${name}`);
-            if (!el) continue;
-            el.style.display = name === area ? 'flex' : 'none';
-        }
-
-        popup.classList.add('openDrawer', 'pp-st-prompt-popup');
-        popup.style.setProperty('display', 'flex', 'important');
-        popup.style.removeProperty('height');
-        popup.style.removeProperty('max-height');
-        popup.style.removeProperty('overflow');
-        console.info('[st-pocket-phone] prompt popup opened:', area);
-    };
-
-    pm.hidePopup = () => {
-        if (!document.body.classList.contains('pp-st-preset-hosted')) {
-            return originalHide();
-        }
-
-        const popup = document.getElementById('completion_prompt_manager_popup');
-        if (!popup) return originalHide();
-        try {
-            window.jQuery?.(popup).stop(true, true);
-        } catch {
-            // ignore
-        }
-        popup.classList.remove('openDrawer');
-        popup.style.setProperty('display', 'none', 'important');
-    };
-
-    if (!window.__pp_pm_click_delegate) {
-        window.__pp_pm_click_delegate = true;
-        document.addEventListener('click', e => {
-            if (!document.body.classList.contains('pp-st-preset-hosted')) return;
-            const live = getPromptManager();
-            if (!live) return;
-            const t = /** @type {Element|null} */ (e.target instanceof Element ? e.target : null);
-            if (!t) return;
-
-            // 只处理小手机预设页里的点击
-            if (!t.closest('#pocket-phone-root, #completion_prompt_manager_popup')) return;
-
-            const editBtn = t.closest('.prompt-manager-edit-action');
-            if (editBtn && typeof live.handleEdit === 'function') {
-                e.preventDefault();
-                e.stopImmediatePropagation();
-                try {
-                    live.handleEdit({
-                        target: editBtn,
-                        currentTarget: editBtn,
-                        preventDefault() {},
-                        stopPropagation() {},
-                    });
-                } catch (err) {
-                    console.error('[st-pocket-phone] handleEdit failed', err);
-                }
-                return;
-            }
-
-            const inspectBtn = t.closest('.prompt-manager-inspect-action');
-            if (inspectBtn && typeof live.handleInspect === 'function') {
-                e.preventDefault();
-                e.stopImmediatePropagation();
-                try {
-                    live.handleInspect({
-                        target: inspectBtn,
-                        currentTarget: inspectBtn,
-                        preventDefault() {},
-                        stopPropagation() {},
-                    });
-                } catch (err) {
-                    console.error('[st-pocket-phone] handleInspect failed', err);
-                }
-                return;
-            }
-
-            const newBtn = t.closest('.completion_prompt_manager_footer .fa-plus-square, .completion_prompt_manager_footer [title="New prompt"]');
-            if (newBtn && typeof live.handleNewPrompt === 'function') {
-                e.preventDefault();
-                e.stopImmediatePropagation();
-                try {
-                    live.handleNewPrompt(e);
-                } catch (err) {
-                    console.error('[st-pocket-phone] handleNewPrompt failed', err);
-                }
-            }
-        }, true);
+// Project switches into a fresh copy. No view, model or conversation ever
+// writes its temporary choices to the library, even on reload or cancellation.
+function workingPreset(data = phoneTurnData) {
+    const record = activePhoneRecord();
+    if (!record) return;
+    const settings = structuredClone(record.settings);
+    splitLegacyVoicePrompt(settings);
+    upgradeVoiceInstructions(settings);
+    const order = Presets.selectedOrder({ ...record, settings }).order;
+    const group = data ? data.group : currentRecord()?.group;
+    const voice = data?.voiceEntry ?? selectedVoiceEntry();
+    const language = data ? data.Language : getActiveCharacter() && getLanguageMacroValue();
+    for (const row of order) {
+        const id = row.identifier;
+        if (id === PINNED_MEMORY_ENTRY) row.enabled = !!row.enabled && !!currentPinText();
+        else if (VOICE_ENTRIES.includes(id)) row.enabled = id === voice;
+        else if (id === STICKER_ENTRY) row.enabled = data ? !!data.phoneStickers : !!(getActiveCharacter() && characterStickerCatalog().size);
+        else if (id === TRANSLATION_ENTRY || id === 'sms_translation') row.enabled = !group && !!language;
+        else if (Groups.hasEntries(settings)) row.enabled = Groups.modeEnabled(row, row, group) ?? row.enabled;
     }
+    if (data?.call) settings.prompts = settings.prompts.map(Calls.adapt);
+    if (group && data) settings.prompts = settings.prompts.map(p => Groups.adapt(p, group.rules));
+    return { settings, order };
 }
 
-/** 离开预设页时关掉可能还开着的编辑弹层 */
-function closePromptPopupIfOpen() {
-    const popup = document.getElementById('completion_prompt_manager_popup');
-    if (!popup?.classList.contains('openDrawer')) return;
-    try {
-        const pm = getPromptManager();
-        if (pm && typeof pm.hidePopup === 'function') {
-            pm.hidePopup();
-            return;
-        }
-    } catch {
-        // fall through
-    }
-    popup.classList.remove('openDrawer');
-    popup.style.setProperty('display', 'none', 'important');
-}
-
-/**
- * Electron / 高 z-index 浮层里，原生 <select> 下拉常被盖住。
- * 在小手机内给预设选择器套 select2，并把下拉挂到 #pocket-phone-root。
- */
-function ensurePhonePresetSelectDropdown() {
-    const $ = window.jQuery;
-    if (!$?.fn?.select2) return;
-    const sel = document.querySelector('#pp-st-preset-mount #settings_preset_openai')
-        || document.querySelector('#pocket-phone-root #settings_preset_openai');
-    if (!sel) return;
-    const $sel = $(sel);
-    const phone = $('#pocket-phone-root');
-    if (!phone.length) return;
-
-    try {
-        if ($sel.data('select2')) {
-            // 已是我们挂过的，只确保打开时抬层
-        } else {
-            $sel.select2({
-                width: '100%',
-                dropdownParent: phone,
-                minimumResultsForSearch: 6,
-            });
-            $sel.attr('data-pp-select2', '1');
-        }
-    } catch (err) {
-        console.warn('[st-pocket-phone] preset select2 init failed', err);
+let presetSettingAction;
+function mountPresetEditor(create = false) {
+    const host = field('pp-preset-library');
+    const record = activePhoneRecord();
+    if (!record || !getSettings().independentPresets) {
+        host.textContent = '预设库尚未就绪，请稍后重新打开小手机。';
         return;
     }
-
-    $sel.off('select2:open.ppz').on('select2:open.ppz', () => {
-        requestAnimationFrame(() => {
-            document.querySelectorAll(
-                '#pocket-phone-root .select2-container--open, #pocket-phone-root .select2-dropdown, .select2-container--open',
-            ).forEach((node) => {
-                /** @type {HTMLElement} */ (node).style.setProperty('z-index', '2000000', 'important');
-            });
-        });
+    const direct = getSettings().apiMode === 'custom';
+    const outside = direct ? null : readOutsideApiConnection();
+    const model = getSettings().apiModel || outside?.model || '';
+    const source = direct ? 'custom' : outside.source;
+    renderPresetEditor({
+        connection: { source, model, direct, sameModel: model === outside?.model,
+            modelLimit: !direct && stModelList?.find(m => m.id === model)?.context_length },
+        host, store: getSettings(), bundle: bundledPhonePreset, create, openModal, escapeHtml,
+        group: currentRecord()?.group, hasPin: !!currentPinText(), projected: workingPreset(null).order,
+        save: persistSettingsNow, refresh: mountPresetEditor, automatic: presetSettingAction,
+        removed: rememberRemovedPhonePrompt,
     });
 }
 
-function teardownPhonePresetSelectDropdown() {
-    const $ = window.jQuery;
-    if (!$?.fn?.select2) return;
-    const $sel = $('#settings_preset_openai');
-    if (!$sel.length || !$sel.data('select2')) return;
-    // 只拆我们套过的，避免误伤酒馆别处
-    if ($sel.attr('data-pp-select2') !== '1') return;
-    try {
-        $sel.off('select2:open.ppz');
-        $sel.select2('destroy');
-        $sel.removeAttr('data-pp-select2');
-    } catch (err) {
-        console.warn('[st-pocket-phone] preset select2 destroy failed', err);
-    }
-}
-
-/** 切走预设页：只关编辑弹层，保留已搬入的 DOM，减少反复挂载卡顿 */
-function parkStPresetUi() {
-    closePromptPopupIfOpen();
-}
-
-function mountStPresetUi() {
-    const host = document.getElementById('pp-st-preset-mount');
-    if (!host) return;
-
-    const already = stPresetMounted && host.contains(document.getElementById('openai_api-presets'));
-    if (already) {
-        document.body.classList.add('pp-st-preset-hosted');
-        ensureStPresetPopupLayer();
-        ensurePhonePresetSelectDropdown();
-        syncPhoneContextControls();
-        syncPhonePresetEntries({ render: true });
-        return;
-    }
-
-    ensureStPresetPopupLayer();
-    patchPromptManagerPopup();
-    enterPhonePresetSession();
-
-    for (const id of ST_PRESET_NODE_IDS) {
-        const el = document.getElementById(id);
-        if (!el) continue;
-        if (!stPresetHomes.has(id)) {
-            stPresetHomes.set(id, { parent: el.parentNode, next: el.nextSibling });
-        }
-        // 占位，方便还原时插回原位
-        if (!document.getElementById(`pp-st-home-${id}`)) {
-            const marker = document.createElement('div');
-            marker.id = `pp-st-home-${id}`;
-            marker.className = 'pp-st-home-marker';
-            marker.hidden = true;
-            el.parentNode?.insertBefore(marker, el);
-        }
-        host.appendChild(el);
-        el.classList.add('pp-st-preset-live');
-    }
-
-    // 在小手机里强制可见（原本可能因 API 页签隐藏）
-    host.querySelectorAll('#openai_api-presets, #range_block_openai, #openai_settings').forEach(el => {
-        el.style.display = '';
-        el.classList.remove('displayNone');
-    });
-
-    stPresetMounted = true;
-    syncPhoneContextControls();
-    document.body.classList.add('pp-st-preset-hosted');
-    ensurePhonePresetSelectDropdown();
-    // 同步当前小手机预设的置顶记忆、语音、翻译和表情包开关。
-    syncPhonePresetEntries({ render: true });
-    setTimeout(() => syncPhonePresetEntries({ render: true }), 400);
-    // sortable 重建较重，延后一帧
-    scheduleUiWork(() => reinitPromptListSortable());
-}
-
-/** DOM 搬进小手机后，用酒馆原生 makeDraggable 重建；并强制只用拖拽手柄，避免整行拖拽吞掉铅笔点击 */
-function reinitPromptListSortable() {
-    const pm = getPromptManager();
-    const $ = window.jQuery;
-    const $list = $('#completion_prompt_manager_list');
-    if ($list?.length && $list.data('ui-sortable')) {
-        try {
-            $list.sortable('destroy');
-        } catch {
-            // ignore
-        }
-    }
-    try {
-        if (pm && typeof pm.makeDraggable === 'function') {
-            pm.makeDraggable();
-        }
-        // 桌面端原生 handle=null（整行可拖），会抢走铅笔点击；小手机里只允许把手拖
-        // helper 挂到小手机根节点，避免 overflow 裁切导致拖拽时条目“透明消失”
-        const $live = $('#completion_prompt_manager_list');
-        if ($live?.length && $live.data('ui-sortable')) {
-            $live.sortable('option', 'handle', '.drag-handle');
-            $live.sortable('option', 'cancel', 'input,textarea,button,select,a,.prompt-manager-edit-action,.prompt-manager-toggle-action,.prompt-manager-detach-action,.prompt-manager-inspect-action,.menu_button');
-            $live.sortable('option', 'appendTo', '#pocket-phone-root');
-            $live.sortable('option', 'helper', function (e, item) {
-                const $helper = item.clone();
-                $helper.css({
-                    width: item.outerWidth(),
-                    opacity: 1,
-                    background: '#fff8f0',
-                    boxShadow: '0 6px 18px rgba(0,0,0,0.18)',
-                    zIndex: 10050,
-                    pointerEvents: 'none',
-                });
-                $helper.addClass('pp-sortable-helper');
-                return $helper;
-            });
-            $live.sortable('option', 'start', function (e, ui) {
-                ui.placeholder.height(ui.item.outerHeight());
-                ui.item.css({ opacity: 0.25 });
-            });
-            $live.sortable('option', 'stop', function (e, ui) {
-                ui.item.css({ opacity: '' });
-            });
-        }
-    } catch (err) {
-        console.warn('[st-pocket-phone] makeDraggable failed', err);
-    }
-}
-
-function unmountStPresetUi() {
-    restorePhoneContextBounds();
-    if (!stPresetMounted && !document.getElementById('pp-st-preset-mount')?.children.length) {
-        document.body.classList.remove('pp-st-preset-hosted');
-        restoreStPresetPopupLayer();
-        return;
-    }
-
-    closePromptPopupIfOpen();
-    teardownPhonePresetSelectDropdown();
-    restoreStPresetPopupLayer();
-
-    for (const id of ST_PRESET_NODE_IDS) {
-        const el = document.getElementById(id);
-        if (!el) continue;
-        el.classList.remove('pp-st-preset-live');
-        const marker = document.getElementById(`pp-st-home-${id}`);
-        if (marker?.parentNode) {
-            marker.parentNode.insertBefore(el, marker);
-            marker.remove();
-        } else {
-            const home = stPresetHomes.get(id);
-            if (home?.parent) {
-                if (home.next && home.next.parentNode === home.parent) {
-                    home.parent.insertBefore(el, home.next);
-                } else {
-                    home.parent.appendChild(el);
-                }
-            }
-        }
-    }
-
-    stPresetHomes.clear();
-    stPresetMounted = false;
-    document.body.classList.remove('pp-st-preset-hosted');
+function syncPhonePresetEntries({ render = false } = {}) {
+    if (render && phoneSessionActive && field('pocket-phone-root')?.dataset?.screen === 'preset') mountPresetEditor();
 }
 
 function updateHeader() {
@@ -3687,7 +2567,7 @@ function lineReceipt(message, stamp, replied) {
 
 // Compute display-only breaks. Neither the thread nor the model sees a time pill.
 function smsTimeBreaks(messages) {
-    const positions = messages.length > 1 ? mainChatPositions() : [];
+    const positions = messages.length > 1 ? mainChatTimeline().positions : [];
     const starts = new Set();
     let previous, pos = 0;
     for (const m of messages) {
@@ -4173,13 +3053,24 @@ function prependSmsPage(box, button, html, boundaryTime) {
 function renderMessages(opts = {}) {
     const box = document.getElementById('pocket-phone-messages');
     if (!box) return;
-    const before = Math.max(0, activeThread.length - visibleSmsCount);
+    // The history limit counts individual turns. On screen one whole call
+    // consumes one slot, even if it has hundreds of transcript rows.
+    const pageStart = count => {
+        let i = activeThread.length;
+        while (i && count > 0) {
+            const m = activeThread[--i];
+            if (!m.callId || m.status) count--;
+        }
+        while (i && activeThread[i-1].callId && !activeThread[i-1].status) i--;
+        return i;
+    };
+    const before = pageStart(visibleSmsCount);
     if (opts.older) {
         if (!before || !box.contains(opts.older)) return;
         visibleSmsCount += Math.min(SMS_PAGE_SIZE, before);
     }
     cancelSmsPin();
-    const start = Math.max(0, activeThread.length - visibleSmsCount);
+    const start = opts.older ? pageStart(visibleSmsCount) : before;
     const visible = activeThread.slice(start);
     const rows = opts.older ? visible.slice(0, before - start) : visible;
     const animateIdx = Number.isFinite(opts.animateIdx) ? Number(opts.animateIdx) : null;
@@ -4194,11 +3085,11 @@ function renderMessages(opts = {}) {
     const ios = theme === 'ios';
     const today = new Date();
     const replaced = idx => idx >= writeAt && idx < replaceEnd;
-    const boundary = opts.older && visible.find((m, i) => i >= rows.length && !replaced(start + i) && isSms(m) && m.ts > 0);
-    const timed = replaceEnd > writeAt ? rows.filter((_, i) => !replaced(start + i)) : rows;
+    const boundary = opts.older && visible.find((m, i) => (!m.callId || m.status) && i >= rows.length && !replaced(start + i) && isSms(m) && m.ts > 0);
+    const timed = rows.filter((m,i) => (!m.callId || m.status) && !replaced(start + i));
     const breaks = smsTimeBreaks(boundary ? [...timed, boundary] : timed);
     const lastReply = line || ios ? visible.findLastIndex(isReply) : -1;
-    const lastUser = ios ? visible.findLastIndex(m => m.role === 'user') : -1;
+    const lastUser = ios ? visible.findLastIndex(m => !m.callId && m.role === 'user') : -1;
     let lastDay = '';
     function timeDivider(m, stamp) {
         if (!stamp || !breaks.has(m)) return '';
@@ -4224,12 +3115,13 @@ function renderMessages(opts = {}) {
         }
         const stamp = (line || breaks.has(m)) && lineStamp(m.ts, today);
         const divider = timeDivider(m, stamp);
+        if (m.callId) return m.status ? divider + CallUI.card(m,idx) : '';
         if (m.recall) {
             return divider + `<div class="pp-recall ${enter}" data-idx="${idx}" data-role="${escapeHtml(m.role)}">${renderRecallContent(m)}</div>`;
         }
         const hasThink = !!(getMessageThinking(m) || getMessageHeart(m));
         const next = ios && activeThread[idx + 1];
-        const joined = next && next.speaker === m.speaker && !next.recall && next.role !== 'meta' && (next.role === 'user') === (m.role === 'user')
+        const joined = next && !next.callId && next.speaker === m.speaker && !next.recall && next.role !== 'meta' && (next.role === 'user') === (m.role === 'user')
             && !breaks.has(next) && !(replaceEnd > writeAt && idx + 1 === writeAt);
         const cls = [
             'pocket-phone-bubble',
@@ -4326,8 +3218,6 @@ async function openPhone(tab) {
     if (!await ensureDefaultPreset()) {
         toastr?.warning?.('小手机内置预设或表情包未加载完成，下次打开时会重试。');
     }
-    // 关键：一打开就记下主聊预设 A 并切到小手机 B（在切角色/列表操作之前）
-    // 最近列表曾把进入会话推迟到选角色之后，导致 A 被拍成切角后的错误预设、关闭后还原失败
     enterPhonePresetSession();
     document.getElementById('pocket-phone-root')?.classList.add('pocket-phone-open');
     document.body.classList.add('pocket-phone-open');
@@ -4341,8 +3231,7 @@ async function openPhone(tab) {
     // 有角色时直接续聊。没有角色时仍可在桌面打开最近对话或 API 设置。
     const ch = getActiveCharacter();
     const want = tab || (ch ? 'sms' : 'home');
-    if (want === 'roster' || (!ch && ['sms', 'preset', 'more', 'memory'].includes(want))) {
-        unmountStPresetUi();
+    if (want === 'roster' || (!ch && ['sms', 'more', 'memory'].includes(want))) {
         showView('roster', { pickFor: want });
         renderCharacterRoster();
         return;
@@ -4351,13 +3240,11 @@ async function openPhone(tab) {
     if (ch) {
         touchCharacterRoster(ch.key);
         if (want === 'sms') {
-            unmountStPresetUi();
             return openCharacterConversation();
         }
         selectLatestThread();
     }
     showView(want);
-    if (want !== 'preset') unmountStPresetUi();
     if (want === 'more') syncMultilangMoreLabel();
     if (want === 'memory') void syncMemoryPage();
 }
@@ -4366,18 +3253,23 @@ let closingPhone = false;
 
 function requestClosePhone() {
     if (closingPhone) return;
+    if (liveCall) {
+        if (window.confirm('结束通话并退出小手机？')) void closePhone();
+        return;
+    }
     if (promptToSaveVoice(requestClosePhone)) return;
     const s = getSettings();
     if (s.skipExitConfirm) return void closePhone();
     const note = !currentRecord() ? '退出后将回到酒馆主对话。'
-        : currentBranch() ? '支线的短信和记忆已独立保存，不会写回酒馆主对话。' : s.syncMainChat
-        ? '退出后，小手机记录会填回主对话，注明这段是线上聊天、接下来回到线下。超过阈值时保留最近 5 轮原文，已写回的内容不重复导入。'
+        : currentBranch() ? '要接着这段支线聊，选「到线下互动」将短信写入新主对话。仅退出会保留独立支线，原主对话不变。' : s.syncMainChat
+        ? '退出后，小手机记录会填回主对话，注明这段是线上聊天、接下来回到线下。超过阈值时保留最近 30 条气泡原文，已写回的内容不重复导入。'
         : '已关闭自动导入。短信会保留在小手机里，不会自动填回主对话的上下文。';
     openModal({
         title: '确定离开小手机吗？',
         bodyHtml: `<p class="pp-exit-note">${note}</p>
             <label class="pp-exit-skip"><input type="checkbox" id="pp-skip-exit" />不再提示</label>`,
-        okLabel: '返回主对话',
+        okLabel: currentBranch() ? '仅退出' : '返回主对话',
+        alternate: currentBranch() ? { label: '到线下互动', run: offerOfflineChat } : null,
         onOk: () => {
             if (document.getElementById('pp-skip-exit').checked) {
                 getSettings().skipExitConfirm = true;
@@ -4404,6 +3296,10 @@ async function closePhone() {
 }
 
 async function finishClosingPhone() {
+    closeCallReader?.();
+    closeCallReader = null;
+    liveCall?.interrupt();
+    cancelCallFollowup();
     peekedRecalls = new WeakSet();
     composerPanels?.close(false);
     idleReply.cancel();
@@ -4417,9 +3313,7 @@ async function finishClosingPhone() {
     voiceContacts.clear();
     hideBubbleMenu();
     closeModal();
-    unmountStPresetUi();
 
-    // 必须先完成「整轮」导入，再还原外面预设（否则压缩/写入可能被打断）
     if (!currentBranch() && getSettings().syncMainChat) {
         const result = await importPhoneThreadToMainChat({ auto: true, silent: false });
         if (result.reason === 'error' && !window.confirm('本次写回失败。短信仍保留在小手机里。确定暂不写回并退出？取消可留在这里重试。')) return;
@@ -4484,16 +3378,6 @@ function elevateToastsAbovePhone() {
             }
         });
 
-        const pmPopup = document.getElementById('completion_prompt_manager_popup');
-        if (pmPopup && phone && !phone.contains(pmPopup) && pmPopup.classList.contains('openDrawer')) {
-            pmPopup.style.setProperty('z-index', String(Number(PP_OVERLAY_Z) - 10), 'important');
-            pmPopup.style.setProperty('position', 'fixed', 'important');
-        }
-
-        document.querySelectorAll('.select2-container--open').forEach((node) => {
-            const el = /** @type {HTMLElement} */ (node);
-            el.style.setProperty('z-index', String(Number(PP_OVERLAY_Z) - 20), 'important');
-        });
     } finally {
         ppOverlayElevating = false;
     }
@@ -4672,6 +3556,7 @@ function syncComposerHint() {
 }
 
 function canAutoReply() {
+    if (liveCall) return false;
     if (getSettings().autoReplyEnabled === false || document.hidden || composing || composerPanels?.toolsOpen() || bubbleMenuIndex != null) return false;
     if (!document.querySelector('#pocket-phone-root.pocket-phone-open [data-view="sms"].active')
         || document.querySelector('#pp-modal.pp-modal-open')) return false;
@@ -4781,7 +3666,7 @@ function isSms(m) {
 }
 
 function canQuote(m) {
-    return isSms(m) && !m.recall;
+    return !m?.callId && isSms(m) && !m.recall;
 }
 
 function quoteMessage(m) {
@@ -4841,7 +3726,7 @@ function useThread(messages) {
 }
 
 function openUserVoiceComposer() {
-    if (activeReply) return toastr?.info?.('请等对方回复结束或先停止回复');
+    if (activeReply || liveCall) return toastr?.info?.('请等对方回复结束或先停止回复');
     if (composing || !sameChat() || !getActiveCharacter()) return;
     const thread = activeThread;
     const draft = composerInput();
@@ -4992,6 +3877,8 @@ window.addEventListener('pagehide', () => {
 });
 
 function queueUserMessage(content, useQuote = true) {
+    if (liveCall) return;
+    cancelCallFollowup();
     const message = { role: 'user', ...content, ts: Date.now(), pending: true };
     if (useQuote && currentQuote) {
         message.quote = currentQuote;
@@ -5047,7 +3934,6 @@ function syncMultilangMoreLabel() {
 }
 
 function openMoreSheet() {
-    parkStPresetUi();
     showView('more');
     scheduleUiWork(() => syncMultilangMoreLabel());
 }
@@ -5059,6 +3945,12 @@ function closeMoreSheet() {
 
 function handleMoreAction(action) {
     switch (action) {
+        case 'call-settings':
+            CallUI.settingsDialog(openModal,getSettings().calls,activePhoneRecord()?.settings,opts=>{
+                getSettings().calls=opts;
+                saveSettingsDebounced();
+            });
+            break;
         case 'offline':
             offerOfflineChat();
             break;
@@ -5201,7 +4093,7 @@ async function savePhonePhoto(data, signal) {
 
 function bindPhotoPicker(root) {
     root.querySelector('.pp-photo-attach').addEventListener('click', () => {
-        if (activeReply) return toastr?.info?.('请等对方回复结束或先停止回复');
+        if (activeReply || liveCall) return toastr?.info?.('请等对方回复结束或先停止回复');
         if (composing || !sameChat() || !getActiveCharacter()) return;
         composerPanels?.close(false);
         openPhotoComposer(root);
@@ -5335,7 +4227,7 @@ function openPhotoComposer(root) {
 
 function sendUserSticker(item) {
     if (!getActiveCharacter() || !sameChat() || composing) return;
-    if (activeReply) return toastr?.info?.('请等对方回复结束或先停止回复');
+    if (activeReply || liveCall) return toastr?.info?.('请等对方回复结束或先停止回复');
     const url = stickerUrl(item.url);
     const text = stickerMeaning(item.meaning);
     if (!url || !text) return;
@@ -5413,6 +4305,7 @@ function bindComposerPanels(root) {
             more.setAttribute('aria-expanded', 'true');
             const offline = drawer.querySelector('[data-quick="offline"]');
             offline.hidden = !currentBranch();
+            drawer.querySelector('[data-quick="call"]').hidden = !!currentRecord()?.group || getActiveCharacter()?.kind === 'group';
             // On a linked chat fill the eighth spot with the settings shortcut.
             const moreButton = drawer.querySelector('[data-quick="more"]');
             pages.children[offline.hidden ? 0 : 1].append(moreButton);
@@ -5432,7 +4325,8 @@ function bindComposerPanels(root) {
         if (action === 'close') return close();
         if (!sameChat()) return close(false);
         close(false);
-        if (action === 'packet' || action === 'transfer') openPayForm(action);
+        if (action === 'call') beginCall();
+        else if (action === 'packet' || action === 'transfer') openPayForm(action);
         else if (action === 'packs') openQuickStickerSettings();
         else if (action === 'wallet') openQuickWallet();
         else if (action === 'voice-id') openQuickVoiceEditor();
@@ -5740,7 +4634,7 @@ function getMemoryTokenLimit() {
 
 function defaultMemoryPrompt() {
     if (currentRecord()?.group) return Groups.rules.memory;
-    const selected = phoneSessionActive && isOnPhonePreset() ? getContext().chatCompletionSettings : null;
+    const selected = activePhoneRecord()?.settings;
     return String(selected?.extensions?.[MODULE_NAME]?.memoryPrompt
         || bundledPhonePreset?.extensions?.[MODULE_NAME]?.memoryPrompt || '').trim();
 }
@@ -5750,17 +4644,9 @@ function getMemorySummaryPrompt() {
     return String(getSettings().memorySummaryPrompt || '').trim() || defaultMemoryPrompt();
 }
 
-function getSmsHistoryCount(value = getSettings().smsHistoryCount) {
-    const count = Number(value);
-    return value != null && String(value).trim() && Number.isSafeInteger(count) && count >= 0
-        ? count : DEFAULT_HISTORY_COUNT;
-}
-
-function saveSmsHistoryCount(input) {
-    if (!input) return;
-    const count = getSmsHistoryCount(input.value);
-    input.value = String(count);
-    getSettings().smsHistoryCount = count;
+// Keep old numeric preferences intact on disk. Only an explicit zero opts out.
+function historyEnabled(value = getSettings().smsHistoryCount) {
+    return value !== 0 && value !== '0';
 }
 
 function updateMemoryTokenLimitLabel(n = getMemoryTokenLimit()) {
@@ -5921,10 +4807,10 @@ function renderSegments(rec) {
 function reviewArchivedMessage(message) {
     if (!message?.archivedIn) return;
     const segment = currentBranch()?.segments.find(s => s.id === message.archivedIn);
-    if (!segment || segment.review) return;
+    if (!segment || segment.review || segment.enabled === false) return;
     segment.review = true;
     segment.enabled = false;
-    toastr?.info?.('原文已变化，相关记忆已暂停。可在「记忆」中核对后重新启用。');
+    toastr?.info?.('原文已变化，已改用这段原文。核对后可重新启用摘要。');
 }
 
 function editSegment(segment, rec) {
@@ -5933,7 +4819,7 @@ function editSegment(segment, rec) {
     openModal({
         title: '编辑第 ' + (rec.segments.indexOf(segment) + 1) + ' 段记忆', chatTool: 'branch', okLabel: '保存',
         bodyHtml: `<p class="pp-help">${range}</p>
-            ${segment.review ? '<p class="pp-help">原短信已修改，核对后可重新勾选带入。</p>' : ''}
+            ${segment.review ? '<p class="pp-help">已临时带入这段原文。核对后勾选可恢复摘要，取消勾选并保存则整段停用。</p>' : ''}
             <textarea id="pp-segment-text" rows="11" aria-label="记忆内容">${escapeHtml(segment.text)}</textarea>
             <label class="pp-pin-choice"><input type="checkbox" id="pp-segment-enabled" ${segment.enabled !== false ? 'checked' : ''}> 回复时带入这段记忆</label>
             <p class="pp-help">停用后保留这一段和原始短信，下次压缩不会重复整理它们。</p>`,
@@ -5952,14 +4838,18 @@ function editSegment(segment, rec) {
 
 // Use membership on the original bubbles, not timestamp cutoffs. Backfilled
 // messages, equal timestamps and a refresh between turns are all valid.
+// An intentional opt-out must stay silent. An invalidated summary, on the
+// other hand, falls back to source bubbles until the owner reviews it.
+function reviewSegments(rec) {
+    return new Set((rec?.segments || []).filter(s => s.review).map(s => s.id));
+}
+
 function branchBatch(rec) {
     const messages = rec.messages.filter(m => isSms(m) && !m.archivedIn);
-    const prior = messages.slice(0, phoneTailStart(messages));
-    // A standalone opening does not count as a full exchange.
-    const prefix = prior.some(m => m.role === 'user') ? prior : [];
+    const prefix = messages.slice(0, phoneTailStart(messages));
     return {
-        messages, prefix, transcript: phoneTranscript(prefix),
-        tokenText: messages.map(m => splitTranslation(messageContent(m)).original).join('\n'),
+        messages, prefix, transcript: phoneTranscript(prefix.map(visibleImportMessage)),
+        tokenText: messages.map(visibleImportMessage).map(m => splitTranslation(messageContent(m)).original).join('\n'),
     };
 }
 
@@ -5973,11 +4863,11 @@ function updateBranchButton(rec) {
     }
 }
 
-async function compressBranch(rec, automatic = false) {
+async function compressBranch(rec, automatic = false, handoff = false) {
     if (branchJobs.has(rec) || currentBranch() !== rec || (automatic && rec.autoCompress === false)) return;
     const batch = branchBatch(rec);
     if (!batch.prefix.length) {
-        if (!automatic) toastr?.info?.('保留最近 5 轮原文，目前没有更早的短信');
+        if (!automatic) toastr?.info?.('保留最近 30 条气泡原文，目前没有更早的短信');
         return;
     }
     const key = threadKey();
@@ -5985,7 +4875,7 @@ async function compressBranch(rec, automatic = false) {
         if (!phoneSessionActive || key !== threadKey() || currentBranch() !== rec || (automatic && rec.autoCompress === false)) return false;
         const latest = branchBatch(rec);
         return batch.prefix.every((m, i) => latest.prefix[i] === m)
-            && phoneTranscript(batch.prefix) === batch.transcript;
+            && phoneTranscript(batch.prefix.map(visibleImportMessage)) === batch.transcript;
     };
     branchJobs.add(rec);
     updateBranchButton(rec);
@@ -5993,6 +4883,11 @@ async function compressBranch(rec, automatic = false) {
         const limit = getMemoryTokenLimit();
         const tokens = await countPromptTokens(batch.tokenText);
         if (!valid() || (automatic && tokens <= limit)) return;
+        // A very long tail can exceed the threshold on its own. After the
+        // first segment, batch small additions instead of paying per bubble.
+        if (automatic && !handoff && rec.segments.length && batch.prefix.length < 10
+            && await countPromptTokens(batch.transcript) < limit / 4) return;
+        if (!valid()) return;
         if (!automatic && tokens <= limit && !window.confirm(`当前约 ${tokens} tokens，尚未超过阈值。仍要压缩较早的短信吗？`)) return;
         // The shared prompt normally merges earlier memory. Never feed an
         // earlier segment back into a new one, even with a custom template.
@@ -6031,13 +4926,13 @@ async function updateMemoryStatus() {
     const tokens = await countPromptTokens(batch.tokenText);
     if (thread !== activeThread || getMemoryTokenLimit() !== limit) return;
     if (rec) {
-        status.textContent = `未压缩短信约 ${tokens} tokens · 阈值 ${limit} · ${batch.prefix.length ? '可压缩较早的 ' + batch.prefix.length + ' 条' : '保留最近 5 轮原文'}`;
+        status.textContent = `未压缩短信约 ${tokens} tokens · 阈值 ${limit} · ${batch.prefix.length ? '可压缩较早的 ' + batch.prefix.length + ' 条' : '保留最近 30 条气泡原文'}`;
         return;
     }
     const action = batch.prepared ? '已压缩，保留最近原文'
         : !batch.messages.length ? '暂无新增短信'
-        : !batch.prefix ? '没有更早的轮次，全部保留原文'
-        : tokens > limit ? '将压缩较早内容，保留最近 5 轮原文' : '将写回原文';
+        : !batch.prefix ? '没有更早的气泡，全部保留原文'
+        : tokens > limit ? '将压缩较早内容，保留最近 30 条气泡原文' : '将写回原文';
     status.textContent = `本次待写回短信约 ${tokens} tokens · 阈值 ${limit} · ${action}`;
 }
 
@@ -6049,7 +4944,7 @@ function setPinnedMemory(rec, value) {
 
 function syncMemoryGeneration() {
     delete field('pp-memory-generation').dataset.dirty;
-    const preset = Generation.values(getContext().chatCompletionSettings);
+    const preset = Generation.values(activePhoneRecord()?.settings);
     const edits = Generation.values(getSettings().memoryGeneration || {});
     const common = field('pp-generation-common');
     const extra = field('pp-generation-extra');
@@ -6145,13 +5040,10 @@ function bindMemoryPageEvents(root) {
         const segment = target && rec?.segments[Number(target.dataset.segment)];
         if (segment) editSegment(segment, rec);
     };
-    const countInput = root.querySelector('#pp-history-count');
-    root.querySelector('#pp-history-save')?.addEventListener('click', () => {
-        if (!countInput.reportValidity()) return;
-        saveSmsHistoryCount(countInput);
+    field('pp-history-enabled').onchange = e => {
+        getSettings().smsHistoryCount = e.target.checked ? 'all' : 0;
         persistSettingsNow();
-        toastr?.success?.(getSmsHistoryCount() ? `已保存最近 ${getSmsHistoryCount()} 条短信` : '已关闭近期短信');
-    });
+    };
     root.querySelector('#pp-memory-back')?.addEventListener('click', e => {
         if (e.currentTarget.dataset.origin === 'sms') {
             showView('sms');
@@ -6191,6 +5083,17 @@ function bindMemoryPageEvents(root) {
     root.querySelector('#pp-memory-import-main')?.addEventListener('click', () => {
         if (!saveMemoryGeneration()) return;
         saveMemoryPageForm();
+        // Legacy versions did not keep per-message delivery status. Never
+        // automatically publish these older messages during an upgrade.
+        if (!currentBranch() && currentRecord() && sameChat()) {
+            const prior = phoneVisits.get(activeThread)?.prior;
+            const since = Math.max(mainChatTimeline().importedUntil,getPhoneImportState().lastMsgTs || 0);
+            const older = activeThread.filter(m => prior?.has(m) && isSms(m) && !m.ppFloor && !m.ppQueued
+                && !m.archivedIn && (m.ppLocal || m.ts > since));
+            if (older.length && window.confirm('还有 ' + older.length + ' 条仅保存在手机或无法确认写回状态的旧消息。是否一并导入？取消则只处理当前待写回内容。')) {
+                for (const m of older) m.ppQueued = true;
+            }
+        }
         void importPhoneThreadToMainChat({ force: true });
     });
     root.querySelector('#pp-memory-api-save')?.addEventListener('click', () => {
@@ -6259,8 +5162,7 @@ async function syncMemoryPage() {
     const key = /** @type {HTMLInputElement|null} */ (document.getElementById('pp-memory-api-key'));
     const model = /** @type {HTMLInputElement|null} */ (document.getElementById('pp-memory-api-model'));
 
-    const countInput = document.getElementById('pp-history-count');
-    if (countInput) countInput.value = String(getSmsHistoryCount());
+    field('pp-history-enabled').checked = historyEnabled();
     if (memEl) memEl.dataset.scope = memoryScope();
     if (promptEl && document.activeElement !== promptEl) {
         promptEl.value = getMemorySummaryPrompt();
@@ -6302,7 +5204,6 @@ function saveMemoryPageForm() {
     const ch = getActiveCharacter();
     // An unopened or stale form must never erase saved memory during background imports.
     if (!memEl || memEl.dataset.scope !== memoryScope()) return;
-    saveSmsHistoryCount(document.getElementById('pp-history-count'));
     const promptVal = (promptEl?.value || '').trim();
     if (currentRecord()?.group) currentRecord().group.memoryPrompt = promptVal;
     else s.memorySummaryPrompt = (promptVal && promptVal !== defaultMemoryPrompt())
@@ -6440,8 +5341,7 @@ async function prepareThreadChange() {
         stopModelReply();
     }
     if (!currentRecord() || currentBranch() || !sameChat() || !getSettings().syncMainChat) return true;
-    const visit = phoneVisits.get(activeThread);
-    if (!visit || !activeThread.some(m => isSms(m) && !visit.prior.has(m))) return true;
+    if (!phoneBatch().messages.length) return true;
     const result = await importPhoneThreadToMainChat({ auto: true });
     return result.ok;
 }
@@ -6494,7 +5394,6 @@ async function resumeWindow(rec) {
         if (ctx.groupId) await ctx.openGroupChat(ctx.groupId, id);
         else await ctx.openCharacterChat(id);
         if (!phoneSessionActive || key !== threadKey() || getMainChatId() !== id) return;
-        restorePhonePresetWithRetry();
         switchToThread(rec);
     });
 }
@@ -6508,13 +5407,17 @@ function offerOfflineChat() {
     const rec = currentBranch();
     if (!rec || !sameChat()) return;
     if (activeReply || branchJobs.has(rec)) return toastr?.info?.('请等本轮回复或记忆压缩完成');
+    const review = reviewSegments(rec);
     const count = rec.messages.filter(m => isSms(m) && !m.archivedIn).length;
+    const fallback = rec.messages.filter(m => isSms(m) && review.has(m.archivedIn)).length;
     const segments = rec.segments.filter(s => s.enabled !== false).length;
     openModal({
         title: '到线下互动',
         okLabel: '新建并进入',
         bodyHtml: '<p>将在酒馆为「' + escapeHtml(rec.title) + '」新建主对话，带入支线背景、' + segments
             + ' 段记忆和 ' + count + ' 条未压缩的短信。原主对话保持不变。</p>'
+            + (fallback ? '<p>另有 ' + fallback + ' 条待核对的原文会一并带入，已暂停的旧摘要不会带入。</p>' : '')
+            + (rec.autoCompress !== false && count > 30 ? '<p>超过压缩阈值时会调用压缩模型，写入摘要和最近 30 条气泡原文。</p>' : '')
             + '<p>此窗口将与新主对话连接，之后可来回切换。思考和心理话只留在小手机里。</p>'
             + (pinText(rec.pinnedMemory) ? '<label class="pp-offline-pin"><input id="pp-offline-pin" type="checkbox">同时写入此窗口的置顶记忆</label>' : ''),
         onOk: () => { void connectBranchOffline(rec, !!field('pp-offline-pin')?.checked); },
@@ -6528,7 +5431,8 @@ function offlineSnapshot(rec, includePin) {
     const summary = Branches.memoryText(rec);
     const pin = includePin ? pinText(rec.pinnedMemory) : '';
     const messages = rec.messages.filter(isSms);
-    const raw = phoneTranscript(messages.filter(m => !m.archivedIn).map(visibleImportMessage));
+    const review = reviewSegments(rec);
+    const raw = phoneTranscript(messages.filter(m => !m.archivedIn || review.has(m.archivedIn)).map(visibleImportMessage));
     const inner = [pin && '【置顶记忆】\n' + pin, summary && '【短信摘要】\n' + summary,
         raw && '【最近短信原文】\n' + raw].filter(Boolean).join('\n\n') || '此前暂无短信。';
     const until = messages.reduce((latest, m) => Math.max(latest, Number(m.ts) || 0), 0);
@@ -6553,6 +5457,10 @@ async function connectBranchOffline(rec, includePin = false) {
     const current = () => phoneSessionActive && !closingPhone && key === threadKey() && currentBranch() === rec;
     let connected = false;
     try {
+        // A manual send, restored branch or changed threshold may not have
+        // run the post-reply check yet. A failed summary leaves the raw text.
+        await compressBranch(rec, true, true);
+        if (!current() || busy() || getMainChatId() !== original) return;
         const snapshot = offlineSnapshot(rec, includePin);
         const { summary, until, inner, scenario } = snapshot;
         const sameSource = () => current() && !busy() && getMainChatId() === original
@@ -6568,7 +5476,7 @@ async function connectBranchOffline(rec, includePin = false) {
             const chat = [
                 { chat_metadata: metadata, user_name: 'unused', character_name: 'unused' },
                 { name: 'Phone', is_user: false, is_system: false, send_date: Date.now(), mes: wrapPhoneBlockForMainChat(inner),
-                    extra: { pocket_phone: true, pocket_phone_import: true, pocket_phone_import_mode: 'branch',
+                    extra: { pocket_phone: true, pocket_phone_import: true, pocket_phone_import_mode: 'branch', pocket_phone_batch: rec.id,
                         pocket_phone_thread: rec.id, pocket_phone_until: until, pocket_phone_round: true } },
             ];
             const result = await fetch(group ? '/api/chats/group/save' : '/api/chats/save', {
@@ -6596,6 +5504,7 @@ async function connectBranchOffline(rec, includePin = false) {
         rec.kind = 'linked';
         rec.mainChatId = id;
         rec.renamed = true;
+        markDelivered(rec.messages.filter(isSms), rec.id);
         phoneVisits.delete(rec.messages);
         bindThread(key, bag, rec);
         const ov = getCharacterOverride(key);
@@ -6603,8 +5512,10 @@ async function connectBranchOffline(rec, includePin = false) {
         else (ov.memoryByChat ??= {})[id] = summary;
         const state = rec.group ? (rec.group.importState = {}) : ((ov.importStateByChat ??= {})[id] = {});
         Object.assign(state, {
-            lastMemoryFp: fingerprintText(summary), lastMsgTs: until, lastSessionFp: fingerprintText(inner),
+            lastMsgTs: until, lastSessionFp: fingerprintText(inner),
+            lastPinFp: includePin ? fingerprintText(rec.pinnedMemory) : '',
         });
+        rememberMemory(summary,state);
         pendingOfflineChats.delete(rec);
         persistSettingsNow();
         connected = true;
@@ -6648,7 +5559,7 @@ function newGroupDialog() {
             <label>群聊名称<input type="text" maxlength="64" id="pp-window-name" placeholder="输入群名"></label>
             <label>群聊补充设定 · 选填<textarea id="pp-window-scene" rows="5" placeholder="群的用途、成员关系或其他要求"></textarea></label>
             <label id="pp-group-first">开场短信 · 选填<textarea id="pp-window-opening" rows="2" placeholder="每行填写 姓名：内容，留空可让群里的人先发"></textarea></label>
-            <p class="pp-help">连接主对话会共享剧情并沿用写回设置。独立群聊仅使用本窗口的背景与记忆。创建时不会请求模型。</p>`,
+            <p class="pp-help">连接主对话会共享线下剧情，只带入本窗口写回的短信。独立群聊仅使用本窗口的背景与记忆。创建时不会请求模型。</p>`,
         onOk() {
             const title = field('pp-window-name').value.trim(), scene = field('pp-window-scene').value.trim();
             if (!title) { field('pp-window-name').focus(); return false; }
@@ -6918,9 +5829,13 @@ function groupMemberEditor(rec, m) {
             item.aliases = [...new Set([...(dest?.aliases || []), ...aliases])];
             if (old && name !== old) {
                 for (const msg of rec.messages) {
-                    if (msg.speaker === old) { reviewArchivedMessage(msg); msg.speaker = name; }
+                    if (msg.speaker !== old && msg.recipient !== old && !(msg.quote?.group && msg.quote.name === old)) continue;
+                    const revise = prepareFloorEdit([msg]);
+                    reviewArchivedMessage(msg);
+                    if (msg.speaker === old) msg.speaker = name;
                     if (msg.recipient === old) msg.recipient = name;
                     if (msg.quote?.group && msg.quote.name === old) msg.quote.name = name;
+                    revise?.([msg]);
                 }
                 if (currentQuote?.group && currentQuote.name === old) setQuote({ ...currentQuote, name });
             }
@@ -6967,8 +5882,10 @@ function fixSpeaker(msg) {
             const name = Groups.resolver({ ...rec.group, locked:false }, getActiveUserInfo().name)(field('pp-speaker').value.trim());
             if (!name) { toastr?.warning?.('请输入有效的发言人姓名'); return false; }
             Groups.add(rec.group, name, true);
+            const revise = prepareFloorEdit([msg]);
             msg.speaker = name;
             reviewArchivedMessage(msg);
+            revise?.([msg]);
             persistThread();
             renderMessages();
         },
@@ -8781,6 +7698,8 @@ function bindBubbleInteractions(root) {
     });
 
     box.addEventListener('click', e => {
+        const callCard = e.target.closest('[data-call-record]');
+        if (callCard) return callRecord(Number(callCard.dataset.callRecord));
         const person = e.target.closest('[data-sender]');
         if (person && currentRecord()?.group) {
             const rec = currentRecord();
@@ -8929,6 +7848,7 @@ function editBubbleAt(idx) {
                 toastr?.warning?.('内容不能为空');
                 return false;
             }
+            const revise = prepareFloorEdit([msg]);
             if (photo) {
                 msg.photoSummary = trimmed;
                 if (msg.photoPath) msg.photoSeen = true;
@@ -8948,6 +7868,7 @@ function editBubbleAt(idx) {
                 msg.text = trimmed;
             }
             reviewArchivedMessage(msg);
+            revise?.([msg]);
             if (msg.pending) queueMicrotask(() => idleReply.restart());
             persistThread();
             renderMessages();
@@ -8981,6 +7902,7 @@ function deleteBubbleAt(idx) {
         : msg.photoPath ? '删除这条照片消息？酒馆图片库中的文件会保留。' : '删除这条消息？';
     if (!isReplyFailure(msg) && !window.confirm(prompt)) return;
     if (voicePlayback?.message === msg) stopVoice();
+    prepareFloorEdit([msg])?.([]);
     reviewArchivedMessage(msg);
     activeThread.splice(idx, 1);
     syncComposerHint();
@@ -9083,23 +8005,31 @@ async function rerollBubbleAt(idx) {
 
 function collectPendingUserTexts(onlyPending = false) {
     const pending = [];
+    const visit = phoneVisits.get(activeThread);
+    const delivered = m => m.ppFloor || (!m.ppQueued && !m.ppLocal && visit?.prior.has(m)
+        && !currentBranch() && currentRecord() && m.ts && m.ts <= getPhoneImportState().lastMsgTs);
     for (let i = activeThread.length - 1; i >= 0; i--) {
         const m = activeThread[i];
         if (isReply(m)) break;
-        if (m.role === 'user' && m.pending) pending.unshift(messageContent(m));
+        if (m.role === 'user' && m.pending && !delivered(m)) pending.unshift(messageContent(m));
     }
     // 兼容：末尾用户都没标 pending 时，仍收集末尾连续用户（点「请求回复」）
     if (onlyPending || pending.length) return pending;
     for (let i = activeThread.length - 1; i >= 0; i--) {
         const m = activeThread[i];
         if (isReply(m)) break;
-        if (m.role === 'user') pending.unshift(messageContent(m));
+        if (m.role === 'user' && !delivered(m)) pending.unshift(messageContent(m));
     }
     return pending;
 }
 
-function formatHistoryLine(message, userName, charName) {
-    const text = stripI18nForHistory(messageContent(message));
+function promptHistoryText(message) {
+    const includeSound = !message.callId || getSettings().calls?.sounds !== false;
+    return stripI18nForHistory(messageContent(message, includeSound));
+}
+
+function formatHistoryLine(message, userName, charName, text = stripI18nForHistory(messageContent(message))) {
+    if (message.callId && (message.callStart || message.status)) return text;
     if (message.role === 'user' && message.quote?.text && (!message.recall || message.recall === 'local')) return text;
     return `${message.role === 'user' ? userName : message.speaker || charName}: ${text}`;
 }
@@ -9118,59 +8048,206 @@ function mainChatTime(row, ctx) {
     return time;
 }
 
-function mainChatPositions() {
-    if (currentBranch()) return [];
-    const ctx = getContext();
-    const chat = ctx.chat || [];
-    const threadId = getSettings().threadStore?.[boundCharacterKey || threadKey()]?.activeId;
-    const positions = [];
-    let through = 0;
-    let imported = null;
-    for (const row of chat) {
-        if (row.extra?.pocket_phone_import) {
-            if ((!currentRecord()?.group && !row.extra.pocket_phone_thread) || row.extra.pocket_phone_thread === threadId) {
-                through = Math.max(through, Number(row.extra.pocket_phone_until) || 0);
-                imported = row;
-            }
+function isOwnPhoneFloor(row, rec) {
+    const extra = row.extra;
+    return !!extra?.pocket_phone_import && (extra.pocket_phone_thread
+        ? extra.pocket_phone_thread === rec?.id : !rec?.group);
+}
+
+function floorKey(row) {
+    return row.extra.pocket_phone_batch || 'legacy-' + (row.extra.pocket_phone_until || row.send_date);
+}
+
+// Only read the current host's actual rows. Hidden/deleted imports remain
+// delivered, but can never be recreated from the local ledger on an ordinary turn.
+function mainChatTimeline(cutoff = 0) {
+    const ctx = getContext(), rec = currentRecord();
+    const history = [], imports = [], positions = [], batches = new Set(), futureBatches = new Set();
+    let importedUntil = 0, pastCutoff = false;
+    for (const row of rec?.kind === 'branch' ? [] : ctx.chat || []) {
+        const extra = row.extra;
+        const own = isOwnPhoneFloor(row, rec);
+        if (extra?.pocket_phone_import && !own) continue;
+        const time = (own && Number(extra.pocket_phone_until)) || mainChatTime(row, ctx);
+        if (cutoff && (pastCutoff || time > cutoff || (own && time === cutoff))) {
+            pastCutoff = true;
+            if (own && !row.is_system) futureBatches.add(floorKey(row));
             continue;
         }
-        if (row.is_system || row.extra?.type === 'comment' || !row.mes?.trim()) continue;
-        through = Math.max(through, mainChatTime(row, ctx));
-        if (through) positions.push({ row, through, imported });
-        imported = null;
+        if (own) {
+            importedUntil = Math.max(importedUntil, time);
+            batches.add(floorKey(row));
+        }
+        if (row.is_system || extra?.type === 'comment' || !row.mes?.trim()) continue;
+        if (own) imports.push(row);
+        // An older unsynced visit may predate a later successful phone floor.
+        if (time) positions.push({row, through:time});
+        history.push(row);
     }
-    return positions;
+    return {history, imports, positions, batches, futureBatches, importedUntil, pastCutoff};
 }
 
 function smsPromptParts(historyEnd) {
-    const limit = getSmsHistoryCount();
-    const branch = currentBranch();
-    // A replay inside a segment cannot use that summary (it knows the
-    // future). Supply the earlier raw messages of that segment instead.
-    const segmented = branch || currentRecord()?.kind === 'linked';
-    const replaySegment = segmented && activeThread[historyEnd]?.archivedIn;
-    const recent = limit ? activeThread.slice(0, historyEnd)
-        .filter(m => isSms(m) && (!segmented || !m.archivedIn || m.archivedIn === replaySegment)).slice(-limit) : [];
+    const rec = currentRecord(), branch = currentBranch();
+    const replaySegment = activeThread[historyEnd]?.archivedIn;
     const replay = activeThread.slice(historyEnd).some(isReply);
     const cutoff = replay ? Number(activeThread[historyEnd]?.ts) : 0;
-    const positions = recent.length || cutoff ? mainChatPositions() : [];
-    const future = new Set(cutoff ? positions.filter(p => p.through > cutoff).map(p => p.row) : []);
-    const before = new Map();
-    const tail = [];
+    const timeline = mainChatTimeline(cutoff);
+    const { positions, batches } = timeline;
+    const before = new Map(), tail = [];
+    const visit = phoneVisits.get(activeThread);
+    const state = !branch && rec ? getPhoneImportState() : {};
+    const through = Math.max(timeline.importedUntil, cutoff ? 0 : state.lastMsgTs || 0);
+    const review = reviewSegments(rec);
+    const recent = historyEnabled() ? activeThread.slice(0, historyEnd).filter(m => {
+        if (!isSms(m)) return false;
+        if (m.archivedIn && !review.has(m.archivedIn) && (m.archivedIn !== replaySegment
+            || rec?.segments?.some(s => s.id === m.archivedIn && s.enabled === false))) return false;
+        if (branch) return true;
+        if (m.ppFloor) return timeline.futureBatches.has(m.ppFloor) && m.ts <= cutoff;
+        if (m.ppQueued) return !batches.has(m.ppQueued);
+        return m.ppLocal || !through || m.ts > through || (visit && !visit.prior.has(m));
+    }) : [];
     let pos = 0;
     for (const message of recent) {
         while (pos < positions.length && positions[pos].through < message.ts) pos++;
-        if (!message.ts || pos === positions.length || future.has(positions[pos].row)) {
+        if (!message.ts || pos === positions.length || (visit && !visit.prior.has(message) && !replay)) {
             tail.push(message);
             continue;
         }
-        // Place older SMS just before the first later main-chat entry. Leave only
-        // the latest uninterrupted SMS exchange in the preset's closing slot.
-        const anchor = positions[pos];
+        const anchor = positions[pos].row;
         if (!before.has(anchor)) before.set(anchor, []);
         before.get(anchor).push(message);
     }
-    return { before, tail, future, recent };
+    return { ...timeline, before, tail, recent, state };
+}
+
+// A phone edit is an overlay for phone requests only. Patches never modify
+// the saved host message. If someone has since edited the same text in Tavern,
+// the new host version wins. Offsets distinguish identical repeated lines.
+function revisedFloor(row, rec) {
+    let body = row.mes;
+    for (const patch of rec?.floorChanges?.[floorKey(row)] || []) {
+        const {at, size, hash, text} = patch;
+        if (getStringHash(body.slice(at, at + size)) !== hash) {
+            // A host edit before this line may have shifted it. Re-anchor
+            // only an unambiguous unchanged line, never overwrite an edit.
+            const offsets = [];
+            for (let i = body.indexOf('\n'); i >= 0; i = body.indexOf('\n', i+1)) {
+                if (body[i+1+size] === '\n' && getStringHash(body.slice(i+1,i+1+size)) === hash) offsets.push(i+1);
+            }
+            if (offsets.length !== 1) break;
+            body = body.slice(0,offsets[0]) + text + body.slice(offsets[0]+size);
+            continue;
+        }
+        body = body.slice(0,at) + text + body.slice(at + size);
+    }
+    return body;
+}
+
+function prepareFloorEdit(old) {
+    const rec = currentRecord();
+    if (!rec || rec.kind === 'branch' || !old.length) return;
+    const first = old[0];
+    const visit = phoneVisits.get(activeThread);
+    if (first.ppQueued || first.ppLocal || (!first.ppFloor && visit && !visit.prior.has(first))) return;
+    if (first.archivedIn && rec.segments?.some(s => s.id === first.archivedIn && s.enabled === false && !s.review)) return;
+    const {imports} = mainChatTimeline();
+    const row = imports.find(r => first.ppFloor ? floorKey(r) === first.ppFloor
+        : first.ts && first.ts <= Number(r.extra.pocket_phone_until || r.send_date));
+    if (!row) return;
+    const key = floorKey(row);
+    const body = revisedFloor(row, rec);
+    const previous = imports[imports.indexOf(row)-1]?.extra.pocket_phone_until || 0;
+    const source = activeThread.filter(m => isSms(m) && (m.ppFloor ? m.ppFloor === key :
+        !m.ppQueued && !m.ppLocal && m.ts > previous && m.ts <= row.extra.pocket_phone_until));
+    const render = rows => phoneTranscript(rows.map(visibleImportMessage)).replaceAll('{{', '{\u200B{');
+    const start = body.indexOf('【最近短信原文】\n');
+    const rawStart = start >= 0 ? start : body.indexOf('<phone>\n');
+    const match = render(old);
+    const index = source.indexOf(first);
+    const after = source.slice(index + old.length);
+    // Match from the end so a compressed prefix does not disturb the offset.
+    let at = body.lastIndexOf('\n' + match + '\n') + 1;
+    for (const later of after) {
+        if (render([later]) === match) at = body.lastIndexOf('\n' + match + '\n',at-2) + 1;
+    }
+    let size = match.length, prefix, suffix;
+    if (at < rawStart || !at) {
+        const summary = body.match(/【短信摘要】\n[\s\S]*?(?=\n\n【最近短信原文】\n|\n<\/phone>)/);
+        if (!summary || index < 0) {
+            toastr.info('对应楼层已被编辑，小手机将保留酒馆手改的版本');
+            return;
+        }
+        const raw = body.split('【最近短信原文】\n')[1]?.split('\n</phone>')[0];
+        let cut = source.length;
+        if (raw) {
+            if (row.extra.pocket_phone_import_mode === 'branch') {
+                const review = reviewSegments(rec);
+                cut = source.findIndex(m => !m.archivedIn || review.has(m.archivedIn));
+                if (cut < 0) cut = source.length;
+            } else cut = phoneTailStart(source);
+        }
+        if (index >= cut) {
+            toastr.info('该条原文已在酒馆修改，小手机将使用酒馆手改的版本');
+            return;
+        }
+        // Rebuild only the invalidated summary, retaining manual tail edits.
+        const visible = m => !m.archivedIn || rec.segments?.some(s => s.id === m.archivedIn && (s.enabled !== false || s.review));
+        prefix = source.slice(0,index).filter(visible);
+        suffix = source.slice(index+old.length,cut).filter(visible);
+        at = summary.index;
+        size = summary[0].length;
+    }
+    const patch = {at, size, hash:getStringHash(body.slice(at,at+size))};
+    let applied = false;
+    return replacements => {
+        if (!applied) {
+            ((rec.floorChanges ??= {})[key] ??= []).push(patch);
+            applied = true;
+            toastr.info('已更新小手机后续使用的记忆，酒馆原楼层保留不变');
+        }
+        for (const m of replacements) {
+            m.ppFloor = key;
+            visit?.prior.add(m);
+        }
+        patch.text = prefix ? render([...prefix,...replacements,...suffix]) : render(replacements);
+    };
+}
+
+function projectedHistory(parts, rec, summary, pin) {
+    const {state, pastCutoff, imports} = parts;
+    const lastSummary = imports.findLast(r => ['branch','memory'].includes(r.extra.pocket_phone_import_mode));
+    const unchanged = summary && matchesMemory(summary,state);
+    if (unchanged || pastCutoff) summary = '';
+    const history = parts.history.map(row => {
+        if (!row.extra?.pocket_phone_import) return row;
+        let mes = revisedFloor(row, rec);
+        const savedPin = mes.match(/<phone>\n【置顶记忆】\n([\s\S]*?)(?=\n\n【(?:短信摘要|最近短信原文)】|\n<\/phone>)/)?.[1];
+        if (savedPin && pin) {
+            if (savedPin === pin.replaceAll('{{','{\u200B{') || state.lastPinFp === fingerprintText(pin)) pin = '';
+            else mes = mes.replace('【置顶记忆】\n' + savedPin, '');
+        }
+        if (summary && row === lastSummary) {
+            const literal = summary.replaceAll('{{','{\u200B{');
+            const old = mes.match(/【短信摘要】\n([\s\S]*?)(?=\n\n【最近短信原文】|\n<\/phone>)/)?.[1];
+            if (old === literal || mes.includes('<phone>\n' + literal + '\n</phone>')) summary = '';
+            else if (old && state.lastMemoryFp && !phoneVisits.get(activeThread)?.prepared) {
+                if (matchesMemory(old,state)) {
+                    mes = mes.replace('【短信摘要】\n' + old, () => '【短信摘要】\n' + literal);
+                } else toastr.warning('两边的摘要都有修改，本轮使用酒馆楼层，手机摘要保留在记忆管理中');
+                summary = '';
+            }
+        }
+        if (mes === row.mes) return row;
+        const projected = {...row, mes};
+        if (parts.before.has(row)) {
+            parts.before.set(projected,parts.before.get(row));
+            parts.before.delete(row);
+        }
+        return projected;
+    });
+    return {history, summary, pin};
 }
 
 // Old presets predate the pin slot. Check definitions, not enabled rows,
@@ -9182,73 +8259,18 @@ function legacyPinnedMemory(settings, data) {
     return managed ? '' : data.phonePinnedMemory;
 }
 
-// Work on the prompt copy only. Walk backwards so identical lines in the main
-// chat match their own occurrence even when the host trims the oldest history.
-function orderSmsInPrompt(messages, data) {
-    const pin = legacyPinnedMemory(getContext().chatCompletionSettings, data).replaceAll('{{', '{\u200B{');
-    if (pin && !messages.some(m => typeof m.content === 'string' && m.content.includes(pin))) {
-        messages = [{ role: 'system', content: pin }, ...messages];
+function withPhoneBackground(messages, data) {
+    const pin = legacyPinnedMemory(data.preset || activePhoneRecord()?.settings, data).replaceAll('{{', '{\u200B{');
+    const scene = data.offlineScene;
+    const result = messages.slice();
+    if (pin && !result.some(m => m.content.includes(pin))) result.unshift({ role: 'system', content: pin });
+    if (scene && !result.some(m => m.content.includes(scene))) {
+        result.push({ role: 'system', content: '【最初相识时的背景】\n' + scene });
     }
-    const chat = getContext().chat || [];
-    if (!chat.length) return messages;
-    const before = data?.smsBefore;
-    // Each captured main-chat entry has its original slot. Match from the end
-    // (including repeated lines); an existing import is a second possible anchor
-    // when Tavern has reformatted the next line or attached media to it.
-    const byText = new Map();
-    const imports = new Set();
-    for (const row of chat) {
-        const raw = String(row.mes || '').trim();
-        if (!raw || row.is_system) continue;
-        if (row.extra?.pocket_phone_import && (row.extra.pocket_phone_thread ? row.extra.pocket_phone_thread === currentRecord()?.id : !currentRecord()?.group)) imports.add(raw);
-        if (!before?.size && !data?.futureMainRows?.size) continue;
-        for (const text of row.name ? [raw, row.name + ': ' + raw] : [raw]) {
-            if (!byText.has(text)) byText.set(text, []);
-            byText.get(text).push(row);
-        }
+    if (scene || data.smsBefore?.size || data.hasPhoneFloor) {
+        result.push({ role: 'system', content: '主聊和短信是同一段连续经历。相识设定只描述起点，身份、关系、约定和已发生的事以后续对话为准。历史里的线上、线下切换只适用于当时。' });
     }
-    const start = messages.findIndex(m => m.content?.trimEnd?.().endsWith('<ChatHistory>'));
-    const end = messages.findIndex((m, i) => i > start && m.content?.trimStart?.().startsWith('</ChatHistory>'));
-    const slots = new Map();
-    const skip = new Set();
-    for (let i = (end < 0 ? messages.length : end) - 1; i > start; i--) {
-        const content = messages[i].content;
-        const text = typeof content === 'string' ? content.trim()
-            : content?.find?.(part => part.type === 'text')?.text?.trim();
-        if (!text) continue;
-        const raw = text.replace(/^Phone:\s*/u, '');
-        const imported = imports.has(raw);
-        if (imported) skip.add(i);
-        const list = byText.get(imported ? raw : text);
-        while (list?.length && slots.has(list.at(-1))) list.pop();
-        if (list?.length) {
-            const row = list.pop();
-            slots.set(row, i);
-            if (data?.futureMainRows?.has(row)) skip.add(i);
-        }
-    }
-    const insert = new Map();
-    // Anchor a trimmed segment at the beginning of retained history. Keep
-    // subsequent segments in order even when a host regex has changed a line.
-    let slot = start + 1;
-    for (const [position, sms] of before || []) {
-        slot = Math.max(slot, slots.get(position.row) ?? slots.get(position.imported) ?? 0);
-        if (!insert.has(slot)) insert.set(slot, []);
-        insert.get(slot).push(...sms);
-    }
-    const ordered = [];
-    for (const [i, message] of messages.entries()) {
-        const sms = insert.get(i);
-        if (sms) ordered.push({ role: 'system', content: '<phone>\n' + phoneTranscript(sms, data.clock?.labels) + '\n</phone>' });
-        if (!skip.has(i)) ordered.push(message);
-    }
-    // The alternate phone preset omits Tavern's scenario marker. Use the live
-    // override so edits (including clearing it) take effect after the transition.
-    const scene = data?.offlineScene;
-    if (scene && !ordered.some(m => typeof m.content === 'string' && m.content.includes(scene))) {
-        ordered.unshift({ role: 'system', content: '【相识背景，以后续实际互动为准】\n' + scene });
-    }
-    return ordered;
+    return result;
 }
 
 function getPhoneMemorySummary(key = boundCharacterKey || threadKey(), chatId = getMainChatId()) {
@@ -9282,11 +8304,14 @@ function phoneDataForTurn(userBundle, historyEnd, stickers = characterStickerCat
 
     const parts = smsPromptParts(historyEnd);
     const branch = currentBranch();
-    const summary = branch ? Branches.memoryText(branch, historyEnd) : getPhoneMemorySummary();
+    const note = pinText(rec?.pinnedMemory);
+    const {history, summary, pin} = branch
+        ? {summary:Branches.memoryText(branch, historyEnd), pin:note}
+        : projectedHistory(parts, rec, getPhoneMemorySummary(), note);
     const user = getActiveUserInfo().name;
     const char = getActiveCharacter()?.name || '角色';
     const clock = getSettings().realTimeAwareness === true ? smsClock(parts.recent) : null;
-    const historyLines = parts.tail.map(m => (clock?.labels.get(m) || '') + formatHistoryLine(m, user, char));
+    const historyLines = parts.tail.map(m => (clock?.labels.get(m) || '') + formatHistoryLine(m, user, char, promptHistoryText(m)));
     const direct = currentUsers.length === users.length ? currentUsers.map(m =>
         m.recall === 'hidden' || m.stickerUrl || m.photoPath || m.recipient ? '' : m.text) : users;
     const previous = branch ? activeThread.slice(0,historyEnd).filter(isSms) : [];
@@ -9298,19 +8323,22 @@ function phoneDataForTurn(userBundle, historyEnd, stickers = characterStickerCat
             : { Language: getLanguageMacroValue() }),
         phoneHistory: historyLines.join('\n'),
         ...(group ? { phoneGroupMentions: Groups.mentionTargets(group, user, direct) } : {}),
+        scanHistory: [
+            ...parts.tail.filter(m => !m.callStart && !m.status).map(m => ({
+                name:m.role === 'user' ? user : m.speaker || char, user:m.role === 'user', text:promptHistoryText(m),
+            })),
+            ...users.map(text => ({name:user, user:true, text})),
+        ],
         ...(branch ? {
             historyLines,
-            scanHistory: [
-                ...parts.tail.map(m => ({name: m.role === 'user' ? user : m.speaker || char,
-                    user: m.role === 'user', text: stripI18nForHistory(messageContent(m))})),
-                ...users.map(text => ({name:user, user:true, text})),
-            ],
             scanLength: previous.length + users.length,
             previousEffects: previous.findLast(m => m.wiEffects)?.wiEffects,
         } : {}),
-        smsBefore: parts.before,
-        futureMainRows: parts.future,
-        phonePinnedMemory: pinText(currentRecord()?.pinnedMemory),
+        smsBefore: new Map([...parts.before].map(([row, sms]) => [row, phoneTranscript(sms, clock?.labels)])),
+        smsTail: parts.tail.map((m,i) => ({ role: m.role === 'user' ? 'user' : 'assistant', content: historyLines[i] })),
+        hasPhoneFloor: !!parts.imports.length,
+        mainHistory: history,
+        phonePinnedMemory: pin,
         phoneMemory: summary,
         offlineScene: currentRecord()?.kind === 'linked' ? getContext().chatMetadata?.scenario?.trim() : '',
         branch,
@@ -9328,7 +8356,7 @@ function memoryConnectionKey(s, url, key) {
 async function generateViaMemoryModel(prompt) {
     const messages = [{ role: 'user', content: prompt }];
     const s = getSettings();
-    const settings = Generation.withOverrides(getContext().chatCompletionSettings, s.memoryGeneration);
+    const settings = Generation.withOverrides(phoneParameters(), s.memoryGeneration);
     const isolated = s.memoryApiMode === 'custom';
     let out = '';
     const append = delta => { out += delta; };
@@ -9373,7 +8401,7 @@ async function autoSummarizePhoneMemory() {
         return;
     }
     if (!batch.prefix) {
-        toastr?.info?.(batch.messages.length ? '本次只有最近 5 轮和待回复消息，全部保留原文' : '本次没有待压缩的短信');
+        toastr?.info?.(batch.messages.length ? '本次不超过 30 条气泡，全部保留原文' : '本次没有待压缩的短信');
         return;
     }
     const btn = /** @type {HTMLButtonElement|null} */ (document.getElementById('pp-memory-compress'));
@@ -9393,7 +8421,7 @@ async function autoSummarizePhoneMemory() {
         }
         if (thread !== activeThread || getMainChatId() !== scope || !samePhoneBatch(batch)) return;
         const before = getPhoneMemorySummary(ch.key, scope);
-        const ask = buildMemoryCompressAsk(batch.prefix, before);
+        const ask = buildMemoryCompressAsk(batch.prefix, uncommittedMemory(before));
         const summary = await generateViaMemoryModel(ask);
         if (!summary) throw new Error('模型未返回摘要');
         if (thread !== activeThread || scope !== getMainChatId() || ch.key !== threadKey()
@@ -9496,48 +8524,21 @@ function groupSceneForTurn(rec) {
         .replace(/{{(char|user)}}/gi, (_, k) => k.toLowerCase() === 'char' ? getActiveCharacter().name : getActiveUserInfo().name) : '';
 }
 
-function adaptGroupCollection(pm, data) {
-    if (!data?.group || !pm?.getPromptCollection) return () => {};
-    const original = pm.getPromptCollection;
-    const own = Object.hasOwn(pm, 'getPromptCollection');
-    const adapted = function(type) {
-        const result = original.call(this, type);
-        if (phoneTurnData === data && (!type || type === 'quiet')) {
-            for (const prompt of result.collection) {
-                const next = Groups.adapt(prompt, data.group.rules);
-                if (next !== prompt) Object.assign(prompt, next);
-            }
-        }
-        return result;
-    };
-    pm.getPromptCollection = adapted;
-    return () => {
-        if (pm.getPromptCollection !== adapted) return;
-        if (own) pm.getPromptCollection = original;
-        else delete pm.getPromptCollection;
-    };
-}
-
-/**
- * 独立窗口只读静态角色资料和角色绑定世界书，用本窗口短信扫描。连接主聊时才运行酒馆的 dryRun。
- * @param {AbortSignal} [signal]
- * @returns {Promise<object[]>}
- */
 async function assembleMessagesFromPhonePreset(signal) {
-    ensurePhonePresetForGenerate();
     const ctx = getContext();
-    if (phoneSessionActive && !isOnPhonePreset()) {
-        throw new PhoneReplyError('请先在小手机预设页选择含 {{phoneInput}} 的短信预设');
-    }
-    if (currentBranch() || phoneTurnData?.branch) {
-        if (!phoneTurnData?.branch || currentBranch() !== phoneTurnData.branch) throw new PhoneReplyError('窗口已切换，请重新发送');
-        const pm = getPromptManager();
-        const order = pm?.getPromptOrderForCharacter(pm.activeCharacter);
-        const settings = pm?.serviceSettings || ctx.chatCompletionSettings;
+    const data = phoneTurnData;
+    const working = workingPreset(data);
+    if (!working) throw new PhoneReplyError('请先在小手机预设页选择预设');
+    const { settings, order } = working;
+    const onTrim = count => toastr.warning('已达到小手机预设的上下文上限，本轮精简了最早的 ' + count + ' 条记录，原记录仍保留');
+    const overflow = '小手机上下文不足，请提高上下文长度、减少预留回复长度或压缩早期记录';
+    data.preset = settings;
+    data.parameters = phoneParameters(settings);
+    if (currentBranch() || data.branch) {
+        if (!data.branch || currentBranch() !== data.branch) throw new PhoneReplyError('窗口已切换，请重新发送');
         const prompts = settings?.prompts;
         if (!order?.length || !prompts?.length) throw new PhoneReplyError('请先在预设页选择小手机预设');
         const card = ctx.groupId ? getActiveCharacter() : ctx.characters[ctx.characterId];
-        const data = phoneTurnData;
         const user = getActiveUserInfo();
         if (card?.avatar && ctx.loadWorldInfo) {
             data.wiFormat = settings.wi_format;
@@ -9556,61 +8557,30 @@ async function assembleMessagesFromPhonePreset(signal) {
             if (currentBranch() !== data.branch) throw new PhoneReplyError('窗口已切换，请重新发送');
         }
         try {
-            const messages = Branches.branchMessages({ prompts: data.group ? prompts.map(p => Groups.adapt(p, data.group.rules)) : prompts, order, card, user,
+            const messages = Branches.branchMessages({ prompts, order, card, user,
                 legacyPin: legacyPinnedMemory(settings, data),
                 data, scene: data.branch.scene });
-            return messages;
-        } catch {
+            return await waitForReplyStep(Branches.fitHistory(messages, {
+                ctx, settings, signal, onTrim, history: new Set(data.smsTail),
+            }), signal);
+        } catch (error) {
+            if (signal?.aborted) throw error;
+            if (error.message === 'contextLimit') throw new PhoneReplyError(overflow);
             throw new PhoneReplyError('支线无法装配当前预设，请检查是否启用了含 {{phoneInput}} 的条目');
         }
     }
-    if (typeof ctx.generate !== 'function') {
-        throw new PhoneReplyError('当前酒馆未提供生成接口，无法装配预设');
-    }
-
-    /** @type {any[]|null} */
-    let captured = null;
-
-    const onPromptReady = (data) => {
-        if (data?.dryRun === false) return;
-        if (Array.isArray(data?.chat) && data.chat.length) {
-            captured = data.chat;
-        }
-    };
-    const onAfterData = (generateData, dryRun) => {
-        if (dryRun === false) return;
-        if (Array.isArray(generateData?.prompt) && generateData.prompt.length) {
-            captured = generateData.prompt;
-        }
-    };
-
-    const restore = phoneTurnData?.group ? adaptGroupCollection(getPromptManager(), phoneTurnData) : null;
-    eventSource.on(event_types.CHAT_COMPLETION_PROMPT_READY, onPromptReady);
-    eventSource.on(event_types.GENERATE_AFTER_DATA, onAfterData);
     try {
-        await waitForReplyStep(ctx.generate('quiet', {
-            quietToLoud: false,
-            skipWIAN: false,
-            force_name2: true,
-        }, true), signal);
-    } finally {
-        restore?.();
-        eventSource.removeListener(event_types.CHAT_COMPLETION_PROMPT_READY, onPromptReady);
-        eventSource.removeListener(event_types.GENERATE_AFTER_DATA, onAfterData);
+        return await waitForReplyStep(linkedMessages({
+            ctx, fields: TavernHost.getCharacterCardFields(), world: TavernWorldInfo, settings, order,
+            data, user: getActiveUserInfo().name, char: getActiveCharacter()?.name || '',
+            background: withPhoneBackground, signal, onTrim,
+        }), signal);
+    } catch (error) {
+        if (signal?.aborted) throw error;
+        if (error.message === 'phoneInput') throw new PhoneReplyError('请在小手机预设中启用含 {{phoneInput}} 的条目');
+        if (error.message === 'contextLimit') throw new PhoneReplyError(overflow);
+        throw new PhoneReplyError('小手机预设装配失败，请检查条目和世界书');
     }
-
-    if (!Array.isArray(captured) || !captured.length) {
-        throw new PhoneReplyError('预设未生成消息列表，请检查酒馆主 API 和小手机预设');
-    }
-
-    return orderSmsInPrompt(captured.filter(m => m && typeof m === 'object' && m.role), phoneTurnData)
-        .map(m => {
-            /** @type {{ role: string, content: any, name?: string }} */
-            const out = { role: m.role, content: m.content };
-            if (m.name) out.name = m.name;
-            if (m.tool_calls) out.tool_calls = m.tool_calls;
-            return out;
-        });
 }
 
 // 只允许本地生成的诊断文案进入气泡、提示和日志。上游错误可能回显请求或密钥。
@@ -9844,19 +8814,6 @@ async function generateViaCustomApiStream(messages, onDelta, onReasoning, signal
         signal, { chatCompletionSource: 'custom', overrideShowThoughts: settings.show_thoughts });
 }
 
-function ensurePhonePresetForGenerate() {
-    if (!phoneSessionActive) return;
-    const s = getSettings();
-    if (s.phonePresetName) {
-        const cur = getCurrentPresetSnapshot()?.name;
-        if (cur !== s.phonePresetName && !selectPresetByName(s.phonePresetName)) {
-            throw new PhoneReplyError('找不到选中的小手机预设，请在预设页重新选择');
-        }
-    }
-    if (outsideConnectionSnapshot) restoreConnectionSettings(outsideConnectionSnapshot);
-    syncPhonePresetEntries({ stickerList: phoneTurnData?.phoneStickers });
-}
-
 // Keep timestamps outside the SMS body. If the preset or context limit
 // omitted today's history, restore its date on the current input instead.
 function withPhoneTime(messages, data) {
@@ -9874,27 +8831,7 @@ function withPhoneTime(messages, data) {
     return result;
 }
 
-async function retryViaSt(signal) {
-    ensurePhonePresetForGenerate();
-    const ctx = getContext();
-    if (typeof ctx.generateQuietPrompt !== 'function') throw new Error('当前酒馆未提供生成接口');
-    const reorder = data => {
-        if (data.dryRun || !Array.isArray(data.chat)) return;
-        const ordered = withPhoneTime(orderSmsInPrompt(data.chat, phoneTurnData), phoneTurnData);
-        if (ordered !== data.chat) data.chat.splice(0, data.chat.length, ...ordered);
-    };
-    const restore = phoneTurnData?.group ? adaptGroupCollection(getPromptManager(), phoneTurnData) : null;
-    eventSource.on(event_types.CHAT_COMPLETION_PROMPT_READY, reorder);
-    try {
-        return await waitForReplyStep(ctx.generateQuietPrompt({ quietToLoud: false, skipWIAN: false }),
-            signal, () => ctx.stopGeneration?.());
-    } finally {
-        restore?.();
-        eventSource.removeListener(event_types.CHAT_COMPLETION_PROMPT_READY, reorder);
-    }
-}
-
-async function sendStMessages(messages, onDelta, onReasoning, signal, settings = getContext().chatCompletionSettings) {
+async function sendStMessages(messages, onDelta, onReasoning, signal, settings = phoneParameters()) {
     const ctx = getContext();
     if (!settings || typeof createGenerationParameters !== 'function') throw new Error('当前酒馆不支持预设流式生成');
     signal?.throwIfAborted();
@@ -9908,7 +8845,7 @@ async function sendStMessages(messages, onDelta, onReasoning, signal, settings =
 
     const isolated = !!currentBranch();
     // A quiet request discards the candidate count even on connectors that support it.
-    const type = settings.n > 1 ? 'normal' : 'quiet';
+    const type = settings.n > 1 || (settings.function_calling && !isolated) ? 'normal' : 'quiet';
     const { generate_data } = await waitForReplyStep(createGenerationParameters(settings, model, type, messages), signal);
     signal?.throwIfAborted();
     // Tavern can expand chat-dependent macros in custom stop strings.
@@ -9916,21 +8853,6 @@ async function sendStMessages(messages, onDelta, onReasoning, signal, settings =
     // Quiet generation normally suppresses streaming, even when enabled in the preset.
     if (settings.stream_openai != null) generate_data.stream = settings.stream_openai;
     if (phoneModel) generate_data.model = phoneModel;
-
-    if (phoneSessionActive && outsideConnectionSnapshot) {
-        if (outsideConnectionSnapshot.chat_completion_source) {
-            generate_data.chat_completion_source = outsideConnectionSnapshot.chat_completion_source;
-        }
-        if (Object.prototype.hasOwnProperty.call(outsideConnectionSnapshot, 'custom_url')) {
-            generate_data.custom_url = outsideConnectionSnapshot.custom_url;
-        }
-        if (Object.prototype.hasOwnProperty.call(outsideConnectionSnapshot, 'reverse_proxy')) {
-            generate_data.reverse_proxy = outsideConnectionSnapshot.reverse_proxy;
-        }
-        if (Object.prototype.hasOwnProperty.call(outsideConnectionSnapshot, 'proxy_password')) {
-            generate_data.proxy_password = outsideConnectionSnapshot.proxy_password;
-        }
-    }
 
     const headers = typeof ctx.getRequestHeaders === 'function'
         ? ctx.getRequestHeaders()
@@ -9955,9 +8877,24 @@ async function sendStMessages(messages, onDelta, onReasoning, signal, settings =
 const unsavedPhoneImports = new WeakSet();
 
 async function savePhoneImport(ctx, msg) {
-    if (typeof ctx.saveChat !== 'function') return;
     unsavedPhoneImports.add(msg);
-    await ctx.saveChat();
+    const chatId = getMainChatId();
+    const card = ctx.characters?.[ctx.characterId];
+    const group = !!ctx.groupId;
+    if (typeof ctx.saveChat !== 'function' || await ctx.saveChat() === false) throw Error('酒馆未能保存聊天');
+    // SillyTavern's saveChatConditional catches save errors. Its resolved
+    // promise alone cannot acknowledge a batch. Read back the original file.
+    if (ctx.getRequestHeaders) {
+        const response = await fetch(group ? '/api/chats/group/get' : '/api/chats/get', {
+            method:'POST', cache:'no-store', headers:ctx.getRequestHeaders(),
+            body: JSON.stringify(group ? {id:chatId} : {file_name:chatId, avatar_url:card?.avatar, ch_name:card?.name}),
+        });
+        const saved = response.ok && await response.json();
+        if (!Array.isArray(saved) || !saved.some(row => row.extra?.pocket_phone_batch === msg.extra.pocket_phone_batch
+            && row.extra?.pocket_phone_thread === msg.extra.pocket_phone_thread)) {
+            throw Error('未能确认酒馆已保存该批短信，已保留待写回记录');
+        }
+    }
     unsavedPhoneImports.delete(msg);
 }
 
@@ -9967,6 +8904,7 @@ async function appendMessageToMainChat(message, isCurrent) {
     if (typeof ctx.addOneMessage !== 'function') throw new Error('当前酒馆无法写入主聊天');
 
     const msg = { ...message, send_date: Date.now(), extra: { ...message.extra, pocket_phone: true } };
+    unsavedPhoneImports.add(msg);
     const messageId = ctx.chat.push(msg) - 1;
     const notify = async type => {
         try { await eventSource.emit(type, messageId, 'extension'); }
@@ -10003,6 +8941,16 @@ function getPhoneImportState(key = boundCharacterKey || threadKey(), chatId = ge
     return ov.importStateByChat[cid];
 }
 
+function rememberMemory(text,state) {
+    state.lastMemoryFp = fingerprintText(text);
+    if (typeof getStringHash === 'function') state.memoryHash = getStringHash(text);
+}
+
+function matchesMemory(text,state) {
+    return fingerprintText(text) === state.lastMemoryFp && (state.memoryHash == null
+        || typeof getStringHash !== 'function' || getStringHash(text) === state.memoryHash);
+}
+
 function fingerprintText(text) {
     const s = String(text || '').trim();
     // 轻量指纹：长度 + 头尾，够去重同内容重复导入
@@ -10022,28 +8970,37 @@ function formatPhoneThreadPlainTranscript() {
     return phoneTranscript(activeThread.filter(isSms));
 }
 
-// One turn is a burst of user messages and the complete reply to it. For legacy
-// replies without IDs, a contiguous burst is one reply. Pending users stay after it.
+// Keep exactly the newest 30 bubbles. Call start/end markers describe
+// the call but never displace a spoken line from the verbatim tail.
 function phoneTailStart(messages) {
-    let cursor = messages.length;
-    while (cursor && messages[cursor - 1].role === 'user') cursor--;
-    for (let turns = 0; turns < 5 && cursor; turns++) {
-        const group = messages[cursor - 1].replyGroupId || null;
-        do { cursor--; } while (cursor && isReply(messages[cursor - 1])
-            && (messages[cursor - 1].replyGroupId || null) === group);
-        while (cursor && messages[cursor - 1].role === 'user') cursor--;
+    let bubbles = 0;
+    for (let i = messages.length - 1; i >= 0; i--) {
+        const m = messages[i];
+        if (m.callId && (m.status || m.callStart)) continue;
+        if (++bubbles > 30) return i + 1;
     }
-    return cursor;
+    return 0;
 }
 
 function visibleImportMessage(m) {
     return m.recall === 'char' ? { role: 'char', text: '[撤回了一条消息]', ...(m.speaker ? { speaker: m.speaker } : {}) } : m;
 }
 
+function markDelivered(messages, batchId) {
+    const visit = phoneVisits.get(activeThread);
+    for (const m of messages) {
+        if (batchId) m.ppFloor = batchId;
+        delete m.ppQueued;
+        delete m.ppLocal;
+        if (m.pending) m.pending = false;
+        visit?.prior.add(m);
+    }
+}
+
 function phoneBatch(since = getPhoneImportState().lastMsgTs) {
     const visit = phoneVisits.get(activeThread);
-    const messages = activeThread.filter(m => isSms(m) && (visit
-        ? !visit.prior.has(m) : !since || Number(m.ts || 0) > since));
+    const messages = activeThread.filter(m => isSms(m) && !m.ppFloor && (m.ppQueued || (visit
+        ? !visit.prior.has(m) : !since || Number(m.ts || 0) > since)));
     const cut = phoneTailStart(messages);
     // The main chat is visible without tapping "偷看". Keep the character's
     // original in phone history only, even when older turns are summarized.
@@ -10092,8 +9049,14 @@ function wrapPhoneBlockForMainChat(innerBody) {
     return `${head}\n<phone>\n${body}\n</phone>\n${foot}`;
 }
 
+// An earlier floor already carries its own summary (including Tavern edits).
+// Feeding the phone cache back into every new batch would revive stale facts.
+function uncommittedMemory(text) {
+    return matchesMemory(text, getPhoneImportState()) ? '' : text;
+}
+
 async function compressPhoneTranscript(transcript) {
-    const ask = buildMemoryCompressAsk(transcript, getPhoneMemorySummary());
+    const ask = buildMemoryCompressAsk(transcript, uncommittedMemory(getPhoneMemorySummary()));
     return generateViaMemoryModel(ask);
 }
 
@@ -10126,17 +9089,23 @@ async function importPhoneThreadToMainChat({ auto = false, silent = false, force
         const threadId = currentRecord().id;
         // Recover the last successful batch if Tavern saved the chat but the
         // extension settings did not finish saving before a reload.
-        const prior = chat?.findLast(m => m.extra?.pocket_phone_import
-            && ((!currentRecord()?.group && !m.extra.pocket_phone_thread) || m.extra.pocket_phone_thread === threadId));
+        const imports = chat.filter(m => isOwnPhoneFloor(m, currentRecord()));
+        const prior = imports.at(-1);
         const unsaved = prior && unsavedPhoneImports.has(prior);
         if (unsaved) {
             await savePhoneImport(getContext(), prior);
             if (!isCurrent()) return { ok: false, reason: 'changed' };
-            const visit = phoneVisits.get(thread);
-            if (visit) {
-                for (const m of thread) if (m.ts <= prior.extra.pocket_phone_until) visit.prior.add(m);
-            }
         }
+        // Recover a host save even when a page reload interrupted the settings
+        // write. Batch IDs disambiguate equal timestamps and identical texts.
+        const saved = new Set(imports.map(m => m.extra.pocket_phone_batch).filter(Boolean));
+        let recovered = false;
+        for (const m of thread) {
+            if (!saved.has(m.ppQueued)) continue;
+            markDelivered([m], m.ppQueued);
+            recovered = true;
+        }
+        if (recovered) persistSettingsNow();
         const priorBody = prior?.mes?.match(/<phone>([\s\S]*)<\/phone>/)?.[1]?.trim();
         const priorMode = prior?.extra?.pocket_phone_import_mode;
         const priorTs = Number(prior?.extra?.pocket_phone_until) || 0;
@@ -10146,14 +9115,28 @@ async function importPhoneThreadToMainChat({ auto = false, silent = false, force
                 state.lastSessionFp = fingerprintText(priorBody);
                 if (priorMode === 'memory') {
                     const saved = priorBody.match(/^【短信摘要】\n([\s\S]*?)\n\n【最近短信原文】\n/)?.[1] || priorBody;
-                    if (unsaved || !getPhoneMemorySummary(ch.key, chatId)) setPhoneMemorySummary(saved, ch.key, chatId);
-                    state.lastMemoryFp = fingerprintText(saved);
+                    const local = getPhoneMemorySummary(ch.key, chatId);
+                    if (!local || (unsaved && matchesMemory(local,state))) setPhoneMemorySummary(saved, ch.key, chatId);
+                    rememberMemory(saved,state);
                 }
             }
             persistSettingsNow();
         }
         const since = Number(state.lastMsgTs) || 0;
         const batch = phoneBatch(since);
+        const batchId = newLocalId('sms');
+        if (batch.messages.length) {
+            // Advancing the legacy timestamp cursor must not make older,
+            // unsynced SMS disappear when a newer batch is acknowledged.
+            const priorVisit = phoneVisits.get(thread)?.prior;
+            const through = Math.max(since, priorTs || mainChatTime(prior || {}, getContext()));
+            for (const m of thread) {
+                if (priorVisit?.has(m) && isSms(m) && !m.ppFloor && !m.ppQueued && !m.archivedIn
+                    && (!through || m.ts > through)) m.ppLocal = true;
+            }
+            for (const m of batch.messages) m.ppQueued = batchId;
+            persistSettingsNow();
+        }
         const before = getPhoneMemorySummary(ch.key, chatId);
         const until = batch.messages.reduce((latest, m) => Math.max(latest, Number(m.ts) || 0), since);
         let summary = '';
@@ -10161,7 +9144,7 @@ async function importPhoneThreadToMainChat({ auto = false, silent = false, force
         let mode = 'raw';
         if (!batch.messages.length) {
             // A deliberate manual export of an edited summary is still supported.
-            if (!force || !before || fingerprintText(before) === state.lastMemoryFp) {
+            if (!force || !before || matchesMemory(before,state)) {
                 if (!auto && !silent) toastr?.info?.('没有可导入的小手机内容');
                 return { ok: true, skipped: true, reason: 'empty' };
             }
@@ -10173,7 +9156,7 @@ async function importPhoneThreadToMainChat({ auto = false, silent = false, force
                 && samePhoneBatch(batch, since);
             if (!unchanged()) return { ok: false, reason: 'changed' };
             if (batch.prefix && (batch.prepared || tokens > getMemoryTokenLimit())) {
-                if (!auto && !force && !window.confirm(`本次约 ${tokens} tokens，将保留最近 5 轮原文并压缩更早内容。继续？`)) {
+                if (!auto && !force && !window.confirm(`本次约 ${tokens} tokens，将保留最近 30 条气泡原文并压缩更早内容。继续？`)) {
                     return { ok: false, reason: 'cancelled' };
                 }
                 if (btn && !auto) btn.textContent = '压缩中…';
@@ -10189,6 +9172,7 @@ async function importPhoneThreadToMainChat({ auto = false, silent = false, force
             // new batch just because the summary or the last line happens to match.
             if (!priorTs && priorMode === 'raw' && priorBody === inner && Number(prior.send_date) >= until) {
                 state.lastMsgTs = until;
+                markDelivered(batch.messages, prior.extra.pocket_phone_batch);
                 persistSettingsNow();
                 return { ok: true, skipped: true, reason: 'duplicate' };
             }
@@ -10206,6 +9190,7 @@ async function importPhoneThreadToMainChat({ auto = false, silent = false, force
                 pocket_phone_import_mode: mode,
                 pocket_phone_import_auto: !!auto,
                 pocket_phone_thread: threadId,
+                pocket_phone_batch: batchId,
                 pocket_phone_until: until,
                 pocket_phone_round: true,
             },
@@ -10214,13 +9199,11 @@ async function importPhoneThreadToMainChat({ auto = false, silent = false, force
         if (!isCurrent()) return { ok: false, reason: 'changed' };
         state.lastSessionFp = fingerprintText(inner);
         state.lastMsgTs = until;
+        markDelivered(batch.messages, batchId);
         const visit = phoneVisits.get(thread);
-        if (visit) {
-            for (const message of batch.messages) visit.prior.add(message);
-            visit.prepared = null;
-        }
+        if (visit) visit.prepared = null;
         if (summary) {
-            state.lastMemoryFp = fingerprintText(summary);
+            rememberMemory(summary,state);
             if (before !== summary && getPhoneMemorySummary(ch.key, chatId) === before) {
                 setPhoneMemorySummary(summary, ch.key, chatId);
                 const ta = document.getElementById('pp-memory-text');
@@ -10302,7 +9285,7 @@ async function readPhonePhoto(path, signal) {
 }
 
 async function photoTurnMessage(photos, signal) {
-    const quality = getContext().chatCompletionSettings?.inline_image_quality;
+    const quality = activePhoneRecord()?.settings?.inline_image_quality;
     const includeDetail = getSettings().apiMode === 'custom' && ['auto', 'low', 'high'].includes(quality);
     const content = [{
         type: 'text',
@@ -10322,9 +9305,148 @@ async function photoTurnMessage(photos, signal) {
  * @param {string[]} userTexts
  * @param {{ insertAt?: number|null, replaceCount?: number, branchOpening?: boolean }} [opts]
  */
+function callOptions() {
+    return Calls.preferences(getSettings().calls, activePhoneRecord()?.settings);
+}
+
+function cancelCallFollowup() {
+    if (activeReply?.missedCall) stopModelReply();
+}
+
+async function requestCallTurn(turn, signal, preview) {
+    const { kind, input, historyEnd, replace } = turn;
+    if (AbortSignal.any && AbortSignal.timeout) signal = AbortSignal.any([signal,AbortSignal.timeout(90000)]);
+    const opts = callOptions();
+    const event = kind === 'dial' && opts.answer === 'always' ? '[你刚接起对方的电话]' : input;
+    const data = phoneDataForTurn(event, historyEnd, new Map());
+    data.call = true;
+    // Ring/accept events are instructions, not world-book keywords.
+    if (kind !== 'talk') data.scanHistory.pop();
+    if (replace) data.trigger = 'regenerate';
+    if (getSettings().realTimeAwareness) data.clockAt = Date.now();
+    const assembled = await withPhoneTurnData(data, () => assembleMessagesFromPhonePreset(signal));
+    signal.throwIfAborted();
+    const messages = withPhoneTime(assembled, data);
+    messages.splice(Math.max(0,messages.findLastIndex(m=>m.role==='user')),0,{role:'system', content:Calls.instruction(kind,opts)});
+    let raw = '';
+    const delta = chunk => {
+        raw += chunk;
+        if (preview && kind !== 'dial' && raw.includes('<通话>')) preview(Calls.streamingSpeech(raw));
+    };
+    const s = getSettings();
+    if (s.apiMode === 'custom') {
+        await generateViaCustomApiStream(messages, delta, () => {}, signal, data.parameters,
+            {url:s.apiUrl, key:s.apiKey, model:s.apiModel});
+    } else await sendStMessages(messages, delta, () => {}, signal, data.parameters);
+    signal.throwIfAborted();
+    const {clean, thinking} = extractThinkingFromText(stripPhotoMemories(raw));
+    let heart;
+    const visible = clean.replace(/<心[理里]话>([\s\S]*?)(?:<\/心[理里]话>|$)/g, (_,v)=>{ heart=v.trim(); return ''; });
+    return { ...Calls.parseAnswer(visible.trim(), kind, opts), thinking, heart, wiEffects:data.lore?.effects };
+}
+
+// This is an SMS turn with an event in place of user input. Nothing is
+// queued in the ledger unless the ordinary SMS parser delivers a bubble.
+function followMissedCall(status) {
+    const event = status === 'rejected' ? '你打给对方的电话被拒接' : '你打给对方的电话无人接听';
+    return generateModelReply([], { missedCall: '[' + event + '。角色按原短信规则回复，或只输出 <沉默/>。]' });
+}
+
+function beginCall(incoming = false, invitation) {
+    const ch = getActiveCharacter(), rec = currentRecord(), root = field('pocket-phone-root');
+    if (!ch || !rec || rec.group || ch.kind === 'group' || !sameChat() || !root.classList.contains('pocket-phone-open')) return;
+    cancelCallFollowup();
+    if (liveCall || activeReply) return toastr.info('请先结束当前回复或通话');
+    if (!incoming && activeThread.some(m=>m.pending && m.photoPath && !m.photoSeen)) return toastr.info('请先发送待回复的照片');
+    composerPanels?.close(false);
+    idleReply.cancel();
+    waitingDraft = null;
+    stopVoice();
+    hideBubbleMenu();
+    composerInput()?.blur();
+    const thread = activeThread;
+    const opts = callOptions();
+    const ui = CallUI.mount(root, {
+        ...callContact(ch),
+        ring:opts.ring, vibrate:opts.vibrate, compact:incoming && (root.dataset.screen !== 'sms' || field('pp-modal').classList.contains('pp-modal-open')),
+        exit:requestClosePhone,
+    });
+    for (let i = thread.length-1; i>=0 && !isReply(thread[i]); i--) {
+        if (thread[i].pending) thread[i].pending = false;
+    }
+    function save() {
+        if (thread === activeThread && sameChat()) persistThread();
+        else saveSettingsDebounced();
+    }
+    liveCall = startCall({id:'call-'+newLocalId(), incoming, rows:thread, ui, save, invitation,
+        async request(turn,signal,preview) {
+            try { return await requestCallTurn(turn,signal,preview); }
+            catch (error) { throw {display:replyFailureReason(error,'电话回复')}; }
+        },
+        finish(status, byText) {
+            liveCall = null;
+            if (thread !== activeThread || !sameChat()) return;
+            renderMessages({forceBottom:true});
+            syncComposerHint();
+            if (status === 'interrupted') return;
+            persistSettingsNow();
+            if (byText) { showView('sms'); composerInput().focus(); }
+            else if (opts.follow && ['rejected','missed'].includes(status)) void followMissedCall(status);
+            if (currentBranch()) void compressBranch(rec,true);
+        },
+    });
+}
+
+function callContact(ch) {
+    const custom = getCharacterOverride(ch.key).avatarDataUrl;
+    const file = getContext().characters?.[getContext().characterId]?.avatar;
+    const original = file && file !== 'none' ? '/characters/' + encodeURIComponent(file) : '';
+    return {name:getRosterMeta(ch.key).nickname || ch.name, avatar:custom || ch.avatarUrl,
+        poster:custom || original || ch.avatarUrl};
+}
+
+function callRecord(idx) {
+    const m = activeThread[idx];
+    if (!m?.status || !m.callId || liveCall || !sameChat()) return;
+    const thread = activeThread;
+    const box = field('pocket-phone-messages');
+    const position = box.scrollTop;
+    cancelSmsPin();
+    showView('call-log');
+    const back = () => {
+        if (thread!==activeThread || !sameChat()) return;
+        showView('sms');
+        box.scrollTop = position;
+        box.querySelector('[data-call-record="'+thread.indexOf(m)+'"]')?.focus({preventScroll:true});
+    };
+    closeCallReader = CallUI.openRecord(field('pp-call-log'),thread,m,callContact(getActiveCharacter()),{
+        back,
+        redial() {
+            if (thread!==activeThread || !sameChat()) return;
+            back();
+            beginCall();
+        },
+        remove() {
+            if (thread!==activeThread || !sameChat() || liveCall) return;
+            if (activeReply) return toastr.info('请等回复结束后再删除');
+            cancelCallFollowup();
+            for (let i=thread.length-1; i>=0; i--) if (thread[i].callId===m.callId) {
+                prepareFloorEdit([thread[i]])?.([]);
+                reviewArchivedMessage(thread[i]);
+                thread.splice(i,1);
+            }
+            persistThread();
+            back();
+            renderMessages();
+        },
+    });
+}
+
 async function generateModelReply(userTexts, opts = {}) {
+    if (liveCall) return;
+    cancelCallFollowup();
     const users = (userTexts || []).map(t => String(t || '').trim()).filter(Boolean);
-    if (!users.length && !opts.branchOpening) {
+    if (!users.length && !opts.branchOpening && !opts.missedCall) {
         toastr?.info?.('请先输入消息');
         return;
     }
@@ -10343,13 +9465,16 @@ async function generateModelReply(userTexts, opts = {}) {
     const insertAt = Number.isFinite(opts.insertAt) ? Number(opts.insertAt) : null;
     if (opts.branchOpening && (users.length || !currentBranch() || !sameChat()
         || (insertAt ?? activeThread.length) !== 0 || activeThread.length !== (opts.replaceCount ?? 0))) return;
+    if (insertAt !== null && activeThread.slice(insertAt, insertAt + (opts.replaceCount || 0)).some(m => m.callId)) {
+        return toastr.info('已发生的电话不能通过短信重写');
+    }
     if (insertAt !== null && activeThread.slice(insertAt, insertAt + (opts.replaceCount || 0))
         .some(m => m.payment && Wallet.paymentStatus(m.payment) !== '待领取')) {
         toastr?.info?.('这组回复的款项已处理，不能重新生成');
         return;
     }
     const turn = {
-        controller: new AbortController(), pending: [], delivered: false,
+        controller: new AbortController(), pending: [], delivered: false, missedCall: !!opts.missedCall,
         writeAt: insertAt ?? activeThread.length,
         replaceCount: opts.replaceCount ?? 0,
     };
@@ -10384,6 +9509,9 @@ async function generateModelReply(userTexts, opts = {}) {
     const replacing = insertAt === null ? null : target[insertAt];
     const priorVisit = phoneVisits.get(target)?.prior;
     const replayingOld = insertAt !== null && priorVisit?.has(target[insertAt - 1]);
+    const replaced = turn.replaceCount ? target.slice(insertAt,insertAt + turn.replaceCount) : [];
+    const revise = prepareFloorEdit(replaced);
+    const revisions = [];
     const replayTime = insertAt !== null && (target[insertAt]?.ts || target[insertAt - 1]?.ts);
     const replyGroupId = newReplyGroupId();
     // Freeze the same mapping used by this request, even if packs change mid-stream.
@@ -10439,9 +9567,13 @@ async function generateModelReply(userTexts, opts = {}) {
         const at = turn.writeAt;
         const refreshWallet = msg.payment || (turn.replaceCount && activeThread.slice(at, at + turn.replaceCount).some(m => m.payment));
         if (replayingOld) priorVisit.add(msg);
-        if (replacing?.archivedIn) {
-            reviewArchivedMessage(replacing);
-            msg.archivedIn = replacing.archivedIn;
+        if (turn.replaceCount) for (const old of replaced) reviewArchivedMessage(old);
+        if (replacing?.archivedIn) msg.archivedIn = replacing.archivedIn;
+        if (replacing?.ppQueued) msg.ppQueued = true;
+        if (replacing?.ppLocal) msg.ppLocal = true;
+        if (revise) {
+            revisions.push(msg);
+            revise(revisions);
         }
         activeThread.splice(at, turn.replaceCount, msg);
         turn.replaceCount = 0;
@@ -10460,7 +9592,7 @@ async function generateModelReply(userTexts, opts = {}) {
     const source = custom ? '自定义连接' : '酒馆连接';
     try {
         setTypingIndicator(true);
-        const userBundle = [...users, ...paymentUpdates.map(m => Wallet.paymentUpdate(m.paymentNotice))]
+        const userBundle = opts.missedCall || [...users, ...paymentUpdates.map(m => Wallet.paymentUpdate(m.paymentNotice))]
             .filter(Boolean).join('\n');
         // 串行出泡：每个完整 </msg> 先画出来再读后续 token（整包到达也会逐条露出）
         const parserSerial = createTagStreamParser(pushBubbleLive, (id, summary) => {
@@ -10494,6 +9626,14 @@ async function generateModelReply(userTexts, opts = {}) {
                 : users.some(asksForTime);
         }
         const messages = withPhoneTime(assembled, data);
+        const invite = !opts.missedCall && !record?.group && ch.kind !== 'group' && (insertAt === null || insertAt + turn.replaceCount === target.length)
+            && Calls.invite(callOptions(),users.join(' '));
+        if (invite) {
+            const at = Math.max(0,messages.findLastIndex(m=>m.role==='user'));
+            messages.splice(at,0,{role:'system',content:invite});
+            // Keep the existing opt-in initiative setting separate from the user's text.
+            if (callOptions().incoming === 'active') messages.splice(at,0,{role:'system',content:'你可以比平时更主动地打电话。'});
+        }
         const effects = data.lore?.effects;
         if (data.branch && (data.previousEffects || Object.keys(effects?.cooldown || {}).length || Object.keys(effects?.sticky || {}).length)) {
             worldEffects = effects || {};
@@ -10509,22 +9649,21 @@ async function generateModelReply(userTexts, opts = {}) {
         if (custom) {
             const { apiUrl: url, apiKey: key, apiModel: model } = getSettings();
             info = await generateViaCustomApiStream(messages, onDelta, onReasoning, signal,
-                { ...getContext().chatCompletionSettings }, { url, key, model });
+                data.parameters, { url, key, model });
         } else {
             try {
-                info = await sendStMessages(messages, onDelta, onReasoning, signal);
+                info = await sendStMessages(messages, onDelta, onReasoning, signal, data.parameters);
             } catch (streamErr) {
                 // 明确的接口拒绝不再用另一条路径重复提交。仍兼容不支持流式生成的酒馆。
                 if (data.branch || photos.length || !isCurrent() || parserSerial.emitted || streamErr instanceof PhoneReplyError) throw streamErr;
-                console.warn('[st-pocket-phone] ST stream failed, fallback quiet', replyFailureReason(streamErr, stage));
-                const raw = await withPhoneTurnData(data, () => retryViaSt(signal));
-                if (!raw) throw streamErr;
-                await parserSerial.push(String(raw));
+                if (data.parameters.stream_openai === false) throw streamErr;
+                info = await sendStMessages(messages, onDelta, onReasoning, signal, { ...data.parameters, stream_openai: false });
             }
         }
         if (!isCurrent()) return;
         stage = '解析回复';
         await parserSerial.end();
+        if (opts.missedCall && !parserSerial.emitted && (parserSerial.silent || parserSerial.dialing)) return;
         if (isCurrent() && record?.group && !parserSerial.emitted) {
             throw new PhoneReplyError('没有可用的群成员发言，请检查名单和署名后重试');
         }
@@ -10546,6 +9685,25 @@ async function generateModelReply(userTexts, opts = {}) {
             console.info('[st-pocket-phone] ignored native reasoning (no preset think tags in content)');
         }
 
+        if (parserSerial.dialing && invite && callOptions().incoming !== 'off') {
+            if (turn.delivered) {
+                const delay = Math.max(0,1200 - (Date.now() - lastShownAt));
+                await waitForReplyStep(new Promise(resolve=>setTimeout(resolve,delay)),signal);
+                if (!isCurrent()) return;
+            } else {
+                if (turn.replaceCount) target.splice(turn.writeAt,turn.replaceCount);
+                for (const m of paymentUpdates) m.paymentNotice.delivered = true;
+                for (const {message,summary} of photos) {
+                    message.photoSeen = true;
+                    if (summary) message.photoSummary = summary;
+                }
+            }
+            waitingDraft = null;
+            idleReply.cancel();
+            finishModelReply(turn);
+            beginCall(true, turn.delivered ? {} : {thinking,heart,wiEffects:worldEffects});
+            return;
+        }
         if (!activeThread.some(m => m.replyGroupId === replyGroupId && (isReply(m)))) {
             throw emptyReplyError(info?.finishReason, thinking || heart);
         }
@@ -10556,6 +9714,10 @@ async function generateModelReply(userTexts, opts = {}) {
         else if (currentBranch()) void compressBranch(currentBranch(), true);
     } catch (err) {
         if (!isCurrent()) return;
+        if (opts.missedCall) {
+            toastr.info('未能获取来电后的短信回应');
+            return;
+        }
         const reason = replyFailureReason(err, stage);
         console.error('[st-pocket-phone] reply failed', source, stage, reason);
         if (turn.replaceCount) {
@@ -10601,14 +9763,11 @@ async function requestModelReply(automatic = false) {
 
 /**
  * 读取「外面正在用」的 API 连接。
- * 小手机会话中【只】用进入时快照，绝不读可能被 B 预设污染的 live 值。
  * 按 chat_completion_source 取对应字段，避免 openai 源误用残留的 custom_url。
  */
 function readOutsideApiConnection() {
     const ctx = getContext();
-    const snap = (phoneSessionActive && outsideConnectionSnapshot)
-        ? outsideConnectionSnapshot
-        : snapshotConnectionSettings();
+    const snap = snapshotConnectionSettings();
 
     const source = String(snap.chat_completion_source || '');
     /** @type {string} */
@@ -10766,9 +9925,7 @@ async function fetchModelsFromCustomEndpoint(url, key) {
 
 async function fetchModelsFromTavernStatus() {
     const ctx = getContext();
-    const snap = (phoneSessionActive && outsideConnectionSnapshot)
-        ? outsideConnectionSnapshot
-        : snapshotConnectionSettings();
+    const snap = snapshotConnectionSettings();
     const body = {
         reverse_proxy: snap.reverse_proxy || '',
         proxy_password: snap.proxy_password || '',
@@ -11054,19 +10211,7 @@ function deleteSelectedApiProfile() {
 }
 
 function phonePresetsForBackup(s) {
-    const copies = { ...s.phonePresets };
-    // Preserve backup-only presets when Tavern is offline or has no matching name.
-    const pm = getOpenaiPresetManager();
-    for (const name of new Set([...Object.keys(copies), s.phonePresetName])) {
-        if (!isPhonePoolPresetName(name) || !presetNameExists(name)) continue;
-        const preset = pm?.getCompletionPresetByName?.(name);
-        if (!preset?.prompts) continue;
-        copies[name] = {
-            name, source: phonePoolSourceName(name), savedAt: copies[name]?.savedAt ?? Date.now(),
-            settings: structuredClone(preset),
-        };
-    }
-    return copies;
+    return structuredClone(s.phonePresets || {});
 }
 
 function collectExportPayload() {
@@ -11088,9 +10233,9 @@ function collectExportPayload() {
             activeProxyPresetName: s.activeProxyPresetName || '',
             presetPrompt: s.presetPrompt || '',
             phonePresetName: s.phonePresetName || '',
-            outsidePresetName: s.outsidePresetName || '',
-            phoneSessionBorrowed: !!s.phoneSessionBorrowed,
+            independentPresets: !!s.independentPresets,
             phonePresets: phonePresetsForBackup(s),
+            calls: s.calls || {},
             bubbleColors: s.bubbleColors || {},
             characterOverrides: s.characterOverrides || {},
             characterRoster: s.characterRoster || {},
@@ -11112,7 +10257,7 @@ function collectExportPayload() {
             injectMainChatContext: s.injectMainChatContext !== false,
             mainChatInjectCount: s.mainChatInjectCount || 12,
             memorySummaryPrompt: s.memorySummaryPrompt || '',
-            smsHistoryCount: getSmsHistoryCount(),
+            smsHistoryCount: s.smsHistoryCount,
             memoryTokenLimit: getMemoryTokenLimit(),
             memoryApiMode: s.memoryApiMode === 'custom' ? 'custom' : 'chat',
             memoryApiUrl: s.memoryApiUrl || '',
@@ -11216,8 +10361,8 @@ async function onImportFilePicked(e) {
         const keys = [
             'apiMode', 'apiUrl', 'apiKey', 'apiModel', 'apiHint', 'lastCustomModel', 'lastTavernModel',
             'apiProfiles', 'activeApiProfileId', 'activeProxyPresetName',
-            'presetPrompt', 'phonePresetName', 'outsidePresetName', 'phoneSessionBorrowed', 'phonePresets',
-            'bubbleColors', 'characterOverrides', 'characterRoster',
+            'presetPrompt',
+            'calls', 'bubbleColors', 'characterOverrides', 'characterRoster',
             'multilangEnabled', 'avatarDisplayMode', 'userAvatarDataUrl',
             'backgroundLibrary', 'activeBackgroundId', 'stickerPacks', 'userStickerSettings', 'wallet',
             'threads', 'threadStore', 'syncMainChat', 'skipExitConfirm', 'realTimeAwareness', 'autoReplyEnabled', 'autoReplySeconds', 'injectMainChatContext', 'mainChatInjectCount',
@@ -11230,7 +10375,9 @@ async function onImportFilePicked(e) {
         for (const k of keys) {
             if (Object.prototype.hasOwnProperty.call(data, k)) s[k] = data[k];
         }
-        s.smsHistoryCount = getSmsHistoryCount();
+        if (data.phonePresets && typeof data.phonePresets === 'object') {
+            Presets.restore(s, data);
+        }
         if (s.memoryApiMode !== 'custom') s.memoryApiMode = 'chat';
         s.memoryGeneration = Generation.values(s.memoryGeneration || {});
         {
@@ -11435,6 +10582,8 @@ function onChatContextChanged() {
     refreshFab();
     const ch = getActiveCharacter();
     if (!ch || boundCharacterKey !== ch.key || composerChatId !== getMainChatId()) {
+        liveCall?.interrupt();
+        cancelCallFollowup();
         idleReply.cancel();
         stopModelReply();
     }
@@ -11682,25 +10831,6 @@ jQuery(async () => {
     setTimeout(() => healBgTabsDomCorruption(), 2500);
 
     getSettings();
-    bindPhonePresetEdits({
-        doc: document, jquery: window.jQuery, events: eventSource, types: event_types,
-        getManager: getOpenaiPresetManager, getLive: () => getContext().chatCompletionSettings,
-        accept: isPhonePoolPresetName, onChange: rememberPhonePreset,
-        saveSwitch: Groups.saveModeSwitch,
-        allowToggle: id => {
-            if (!phoneSessionActive || !Groups.hasEntries(getContext().chatCompletionSettings)) return true;
-            const group = currentRecord()?.group;
-            if (Groups.canToggle(id, group)) return true;
-            toastr.info(id === 'pp_group_translation' && group ? '请先在群聊语言中开启翻译'
-                : group ? '这是私聊条目，请切到私聊调整开关' : '请进入群聊后调整群聊开关');
-            return false;
-        },
-        onRemove: rememberRemovedPhonePrompt,
-        onWrongPreset: () => toastr.warning('预设已切换，本次未写入。请先复制编辑内容，再切回原预设。'),
-        getFullPreset: phonePresetForSave, onUpdated: () => toastr.success('小手机预设已更新'),
-        onError: () => toastr.error('小手机预设未写入酒馆。改动仍可导出，请先导出备份，网络恢复后再点更新预设。'),
-    });
-    registerPhoneMacros();
     await ensureDefaultPreset();
     try {
         const settingsHtml = await $.get(`${EXTENSION_FOLDER}/settings.html`);
@@ -11709,12 +10839,6 @@ jQuery(async () => {
     } catch (err) {
         console.warn('[st-pocket-phone] settings panel load failed', err);
     }
-
-    // 关键：刷新后若全局预设还粘在小手机 B 上，立刻掰回主聊天 A
-    bindPresetUnloadGuard();
-    healMainChatPresetAfterBorrow();
-    setTimeout(() => healMainChatPresetAfterBorrow(), 500);
-    setTimeout(() => healMainChatPresetAfterBorrow(), 1500);
 
     injectOptionsMenuEntry();
     injectTopBarEntry();

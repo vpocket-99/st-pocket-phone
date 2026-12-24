@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 162" fill="none">
+  <defs>
+    <g id="daisy">
+      <path fill="white" d="M-2-3C-5-12 5-12 2-3C10-9 12 1 4 1C13 6 3 11 2 4C3 12-6 11-3 3C-11 10-12-1-4-1C-12-4-6-10-2-3Z"/>
+      <circle fill="#ffca3e" r="3.5"/>
+    </g>
+  </defs>
+  <!-- The sky extends into the live text area. -->
+  <path fill="white" opacity=".83" d="M124 31q0-9 11-9c1-16 25-20 30-3q16-5 19 12ZM308 49q3-14 15-11c6-22 29-23 37-10v21Z"/>
+  <path fill="#9ce49d" d="M0 123Q69 117 144 99Q245 72 360 103V162H0Z"/>
+  <path fill="#68d77f" d="M0 105Q61 98 143 115T288 101Q325 90 360 82V162H0Z"/>
+  <g stroke="#39b96c" stroke-linecap="round" stroke-width="2">
+    <path d="M156 119l-3-4m8 4 2-5m162-11-2-4m7 4 2-6M40 124l-2-4m7 4 2-4"/>
+  </g>
+  <g fill="#ff6965" transform="rotate(-15 200 52)">
+    <path d="M200 62C178 46 194 38 200 47C207 38 221 49 200 62"/>
+    <path d="M190 38C178 28 188 24 190 30C194 24 202 30 190 38" opacity=".8"/>
+  </g>
+  <!-- A puppy delivering a letter. -->
+  <g stroke="#332e2c" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" fill="#fffefa">
+    <path d="M235 86Q211 97 216 137H307Q314 110 285 85"/>
+    <path fill="#27bf75" d="M222 84L248 114L294 88L278 76Z"/>
+    <g transform="rotate(8 264 65)">
+      <path d="M218 54Q219 22 259 19Q303 13 310 54C324 91 293 98 262 98C224 99 205 86 218 54Z"/>
+      <path fill="#ac754d" d="M232 27C218 14 204 32 200 51Q196 71 209 68Q220 65 232 27ZM293 26C307 13 324 35 328 52Q332 67 318 68C308 69 298 45 293 26Z"/>
+      <g fill="#332e2c" stroke="none">
+        <ellipse cx="242" cy="60" rx="3.4" ry="4.6"/>
+        <ellipse cx="279" cy="60" rx="3.4" ry="4.6"/>
+        <path d="M254 65q0-4 6-4t6 4q0 4-6 5-6-1-6-5"/>
+      </g>
+      <path fill="#ff8885" d="M254 74Q257 92 266 79L267 73Z"/>
+      <path d="M250 71Q254 78 260 70Q267 78 271 71"/>
+      <g fill="#ffb9ae" stroke="none"><ellipse cx="232" cy="70" rx="7" ry="3.8"/><ellipse cx="289" cy="70" rx="7" ry="3.8"/></g>
+    </g>
+    <g transform="rotate(-7 248 114)">
+      <rect x="212" y="100" width="77" height="49" rx="4" fill="#fff"/>
+      <path stroke-width="2.4" d="M214 102L246 124Q250 127 254 124L287 102"/>
+      <path fill="#ff6466" stroke="none" d="M250 132C231 119 245 111 250 119C255 111 269 119 250 132Z"/>
+      <path d="M221 128C206 134 198 114 210 109C223 103 230 125 221 128ZM281 128C269 124 278 104 290 109C302 114 295 133 281 128Z"/>
+    </g>
+    <path stroke="#fff" d="M328 76l5-3m-3 12 7 1M202 84l-6-2"/>
+  </g>
+  <use href="#daisy" transform="translate(188 113) scale(.81)"/>
+  <use href="#daisy" transform="translate(317 121) rotate(25) scale(1.24)"/>
+  <use href="#daisy" transform="translate(344 99) scale(.72)"/>
+  <use href="#daisy" transform="translate(93 117) rotate(18) scale(.66)"/>
+  <use href="#daisy" transform="translate(12 110) rotate(18) scale(.76)"/>
+</svg>

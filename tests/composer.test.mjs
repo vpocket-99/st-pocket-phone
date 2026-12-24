@@ -49,7 +49,7 @@ function setup(t) {
 test('the composer drawer puts preset and offline controls on the first of two swipeable pages', () => {
     const html = chatDrawer(walletIcon);
     const items = [...html.matchAll(/data-quick="([^"]+)"><span>/g)].map(m => m[1]);
-    assert.deepEqual(items, ['transfer','packet','packs','voice-id','new-chat','memory','preset','offline','wallet','toggle-multilang','chat-bg','more']);
+    assert.deepEqual(items, ['call','transfer','packet','packs','new-chat','memory','preset','offline','voice-id','wallet','toggle-multilang','chat-bg','more']);
     assert.equal(html.match(/class="pp-drawer-grid"/g).length, 2);
     assert.equal(html.match(/data-drawer-page=/g).length, 2);
     assert.match(html, /class="pp-drawer-grip"[^>]*><\/button>\s*<div class="pp-drawer-pages">/);

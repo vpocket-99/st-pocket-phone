@@ -33,7 +33,7 @@ function setup(t, chat=[], settings={}) {
     };
     const api=new Function(...Object.keys(deps),
         src.slice(src.indexOf('const MODULE_NAME'),src.indexOf('jQuery(async () => {'))+`
-        syncMemoryPage = unmountStPresetUi = stopPhoneOverlayGuard = exitPhonePresetSession = () => {};
+        syncMemoryPage = stopPhoneOverlayGuard = exitPhonePresetSession = () => {};
         compressPhoneTranscript = summarize;
         loadThread();
         return {thread:activeThread, visit:()=>{phoneVisits=new WeakMap();beginPhoneVisit(activeThread);}, batch:phoneBatch,
@@ -129,7 +129,7 @@ function rounds(ui, n, label='') {
     }
 }
 
-test('the current visit alone triggers summary and keeps five full exchanges plus pending originals',async t=>{
+test('the current visit alone triggers summary and keeps exactly 30 bubbles including pending originals',async t=>{
     const ui=setup(t);
     rounds(ui,8,'old');
     ui.setMemory('old long-term memory');
@@ -144,19 +144,19 @@ test('the current visit alone triggers summary and keeps five full exchanges plu
     assert.match(counted,/U1a[\s\S]*A7c[\s\S]*pending/);
     assert.equal(ui.summarize.mock.callCount(),1);
     const prompt=ui.summarize.mock.calls[0].arguments[0];
-    assert.match(prompt,/U1a[\s\S]+A2c/);
-    assert.doesNotMatch(prompt,/old|U3a|pending/);
+    assert.match(prompt,/U1a[\s\S]+U2a/);
+    assert.doesNotMatch(prompt,/old|U2b|pending/);
     const body=ui.chat[0].mes;
-    assert.match(body,/<phone>\n【短信摘要】\n摘要\n\n【最近短信原文】\nLin: U3a/);
-    assert.doesNotMatch(body,/old|U2a|A2c/);
-    assert.equal(body.match(/(?:Lin|Alex): /g).length,26);
+    assert.match(body,/<phone>\n【短信摘要】\n摘要\n\n【最近短信原文】\nLin: U2b/);
+    assert.doesNotMatch(body,/old|U2a/);
+    assert.equal(body.match(/(?:Lin|Alex): /g).length,30);
     assert.match(body,/A7c\nLin: pending\n<\/phone>/);
     assert.equal(ui.summary(),'摘要');
     assert.equal(ui.state.lastMsgTs,76);
     await ui.close();
     assert.equal(ui.chat.length,1);
     ui.visit();
-    rounds(ui,6,'second');
+    rounds(ui,7,'second');
     await ui.auto();
     assert.equal(ui.summarize.mock.callCount(),2);
     assert.equal(ui.chat.length,2);
@@ -183,14 +183,14 @@ test('at the threshold write raw, ignore translations, and never discard new mes
     assert.equal(ui.summarize.mock.callCount(),0);
 });
 
-test('five or fewer turns stay raw even when over budget and on old threads without reply IDs',async t=>{
+test('30 or fewer bubbles stay raw even when over budget and on old threads without reply IDs',async t=>{
     const ui=setup(t);
     ui.ctx.getTokenCountAsync.mock.mockImplementation(async()=>999999);
-    rounds(ui,5);
+    rounds(ui,6);
     ui.thread.forEach(m=>delete m.replyGroupId);
     assert.equal((await ui.auto()).mode,'raw');
     assert.equal(ui.summarize.mock.callCount(),0);
-    assert.equal(ui.chat[0].mes.match(/(?:Lin|Alex): /g).length,25);
+    assert.equal(ui.chat[0].mes.match(/(?:Lin|Alex): /g).length,30);
     ui.setMemory('更新摘要');
     await ui.manual();
     await ui.close();
@@ -199,7 +199,7 @@ test('five or fewer turns stay raw even when over budget and on old threads with
 });
 
 test('failed summary save retries in place and commits only after a successful save',async t=>{
-    const ui=setup(t); ui.visit(); rounds(ui,6);
+    const ui=setup(t); ui.visit(); rounds(ui,7);
     ui.ctx.getTokenCountAsync.mock.mockImplementation(async()=>10001);
     ui.ctx.saveChat.mock.mockImplementationOnce(async()=>{throw Error('failed');});
     assert.equal((await ui.auto()).ok,false);
@@ -217,7 +217,7 @@ test('a chat switch during compression cannot insert into the newly selected cha
     const summary=Promise.withResolvers();
     ui.ctx.getTokenCountAsync.mock.mockImplementation(async()=>999999);
     ui.summarize.mock.mockImplementation(()=>summary.promise);
-    rounds(ui,6);
+    rounds(ui,7);
     const task=ui.auto();
     await flush();
     ui.ctx.getCurrentChatId=()=> 'B';
@@ -239,4 +239,24 @@ test('main-chat imports do not reveal character recalls or hidden user texts, la
     assert.doesNotMatch(ui.batch().tokenText,/藏起的内容|点击才显示/);
     await ui.manual();
     assert.equal(ui.chat[0].mes, wrapper('Lin: 用户撤回了一条消息\nLin: 用户撤回了一条消息：已经看到\nLin: 只改界面\nAlex: [撤回了一条消息]'));
+});
+
+test('connected call history writes once, keeps 30 spoken bubbles and excludes internal notes', async t=>{
+    const ui=setup(t);
+    const callId='call-abc';
+    ui.thread.push({role:'char',callId,callStart:true,text:'[对方来电，用户接听]',ts:1});
+    for (let i=1;i<=17;i++) ui.thread.push({role:'user',text:'问'+i,ts:2*i,callId},
+        {role:'char',replyGroupId:'r'+i,text:'答'+i+'<i18n>翻译</i18n>',heart:'秘密',thinking:'解读',ts:2*i+1,callId});
+    ui.thread.push({role:'char',callId,status:'ended',text:'[通话结束 02:36]',ts:36});
+    const batch=ui.batch();
+    assert.match(batch.prefix,/答2/);
+    assert.doesNotMatch(batch.prefix,/问3/);
+    assert.match(batch.tail,/问3[\s\S]*答17[\s\S]*通话结束/);
+    await ui.close();
+    await ui.close();
+    assert.equal(ui.chat.length,1);
+    assert.match(ui.chat[0].mes,/对方来电[\s\S]*Lin: \[电话\] 问1[\s\S]*Alex: \[电话\] 答17[\s\S]*通话结束/);
+    assert.match(ui.chat[0].mes,/答17（翻译）/);
+    assert.doesNotMatch(batch.tokenText,/翻译/);
+    assert.doesNotMatch(ui.chat[0].mes,/秘密|解读/);
 });

@@ -1,6 +1,23 @@
-// Keep the model-facing vocabulary separate from the browser's image URLs.
+// Library exports embed raster images. Only decode the header, even for large stickers.
+function embeddedSticker(value) {
+    const prefix = /^data:image\/(jpeg|jpg|png|gif|webp);base64,/i.exec(value);
+    if (!prefix) return '';
+    const data = value.slice(prefix[0].length);
+    if (data.length % 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) return '';
+    const header = atob(data.slice(0, 16));
+    switch (prefix[1].toLowerCase()) {
+        case 'jpg':
+        case 'jpeg': return header.startsWith('\xff\xd8\xff') ? value : '';
+        case 'png': return header.startsWith('\x89PNG\r\n\x1a\n') ? value : '';
+        case 'gif': return /^GIF8[79]a/.test(header) ? value : '';
+        case 'webp': return header.startsWith('RIFF') && header.slice(8, 12) === 'WEBP' ? value : '';
+    }
+}
+
 export function stickerUrl(value) {
-    if (typeof value !== 'string' || !/^https?:\/\//i.test(value) || /[\s<>"\\]/.test(value)) return '';
+    if (typeof value !== 'string') return '';
+    if (/^data:/i.test(value)) return embeddedSticker(value);
+    if (!/^https?:\/\//i.test(value) || /[\s<>"\\]/.test(value)) return '';
     try {
         const url = new URL(value);
         return url.username || url.password ? '' : url.href;
@@ -10,7 +27,7 @@ export function stickerUrl(value) {
 }
 
 export function stickerMeaning(value) {
-    if (typeof value !== 'string' || /[<>\r\n]|:\/\/|\{\{|\}\}/.test(value)) return '';
+    if (typeof value !== 'string' || /[<>\r\n]|:\/\/|data:image\/|\{\{|\}\}/i.test(value)) return '';
     return value.trim().replace(/\s+/g, ' ');
 }
 
@@ -53,7 +70,16 @@ export function parseStickerImport(source, fileName = '') {
         } catch {
             throw new Error('JSON 格式有误，请检查文件是否完整。');
         }
-        if (!Array.isArray(rows) || !rows.length) throw new Error('请选择包含 meaning 和 url 的非空 JSON 数组。');
+        if (Array.isArray(rows?.emojis)) {
+            // "custom" is an image type in these exports, not the pack name.
+            const category = rows.library?.name;
+            rows = rows.emojis.map(emoji => ({
+                category,
+                meaning: typeof emoji?.description === 'string' && emoji.description.trim() ? emoji.description : emoji?.name,
+                url: emoji?.url,
+            }));
+        }
+        if (!Array.isArray(rows) || !rows.length) throw new Error('请选择含有表情的 JSON 数组或带有 emojis 列表的表情包库。');
     } else {
         rows = pastedRows(text);
     }
@@ -66,7 +92,7 @@ function groupRows(rows, fallback) {
         const meaning = stickerMeaning(row?.meaning);
         const url = stickerUrl(typeof row?.url === 'string' ? row.url.trim() : '');
         if (!meaning) throw new Error(`第 ${index + 1} 条需要纯文字描述，请检查是否缺少描述或混入了链接、标签。`);
-        if (!url) throw new Error(`第 ${index + 1} 条图片链接无效，请使用 http 或 https 地址。`);
+        if (!url) throw new Error(`第 ${index + 1} 条图片无效，请使用 HTTP(S) 链接或内嵌的 JPEG、PNG、GIF、WebP 图片。`);
         const name = (typeof row.category === 'string' && row.category.trim()) || fallback;
         if (!groups.has(name)) groups.set(name, new Map());
         groups.get(name).set(meaning, { meaning, url });

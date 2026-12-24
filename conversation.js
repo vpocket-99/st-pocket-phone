@@ -1,4 +1,5 @@
 import { parsePayment, paymentText } from './wallet.js';
+import { callLine } from './calls.js';
 
 // Pure conversation rules shared by the extension and its offline tests.
 
@@ -50,8 +51,13 @@ export function recallUserMessage(message, seenPercent, random = Math.random) {
     return true;
 }
 
-export function messageContent(message) {
+export function messageContent(message, includeCallSound = true) {
     const { role, quote } = message;
+    if (message.callId) {
+        if (message.callStart || message.status) return message.text;
+        const {sound,text} = callLine(message);
+        return '[电话] ' + (includeCallSound && sound ? '（' + sound + '）' : '') + text;
+    }
     const text = role === 'char' && !message.payment ? cleanTextReply(message.text) : message.text;
     if (role === 'char' && message.recall === 'char') return `[已撤回] ${text}`;
     if (role === 'user') {
@@ -260,7 +266,7 @@ function findTrailingBubbleRegionStart(text, group) {
  * @param {{ allowUnclosed?: boolean, group?: boolean }} [opts]
  * @returns {{ clean: string, thinking: string }}
  */
-function extractThinkingFromText(raw, opts = {}) {
+export function extractThinkingFromText(raw, opts = {}) {
     const allowUnclosed = opts.allowUnclosed !== false;
     let text = String(raw || '');
     /** @type {string[]} */
@@ -371,9 +377,9 @@ export function mergeThinkingParts(...chunks) {
 
 // Start at a line boundary to avoid emitting inline examples. Once a tag is
 // consumed the following tag can be adjacent, even in the same SSE chunk.
-const BUBBLE = /(?:^|\n)[ \t]*(?:(?:語音訊息|语音消息|语音讯息|照片|圖片|图片|表情包?|贴图)[ \t]*[：:]?[ \t]*)?<(msg|voice|ima|表情|sticker|转账|红包|撤回|recall)(?=[\s>])[^>]*>([\s\S]*?)<\/\1\s*>/i;
+const BUBBLE = /(?:^|\n)[ \t]*(?:(?:語音訊息|语音消息|语音讯息|照片|圖片|图片|表情包?|贴图)[ \t]*[：:]?[ \t]*)?<(msg|voice|ima|表情|sticker|转账|红包|撤回|recall|电话)(?=[\s>])[^>]*>([\s\S]*?)<\/\1\s*>/i;
 
-const GROUP_BUBBLE = /(?:^|\n)[ \t]*(?:([^<>\n：:]{1,48})[：:][ \t]*)?<(msg|voice|ima|表情|sticker|转账|红包|撤回|recall)(?=[\s>])[^>]*>([\s\S]*?)<\/\2\s*>/i;
+const GROUP_BUBBLE = /(?:^|\n)[ \t]*(?:([^<>\n：:]{1,48})[：:][ \t]*)?<(msg|voice|ima|表情|sticker|转账|红包|撤回|recall|电话)(?=[\s>])[^>]*>([\s\S]*?)<\/\2\s*>/i;
 
 function decodeBubble(tag, content) {
     const text = content.trim();
@@ -417,14 +423,14 @@ export function stripPhotoMemories(value, onPhoto) {
 
 export function createTagStreamParser(onBubble, onPhoto, resolveSpeaker) {
     let speaker = '', sameLine = false;
-    let matched = false;
+    let matched = false, dialing = false, silent = false;
     let buf = '';
     let emitted = 0;
     let thinking = '';
     let heart = '';
 
     async function emit(bubble) {
-        if (!bubble) return;
+        if (!bubble || dialing) return;
         if (bubble.role === 'char' && !bubble.payment) {
             bubble.text = cleanTextReply(bubble.text);
             if (!bubble.text) return;
@@ -438,6 +444,10 @@ export function createTagStreamParser(onBubble, onPhoto, resolveSpeaker) {
     }
 
     async function emitMessage(tag, body) {
+        if (tag === '电话') {
+            if (!resolveSpeaker && body.trim() === '拨打') dialing = true;
+            return;
+        }
         // A preset may still wrap the whole reply in <msg>, including stickers or recalls.
         let start = 0;
         if (tag === 'msg') {
@@ -493,7 +503,6 @@ export function createTagStreamParser(onBubble, onPhoto, resolveSpeaker) {
             }
             sameLine = true;
             buf = buf.slice(match.index + match[0].length);
-            if (!resolveSpeaker) buf = buf.trimStart();
             await emitMessage(match[1 + offset].toLowerCase(), match[2 + offset]);
         }
     }
@@ -506,10 +515,23 @@ export function createTagStreamParser(onBubble, onPhoto, resolveSpeaker) {
             if (chunk.includes('>') && /<\/(?:msg|voice|ima|表情|sticker|转账|红包|撤回|recall)\s*>/i.test(buf)) await drain(false);
         },
         async end() {
+            const trailingDial = !resolveSpeaker && /(?:^|\n)[ \t]*\{(?:拨号|拨通电话)\}\s*$/.exec(buf);
+            const standalone = trailingDial && (!matched || trailingDial[0].startsWith('\n'));
             await drain(true);
-            if (!emitted && !(matched && resolveSpeaker)) {
-                const plain = buf.replace(/<\/?(?:msg|voice|ima|表情|sticker|转账|红包|撤回|recall)(?=[\s>])[^>]*>/gi, '');
+            // Only a complete, standalone trailing instruction can start a call.
+            // Wait for the final chunk so quotes and unfinished bubbles stay inert.
+            if (!resolveSpeaker && !emitted && /^<沉默\s*\/>$/.test(buf.trim())) {
+                silent = true;
+                buf = '';
+                return 0;
+            }
+            const dial = standalone && /(?:^|\n)[ \t]*\{(?:拨号|拨通电话)\}\s*$/.exec(buf);
+            const canDial = dial && !/[<>]|```/.test(buf.slice(0,dial.index));
+            if (canDial) buf = buf.slice(0,dial.index);
+            if (!emitted && !dialing && !(matched && resolveSpeaker)) {
+                const plain = buf.replace(/<电话>[^<]*(?:<\/电话>)?/g, '').replace(/<\/?(?:msg|voice|ima|表情|sticker|转账|红包|撤回|recall)(?=[\s>])[^>]*>/gi, '');
                 for (const line of plain.split(/\n+/).map(s => s.trim()).filter(s => s && !s.startsWith('```'))) {
+                    if (/^\{(?:拨号|拨通电话|接听|拒接|未接|挂断)\}$/.test(line)) continue;
                     if (resolveSpeaker) {
                         const pair = line.match(/^([^<>：:]{1,48})[：:]\s*(.+)$/);
                         if (/[<>]/.test(line)) continue;
@@ -520,10 +542,13 @@ export function createTagStreamParser(onBubble, onPhoto, resolveSpeaker) {
                     await emit({ role: 'char', text: line });
                 }
             }
+            if (canDial) dialing = true;
             buf = '';
             return emitted;
         },
         get emitted() { return emitted; },
+        get dialing() { return dialing; },
+        get silent() { return silent; },
         getThinking() { return thinking; },
         getHeart() { return heart; },
     };

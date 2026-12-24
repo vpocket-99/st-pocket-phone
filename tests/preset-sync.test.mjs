@@ -1,210 +1,211 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { bindPhonePresetEdits } from '../preset-sync.js';
+import { readFileSync } from 'node:fs';
+import * as Library from '../preset-sync.js';
+import { linkedMessages } from '../linked-prompt.js';
+import { basicPhonePreset } from '../preset-rules.js';
 
-const first = '📱 手改', second = '📱 另一个';
-const save = '#completion_prompt_manager_popup_entry_form_save';
-const update = '#update_oai_preset';
-const tick = () => new Promise(resolve => setImmediate(resolve));
-
-function fixture() {
-    const original = {
-        prompts: ['main', 'custom', 'voice'].map(identifier => ({identifier, content: identifier})),
-        prompt_order: [100000,100001].map(character_id => ({character_id,
-            order:['main', 'custom', 'voice'].map(identifier => ({identifier, enabled:true}))})),
-        temperature: 1, extensions: {other: 'unchanged'},
+const bundle = JSON.parse(readFileSync(new URL('../预设/口袋小手机预设-v1.2.json',import.meta.url)));
+const def = '📱 口袋小手机预设-v1.2';
+const personal = '📱 手改';
+function manager(records) {
+    return {
+        getPresetList:()=>({preset_names:Object.fromEntries(Object.keys(records).map((k,i)=>[k,i]))}),
+        getCompletionPresetByName:name=>records[name],
+        savePreset:()=>assert.fail('must not save host preset'),
+        selectPreset:()=>assert.fail('must not switch host preset'),
     };
-    const presets = { [first]: structuredClone(original), [second]: structuredClone(original), main: structuredClone(original) };
-    const storage = structuredClone(presets);
-    const listeners = {}, events = {}, errors = [], saves = [], notices = [];
-    let sort, selected = first, dropdown = 'custom';
-    const live = structuredClone({...original, preset_settings_openai: first, temperature: 0.3, temporary: 'runtime'});
-    const manager = {
-        getSelectedPresetName: () => selected,
-        getCompletionPresetByName: name => presets[name],
-        async savePreset(name, body, options) {
-            saves.push({name, body, options});
-            await manager.block?.();
-            storage[name] = body;
-        },
-    };
-    const doc = {
-        addEventListener(type, fn, capture = false) { (listeners[type] ??= []).push({fn,capture}); },
-        getElementById: () => ({value:dropdown}),
-    };
-    doc.defaultView = doc;
-    const types = {SETTINGS_UPDATED:'saved', OAI_PRESET_CHANGED_BEFORE:'before', OAI_PRESET_CHANGED_AFTER:'after'};
-    const sync = bindPhonePresetEdits({
-        doc, types, events: {on(type, fn) { events[type] = fn; }},
-        getManager: () => manager, getLive: () => live, accept: name => name.startsWith('📱 '),
-        getFullPreset: state => structuredClone({...state, temporary:undefined}),
-        jquery: () => ({ on(event, selector, fn) { sort = fn; } }),
-        onError: name => errors.push(name), onUpdated: name => notices.push(name),
-    });
-    function click(selector, id, hostHandler) {
-        dropdown = id;
-        const target = {
-            id: selector.startsWith('#') ? selector.slice(1) : '',
-            dataset: {pmPrompt:id, pmIdentifier:id},
-            matches: q => q.split(', ').includes(selector),
-            closest(q) { return this.matches(q) || q === '[data-pm-identifier]' ? this : null; },
-        };
-        let stopped = false;
-        const event = {target, preventDefault() {}, stopImmediatePropagation() { stopped = true; }};
-        for (const {fn,capture} of listeners.click) if (capture) fn(event);
-        if (!stopped) {
-            hostHandler?.();
-            for (const {fn,capture} of listeners.click) if (!capture) fn(event);
-        }
-    }
-    function choose(name) {
-        selected = live.preset_settings_openai = name;
-        events.before();
-        Object.assign(live, structuredClone(presets[name]));
-        events.after();
-    }
-    function edit(content) {
-        click(save, 'custom', () => {live.prompts[1].content = content;});
-    }
-    return { manager, presets, storage, live, sync, listeners, click, edit, errors, notices, saves, choose, events, sort,
-        exportNow: () => structuredClone(presets[selected]) };
 }
 
-test('entry save immediately reaches native export, reload and the correct named preset only', async () => {
-    const t = fixture();
-    t.live.prompt_order[1].order[2].enabled = false;
-    t.live.prompts[0].content = 'stale main';
-    t.edit('manual');
-    const result = t.exportNow();
-    assert.equal(result.prompts[1].content, 'manual');
-    assert.equal(result.prompts[0].content, 'main');
-    assert.equal(result.temperature, 1);
-    assert.equal(result.temporary, undefined);
-    assert.equal(result.prompt_order[1].order[2].enabled, true);
-    t.choose(second);
-    assert.equal(t.exportNow().prompts[1].content, 'custom');
-    t.choose(first);
-    assert.equal(t.live.prompts[1].content, 'manual');
-    await tick();
-    assert.deepEqual(t.storage[first], result);
-    assert.deepEqual(t.saves.map(s=>s.options), [{skipUpdate:true}]);
+test('migration takes the current named copy and keeps differing cached and unsaved edits, including detached rows', () => {
+    const old = structuredClone(bundle), named = structuredClone(bundle);
+    named.prompts[0].content = '编辑版';
+    named.prompt_order[1].order.reverse();
+    named.prompt_order[0].order.splice(4,2);
+    named.extensions.custom={ untouched:true };
+    const live = structuredClone(named);
+    live.temperature = 0;
+    const state = {phonePresetName:personal, phonePresets:{[personal]:{settings:old}},phoneSessionBorrowed:true};
+    const pm = manager({Default:bundle, [personal]:named,[def]:bundle});
+    assert.ok(Library.migrate(state,pm,bundle,def,live));
+    assert.equal(state.phonePresetName,personal);
+    assert.deepEqual(state.phonePresets[personal].settings,named);
+    assert.deepEqual(state.phonePresets[personal+'（旧缓存）'].settings,old);
+    assert.deepEqual(state.phonePresets[personal+'（运行时）'].settings,live);
+    assert.ok(!state.phonePresets.Default);
+    assert.ok(!state.phoneSessionBorrowed);
+    named.prompts[0].content='外部再次修改';
+    const local=state.phonePresets[personal].settings;
+    assert.equal(local.prompts[0].content,'编辑版');
+    local.prompts[0].content='独立库修改';
+    assert.equal(named.prompts[0].content,'外部再次修改');
+    delete state.phonePresets[def];
+    assert.equal(Library.migrate(state,null,bundle,def,null),false);
+    assert.equal(state.phonePresets[def],undefined);
+    assert.equal(local.prompts[0].content,'独立库修改');
 });
 
-test('a slow write, fast whole update, and another edit cannot complete out of order', async () => {
-    const t = fixture();
-    let release;
-    t.manager.block = () => new Promise(resolve => { release = resolve; });
-    t.edit('one');
-    await tick();
-    t.click(update, '', () => assert.fail('native concurrent POST'));
-    t.edit('two');
-    t.edit('three');
-    assert.equal(t.exportNow().prompts[1].content, 'three');
-    assert.equal(t.saves[0].body.prompts[1].content, 'one');
-    await tick();
-    assert.equal(t.saves.length, 1);
-    delete t.manager.block;
-    release();
-    await tick();
-    assert.equal(t.saves.length, 2);
-    assert.equal(t.storage[first].temperature, 0.3);
-    assert.equal(t.storage[first].prompts[1].content, 'three');
-    assert.equal(t.sync.pending.size, 0);
+test('an unavailable host defers migration, fresh installs seed only the phone library',()=>{
+    const s={};
+    assert.equal(Library.migrate(s,null,bundle,def),false);
+    assert.deepEqual(s,{});
+    assert.ok(Library.migrate(s,manager({Default:{}}),bundle,def));
+    assert.deepEqual(Library.names(s),[def]);
+    assert.deepEqual(s.phonePresets[def].settings,bundle);
+    assert.notEqual(s.phonePresets[def].settings,bundle);
 });
 
-test('full update and rapid export use the same snapshot even when selection changes', async () => {
-    const t = fixture();
-    t.live.prompts[0].content = 'full';
-    t.click(update, '');
-    const result = t.exportNow();
-    t.choose(second);
-    await tick();
-    assert.equal(result.prompts[0].content, 'full');
-    assert.deepEqual(t.storage[first], result);
-    assert.equal(t.storage[second].prompts[0].content, 'main');
-    assert.deepEqual(t.notices, [first]);
-});
-
-test('normal presets, settings events, transient states and a mismatched selector are never written', async () => {
-    const t = fixture();
-    t.events.before();
-    t.edit('loading');
-    t.events.after();
-    t.live.preset_settings_openai = second;
-    t.edit('wrong target');
-    t.choose('main');
-    t.edit('normal main');
-    let native = false;
-    t.click(update, '', () => { native = true; });
-    t.events.saved();
-    await tick();
-    assert(native);
-    assert.deepEqual(t.saves, []);
-    assert.deepEqual(t.presets, t.storage);
-});
-
-test('detach and cancellation retain a definition, confirmed deletion cleans both orders before export', async () => {
-    const t = fixture();
-    t.click('.prompt-manager-detach-action', 'custom', () => t.live.prompt_order[1].order.splice(1,1));
-    t.click('.completion_prompt_manager_footer .caution','custom');
-    t.events.saved();
-    const detached = t.exportNow();
-    assert.equal(detached.prompts.length, 3);
-    assert.deepEqual(detached.prompt_order.map(g=>g.order.length),[3,2]);
-    t.click('.completion_prompt_manager_footer .caution','custom');
-    t.live.prompts.splice(1,1);
-    t.click('#export_oai_preset');
-    await tick();
-    for (const preset of [t.live, t.exportNow(), t.storage[first]]) {
-        assert.equal(preset.prompts.length, 2);
-        assert.deepEqual(preset.prompt_order.map(g=>g.order.length),[2,2]);
-        assert(!JSON.stringify(preset).includes('custom'));
+test('personal selection survives with no named file, and an edited legacy v1.1 is never replaced by stock',()=>{
+    for (const choice of [personal,'📱 口袋小手机预设-v1.1','口袋小手机预设-v1']) {
+        const old=structuredClone(bundle);
+        old.prompts.pop();
+        const s={phonePresetName:choice,phonePresets:{[choice]:{settings:old}}};
+        Library.migrate(s,manager({[def]:bundle}),bundle,def);
+        assert.equal(s.phonePresetName,choice);
+        assert.deepEqual(s.phonePresets[choice].settings,old);
     }
 });
 
-test('new row, insert at top, toggle and sort preserve the inactive order and unrelated switches', async () => {
-    const t = fixture();
-    const rows = t.live.prompt_order[1].order;
-    rows[2].enabled = false;
-    t.click(save, 'extra', () => t.live.prompts.push({ identifier:'extra', content:'own' }));
-    t.click('.completion_prompt_manager_footer .fa-chain','extra', () => rows.unshift({identifier:'extra',enabled:false}));
-    t.click('.prompt-manager-toggle-action','extra', () => { rows[0].enabled = true; });
-    assert.equal(t.exportNow().prompt_order[1].order[0].identifier, 'extra');
-    t.sort();
-    rows.reverse();
-    await tick();
-    const result = t.storage[first];
-    assert.deepEqual(result.prompt_order[1].order.map(p=>p.identifier), ['voice','custom','main','extra']);
-    assert(result.prompt_order[1].order.every(p=>p.enabled));
-    assert.deepEqual(result.prompt_order[0], t.storage.main.prompt_order[0]);
-    assert.equal(result.prompts.at(-1).content, 'own');
+test('independent copies preserve explicit switches and order selection, never the source connection',()=>{
+    const s={phonePresets:{}};
+    const source={...bundle,custom_url:'private',custom_include_headers:'private',proxy_password:'private',openai_model:'private'};
+    assert.equal(Library.add(s,personal,source,100000),personal);
+    const copy=Library.add(s,personal,source);
+    assert.notEqual(copy,personal);
+    assert.doesNotMatch(JSON.stringify(s),/private/);
+    assert.equal(Library.selectedOrder(s.phonePresets[personal]).character_id,100000);
+    assert.equal(Library.selectedOrder(s.phonePresets[copy]).character_id,100001);
+    Library.selectedOrder(s.phonePresets[personal]).order.reverse();
+    assert.deepEqual(s.phonePresets[copy].settings.prompt_order,source.prompt_order);
+    assert.notEqual(Library.uniqueName(s.phonePresets,'__proto__'),'__proto__');
 });
 
-test('failed saves can still be exported and retried with the same text', async () => {
-    const t = fixture();
-    t.manager.block = () => { throw Error('offline'); };
-    t.edit('keep');
-    await tick();
-    assert.equal(t.exportNow().prompts[1].content,'keep');
-    assert.deepEqual(t.errors, [first]);
-    assert.equal(t.storage[first].prompts[1].content, 'custom');
-    delete t.manager.block;
-    t.edit('keep');
-    await tick();
-    assert.equal(t.storage[first].prompts[1].content,'keep');
-    assert.equal(t.sync.pending.size, 0);
+test('typed request parameters never inherit prompt content or unrelated host sampling values',()=>{
+    const params=Library.parameters({...bundle,temperature:0,stream_openai:false,top_p:0,show_thoughts:false,custom_url:'ignored'},
+        {chat_completion_source:'custom',custom_url:'host'});
+    assert.equal(params.temp_openai,0);
+    assert.equal(params.top_p_openai,0);
+    assert.equal(params.stream_openai,false);
+    assert.equal(params.show_thoughts,false);
+    assert.equal(params.custom_url,'host');
+    assert.equal(params.prompts,undefined);
+    assert.equal(params.prompt_order,undefined);
 });
 
-test('leaving an editor open cannot send its text to another phone preset', async () => {
-    const t = fixture();
-    t.click('.prompt-manager-edit-action','custom');
-    t.choose(second);
-    t.edit('do not transfer');
-    await tick();
-    assert.equal(t.live.prompts[1].content,'custom');
-    assert.deepEqual(t.saves, []);
-    t.click('.prompt-manager-edit-action','custom');
-    t.edit('correct');
-    await tick();
-    assert.equal(t.storage[second].prompts[1].content,'correct');
+function fixture() {
+    const settings=basicPhonePreset(bundle);
+    const order=settings.prompt_order[1].order;
+    const ctx={chat:[{mes:'主聊中的问候',name:'小林'}],
+        chatCompletionSettings:{prompts:[{content:'主预设泄漏'}]},
+        substituteParams:t=>t.replaceAll('{{user}}','被重复展开'),
+        generate:()=>assert.fail('unexpected host generation')};
+    return {settings,order,ctx,fields:{description:'角色资料',persona:'用户资料'},world:{},
+        char:'小林',user:'小夏',data:{phoneInput:'用户原文 {{user}}',phoneHistory:'短信历史',phoneMemory:'摘要'},
+};
+}
+
+test('linked assembly follows the independent order, protects literal data and leaves host and library unchanged',async()=>{
+    const f=fixture();
+    const before=JSON.stringify(f);
+    const result=await linkedMessages(f);
+    const text=result.map(m=>m.content).join('\n');
+    assert.match(text,/角色资料/);
+    assert.match(text,/摘要[\s\S]*主聊中的问候[\s\S]*短信历史/);
+    assert.match(text,/用户原文 {{user}}/);
+    assert.doesNotMatch(text,/主预设泄漏|重复展开/);
+    assert.equal(JSON.stringify(f),before);
+    f.order.find(r=>r.identifier==='sms_user_input').enabled=false;
+    await assert.rejects(linkedMessages(f),/phoneInput/);
+});
+
+test('linked token trimming drops main history only, including when identical to current input', async()=>{
+    const f=fixture();
+    f.ctx.chat=[{mes:'重复',is_user:true},{mes:'新楼层'}];
+    const trimmed=[];
+    f.onTrim=n=>trimmed.push(n);
+    f.data.phoneInput='重复';
+    f.settings.prompts.find(p=>p.identifier==='sms_user_input').content='{{phoneInput}}';
+    f.ctx.getTokenCountAsync=async text=>text.split('重复').length>2?10000000:1;
+    const output=await linkedMessages(f);
+    assert.equal(output.filter(m=>m.content==='重复').length,1);
+    assert.equal(output.at(-1).content,'重复');
+    assert.deepEqual(trimmed,[1]);
+    f.ctx.chat.pop();
+    await assert.rejects(linkedMessages(f),/contextLimit/);
+});
+
+test('phone code has no native prompt editor, preset switches, host writes or quiet-generation fallback',()=>{
+    const src=readFileSync(new URL('../index.js',import.meta.url),'utf8');
+    assert.doesNotMatch(src,/\.selectPreset\(|\.savePreset\(|settings_preset_openai|completion_prompt_manager|generateQuietPrompt\(|OAI_PRESET_CHANGED|bind_preset_to_connection/);
+});
+
+test('ordinary cached host presets stay archived and never appear as phone choices',()=>{
+    const other = {prompts:[{identifier:'main', content:'host'}], prompt_order:[{character_id:1,order:[]}]};
+    const s={phonePresets:{Default:{settings:other}}};
+    Library.migrate(s,manager({Default:other}),bundle,def);
+    assert.deepEqual(Library.names(s),[def]);
+    assert.deepEqual(s.phonePresets.Default.settings,other);
+    const restored={phonePresets:{}};
+    Library.restore(restored,s);
+    assert.deepEqual(Library.names(restored),[def]);
+    assert.deepEqual(restored.phonePresets.Default.settings,other);
+});
+
+test('restoring an independent library preserves conflicting versions and both selected orders',()=>{
+    const s={phonePresets:{}}, incoming={phonePresets:{}};
+    Library.add(s,personal,bundle,100000);
+    Library.add(incoming,personal+'（导入前）',bundle);
+    Library.add(incoming,personal,bundle,100001);
+    Library.restore(s,incoming);
+    assert.equal(s.phonePresetName,personal);
+    assert.equal(Library.names(s).length,3);
+    assert.equal(s.phonePresets[personal+'（导入前） 2'].orderId,100000);
+    assert.equal(s.phonePresets[personal].orderId,100001);
+    s.phonePresets[personal].settings.prompts.pop();
+    assert.deepEqual(incoming.phonePresets[personal].settings,bundle);
+});
+
+test('linked world information follows enabled markers and never writes main-chat timing',async()=>{
+    const f=fixture();
+    const entries=[{uid:0,world:'book',key:['问候'],position:0,order:100,hash:23,decorators:[],sticky:2,content:'晴天'}];
+    f.ctx.getTokenCountAsync=async text=>text.length;
+    f.ctx.chatMetadata={timedWorldInfo:{sticky:{},cooldown:{}}};
+    f.world={getSortedEntries:async()=>structuredClone(entries),getWorldInfoSettings:()=>({world_info_depth:2})};
+    const before=structuredClone(f.ctx.chatMetadata);
+    const marker=f.order.find(row=>row.identifier==='worldInfoBefore');
+    marker.enabled=true;
+    assert.ok((await linkedMessages(f)).some(m=>m.content.includes('晴天')));
+    assert.deepEqual(f.ctx.chatMetadata,before);
+    marker.enabled=false;
+    assert.ok(!(await linkedMessages(f)).some(m=>m.content.includes('晴天')));
+});
+
+test('phone controls follow source metadata and slider constraints without reading host values', async()=>{
+    const {parameterSpecs,contextLimit} = await import('../preset-parameters.js');
+    const native = {
+        temp_openai:{min:'0',max:'1.5',step:'0.01',get value(){assert.fail('main preset value read');}},
+        top_k_openai:{min:'0',max:'500',step:'1',sources:'openrouter,claude'},
+        n_openai:{min:'1',sources:'openai,custom'},
+        openai_reasoning_effort:{options:[{value:'min',textContent:'极低'},{value:'auto',textContent:'自动'}]},
+    };
+    for (const item of Object.values(native)) item.closest = ()=>({dataset:{source:item.sources}});
+    const list = source=>parameterSpecs({source}, id=>native[id]);
+    const openai=list('openai');
+    assert.deepEqual(openai.slice(0,8).map(x=>x.key),['max_context_unlocked','openai_max_context','openai_max_tokens',
+        'n','stream_openai','temperature','frequency_penalty','presence_penalty']);
+    assert.ok(!openai.some(x=>x.key==='top_k'));
+    const temp=openai.find(x=>x.key==='temperature');
+    assert.deepEqual([temp.min,temp.max,temp.step],[0,1.5,0.01]);
+    assert.deepEqual(openai.find(x=>x.key==='reasoning_effort').options,[['min','极低'],['auto','自动']]);
+    assert.ok(list('openrouter').some(x=>x.key==='top_k'));
+    assert.ok(!list('openrouter').some(x=>x.key==='n'));
+    assert.equal(contextLimit({source:'openai',nativeMax:8191},true),2000000);
+    assert.equal(contextLimit({source:'openai',nativeMax:8191},false),8191);
+    assert.equal(contextLimit({source:'openai',model:'gpt-4o',nativeMax:2000000},false),128000);
+});
+
+test('OpenRouter transform is a generation choice and does not import routing or credentials',()=>{
+    const copy=Library.portable({openrouter_middleout:'off', openrouter_model:'private',openrouter_providers:['private'], max_context_unlocked:false});
+    assert.deepEqual(copy,{openrouter_middleout:'off',max_context_unlocked:false});
+    assert.equal(Library.parameters(copy,{openrouter_middleout:'auto'}).openrouter_middleout,'off');
 });

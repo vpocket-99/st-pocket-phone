@@ -45,9 +45,9 @@ function setup() {
         persistSettingsNow = () => events.push('saved');
         stopVoice = hideBubbleMenu = syncIdleSettings = syncMoreVoiceSummary = updateHeader =
             renderMessages = syncMultilangMoreLabel = applyChatBackground = refreshFab =
-            stopModelReply = restorePhonePresetWithRetry = syncComposerHint = autoGrowComposerInput = () => {};
+            stopModelReply = syncComposerHint = autoGrowComposerInput = () => {};
         openModal = data => { modal = data; };
-        mountStPresetUi = () => events.push('preset');
+        mountPresetEditor = () => events.push('preset');
         refreshSmsUi = () => events.push('sms');
         return { handleMoreAction, listCharacterRosterEntries, renderCharacterRoster, previewRosterAvatar, getModal: () => modal,
             showView, currentRecord, openPhoneChatForCharacter, onChatContextChanged, prefs: getSettings(), events };

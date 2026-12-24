@@ -1,3 +1,6 @@
+import { promptSections } from './memory-context.js';
+export { fitHistory } from './memory-context.js';
+import { copyFields, recover } from './calls.js';
 import { scanWorldInfo } from './world-scan.js';
 import * as Groups from './groups.js';
 
@@ -101,37 +104,6 @@ export async function branchLore({ card, user, data, settings, loadWorldInfo, ge
     return { ...result, effects: metadata.timedWorldInfo };
 }
 
-// Split only the history portion of a prompt when an entry requires a
-// specific depth/role. The current user input counts as the newest turn.
-function insertDepth(messages, lore, lines, historyIndex, hasInput) {
-    if (!lore?.WIDepthEntries?.length) return;
-    const history = lines.join('\n');
-    const row = messages[historyIndex];
-    const start = history && row ? row.content.indexOf(history) : -1;
-    let offset = 0;
-    const parts = [];
-    for (const { depth = 4, role, entries } of [...lore.WIDepthEntries].sort((a,b) => b.depth - a.depth)) {
-        const item = { role: ['system','user','assistant'][role] || 'system', content: entries.join('\n') };
-        if (depth === 0) { messages.push(item); continue; }
-        if (start < 0) {
-            const lastUser = messages.findLastIndex(m => m.role === 'user');
-            messages.splice(lastUser < 0 ? messages.length : lastUser, 0, item);
-            continue;
-        }
-        const n = Math.min(lines.length, Math.max(0, lines.length + Number(hasInput) - depth));
-        const end = start + lines.slice(0,n).join('\n').length;
-        const content = row.content.slice(offset,end);
-        if (content.trim()) parts.push({role: row.role, content});
-        parts.push(item);
-        offset = end;
-    }
-    if (parts.length) {
-        const content = row.content.slice(offset);
-        if (content.trim()) parts.push({role: row.role, content});
-        messages.splice(historyIndex, 1, ...parts);
-    }
-}
-
 export function branchMessages({ prompts, order, card, user, data, scene, legacyPin = '' }) {
     const vars = {
         char: card.name, user: user.name, persona: user.description,
@@ -156,9 +128,9 @@ export function branchMessages({ prompts, order, card, user, data, scene, legacy
         dialogueExamples: [...examples(0),vars.mesExamples,...examples(1)].filter(Boolean).join('\n'), personaDescription: vars.persona,
     };
     const byId = new Map(prompts.map(p => [p.identifier, p]));
-    const result = [];
+    const smsTail = data.smsTail ?? (data.historyLines || []).map(content => ({role:'system', content}));
+    const sections = promptSections({...data, smsTail});
     const used = new Set();
-    let historyIndex = -1;
     for (const item of order) {
         if (!item.enabled) continue;
         const p = byId.get(item.identifier);
@@ -168,20 +140,18 @@ export function branchMessages({ prompts, order, card, user, data, scene, legacy
         if (data.branchOpening && !p.marker) {
             content = content.replace(/【{{user}}\s*本轮发出的短信】\s*<UserInput>\s*{{\s*phoneInput\s*}}\s*<\/UserInput>/g, '{{phoneInput}}');
         }
-        if (Object.hasOwn(markers, p.identifier)) content = markers[p.identifier];
-        else if (p.marker) continue;
-        else content = content.replace(/{{\s*([^{}]+?)\s*}}/g, (_, k) => {
+        const marker = Object.hasOwn(markers, p.identifier);
+        if (p.marker && !marker) continue;
+        const expand = text => text.replace(/{{\s*([^{}]+?)\s*}}/g, (_, k) => {
             if (k.startsWith('outlet::')) {
                 const outlet = lore?.outletEntries?.[k.slice(8).trim()];
                 return Array.isArray(outlet) ? outlet.join('\n') : '';
             }
-            if (k === 'phoneHistory') historyIndex = result.length;
             if (!Object.hasOwn(vars, k)) return '';
             used.add(k);
             return vars[k] || '';
         });
-        if (!content?.trim()) continue;
-        result.push({ role: ['user', 'assistant'].includes(p.role) ? p.role : 'system', content });
+        sections.add(p, content, marker ? () => markers[p.identifier] : expand, marker);
     }
     if (!used.has('phoneInput')) throw new Error('missing phoneInput');
     const context = [
@@ -191,13 +161,20 @@ export function branchMessages({ prompts, order, card, user, data, scene, legacy
         legacyPin,
         ...(lore?.ANAfterEntries || []),
         !used.has('phoneMemory') && vars.phoneMemory,
-        !used.has('phoneHistory') && vars.phoneHistory,
+        !smsTail.length && !used.has('phoneHistory') && vars.phoneHistory,
     ].filter(Boolean).join('\n\n');
-    result.unshift({ role: 'system', content: context });
+    const {rules, opening, closing, inputs} = sections.finish();
+    const result = [{role:'system', content:context}, ...rules, ...opening, ...closing];
+    const end = result.length;
+    for (const e of [...(lore?.WIDepthEntries || [])].sort((a,b) => a.depth-b.depth)) {
+        const back = Math.max(0, (e.depth ?? 4) - Number(!!data.phoneInput));
+        const anchor = back && smsTail.length ? result.indexOf(smsTail[Math.max(0,smsTail.length-back)]) : end;
+        result.splice(anchor, 0, {role:['system','user','assistant'][e.role] || 'system',content:e.entries.join('\n')});
+    }
+    result.push(...inputs);
     if (data.branchOpening) {
         result.push({ role: 'user', content: expandNames([data.group ? '由群内成员主动开场，按群聊格式署名，不编造用户此前的言行。' : firstMessage, ...openingLines].join('\n\n')) });
     }
-    insertDepth(result, lore, data.historyLines || [], historyIndex + 1, !!data.phoneInput);
     return result;
 }
 
@@ -217,6 +194,7 @@ function portableRecord(record) {
     const messages = record.messages.filter(m => m.role !== 'meta').map(m => {
         if (!['char', 'user', 'sticker', 'voice', 'photo'].includes(m.role) || typeof m.text !== 'string') throw new Error('invalid message');
         const row = { role: m.role, ts: time(m.ts), text: m.text };
+        if (!record.group && m.callId) copyFields(m, row);
         if (record.group) {
             if (m.role !== 'user') row.speaker = Groups.cleanName(m.speaker) || '未知成员';
             if (m.role === 'user' && Groups.cleanName(m.recipient)) row.recipient = m.recipient;
@@ -233,6 +211,7 @@ function portableRecord(record) {
         if (ids.has(m.archivedIn)) row.archivedIn = m.archivedIn;
         return row;
     });
+    recover(messages);
     return {
         ...(record.group ? { group: Groups.portable(record.group) } : {}),
         title: record.title.trim(), scene: [string(record.scene), string(record.group?.supplement)].filter(Boolean).join('\n'), pinnedMemory: string(record.pinnedMemory),

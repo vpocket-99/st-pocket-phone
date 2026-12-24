@@ -1,3 +1,6 @@
+import { linkedMessages } from '../linked-prompt.js';
+import * as Calls from '../calls.js';
+import * as Presets from '../preset-sync.js';
 // Offline tests. Use a synthetic character and the shipped Chat Completion preset.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -13,73 +16,44 @@ const preset = JSON.parse(readFileSync(new URL('../预设/' + name + '.json', im
 const v12 = JSON.parse(readFileSync(new URL('../预设/口袋小手机预设-v1.2.json', import.meta.url)));
 
 function setup(old = {}, selectedPreset = preset, orderId = 100001, host = {}) {
-    const macros = {};
     const cfg = structuredClone(selectedPreset);
-    const pm = {
-        activeCharacter: {id: orderId},
-        getPromptOrderForCharacter({id}) { return cfg.prompt_order.find(g => g.character_id === id).order; },
-    };
+    const order = cfg.prompt_order.find(g=>g.character_id===orderId).order;
     const context = {
         name1: '用户甲', characterId: 0, characters: [{name:'甲',avatar:'a.png'}, {name:'乙',avatar:'b.png'}],
-        getCurrentChatId: () => 'thread', chatCompletionSettings: cfg,
-        registerMacro: (key, fn) => macros[key] = fn,
-        getPresetManager: () => ({getSelectedPresetName: () => name, findPreset: n => n === name ? 0 : undefined}),
+        getCurrentChatId: () => 'thread', chatCompletionSettings: {preset_settings_openai:"main"},
     };
     const deps = {
-        Groups, ...rules, ...stickers, document: {addEventListener(){}}, window: {addEventListener(){}},
+        Groups, cfgFixture:cfg, orderFixture:orderId, Calls, ...rules, ...stickers, document: {addEventListener(){}}, window: {addEventListener(){}},
         getStringHash: text => text === preset.prompts.find(p=>p.identifier==='sms_voice').content ? 8722645537026525 : 0,
         user_avatar:'', power_user:{}, getContext:()=>context, extension_settings:{'st-pocket-phone':{phonePresetName:name, ...old}},
-        saveSettingsDebounced(){}, saveSettings(){}, getChatCompletionPreset:structuredClone, promptManager:pm, ...host,
+        saveSettingsDebounced(){}, saveSettings(){}, getChatCompletionPreset:structuredClone, Presets, ...host,
     };
     const api = new Function(...Object.keys(deps), source.slice(source.indexOf('const MODULE_NAME'),source.indexOf('jQuery(async () => {'))+`
         phoneSessionActive=true;
-        registerPhoneMacros();
-        return {loadBundle:value=>{bundledPhonePreset=value;},getSmsHistoryCount, setCharPhoneLanguage, getLanguageMacroValue, syncPhonePresetEntries, ensurePhonePresetForGenerate, ensureDefaultPreset,
-          syncContext:()=>{stPresetMounted=true;syncPhoneContextControls();},restorePhoneContextBounds,
-          rememberRemovedPhonePrompt, phonePresetsForBackup, phonePresetForSave, snapshotActivePresetIntoPhoneStore,
-          phoneDataForTurn, withPhoneTurnData, orderSmsInPrompt, formatPhoneThreadPlainTranscript, buildMemoryCompressAsk,
+        const record = {settings:cfgFixture,orderId:orderFixture};
+        getSettings().phonePresets = { [getSettings().phonePresetName]: record };
+        const turn = () => phoneTurnData;
+        return {loadBundle:value=>{bundledPhonePreset=value;},historyEnabled, setCharPhoneLanguage, getLanguageMacroValue, workingPreset, turn, ensureDefaultPreset,
+          rememberRemovedPhonePrompt, phonePresetsForBackup,
+          phoneDataForTurn, withPhoneTurnData, withPhoneBackground, formatPhoneThreadPlainTranscript, buildMemoryCompressAsk,
           setPhoneMemorySummary, getPhoneMemorySummary, thread:activeThread, settings:getSettings()};
     `)(...Object.values(deps));
-    const order=pm.getPromptOrderForCharacter(pm.activeCharacter);
-    const render=()=>order.filter(e=>e.enabled).map(e=>cfg.prompts.find(p=>p.identifier===e.identifier)?.content || '')
-        .join('\n').replace(/{{(\w+)}}/g,(_,key)=>macros[key]?.() ?? '');
-    return {...api, cfg, macros, context, render, order};
+    let projected;
+    const sync = () => {
+        const last = projected;
+        projected = api.workingPreset();
+        return JSON.stringify(projected) !== JSON.stringify(last);
+    };
+    const render=()=>{
+        sync();
+        const vars = api.turn() || {Language:api.getLanguageMacroValue()};
+        return projected.order.filter(e=>e.enabled).map(e=>projected.settings.prompts.find(p=>p.identifier===e.identifier)?.content || '')
+            .join('\n').replace(/{{(\w+)}}/g,(_,key)=>key==='phoneVoice'?'':vars[key] ?? '');
+    };
+    return {...api, cfg, context, render, order, syncPhonePresetEntries:sync,
+        ensurePhonePresetForGenerate:sync, get projected(){return projected;},
+        on:id=>projected.order.find(r=>r.identifier===id)?.enabled};
 }
-
-test('unlocked context repairs stale native limits without rewriting the preset or an edit', () => {
-    const range={min:'512',max:'4095',value:'4095'};
-    const counter={min:'512',max:'4095',value:'4095'};
-    const unlock={checked:true};
-    const nodes={'#openai_max_context':range,'#openai_max_context_counter':counter,'#oai_max_context_unlocked':unlock};
-    const document={addEventListener(){},getElementById:id=>id==='pp-st-preset-mount'?{querySelector:q=>nodes[q]}:null};
-    const p=setup({},v12,100001,{document});
-    const original=structuredClone(p.cfg);
-    p.syncContext();
-    for(const node of [range,counter]){
-        assert.equal(node.max,'2000000');
-        assert.equal(node.value,'2000000');
-    }
-    assert.deepEqual(p.cfg,original);
-    p.cfg.openai_max_context='96000';
-    document.activeElement=counter;
-    counter.value='123';
-    p.syncContext();
-    assert.equal(range.value,'96000');
-    assert.equal(counter.value,'123');
-    document.activeElement=null;
-    p.syncContext();
-    assert.equal(counter.value,'96000');
-    p.cfg.max_context_unlocked=unlock.checked=false;
-    p.syncContext();
-    assert.equal(range.max,'4095');
-    assert.equal(counter.max,'4095');
-    p.cfg.max_context_unlocked=unlock.checked=true;
-    p.syncContext();
-    range.max='128000';
-    p.restorePhoneContextBounds();
-    assert.equal(range.max,'128000');
-    assert.equal(counter.max,'4095');
-});
 
 test('v1 delivers one copy of every phone field and no forced plugin instructions', async ()=>{
     const p=setup({phonePresetName:name});
@@ -95,23 +69,23 @@ test('v1 delivers one copy of every phone field and no forced plugin instruction
     const text=await p.withPhoneTurnData(data,p.render);
     for(const value of [data.phoneInput,data.phoneHistory,data.phoneMemory])assert.equal(text.split(value).length,2);
     assert.doesNotMatch(text,/小手机短信任务|<i18n>|<sticker>|Language: English/);
-    assert.equal(p.macros.phoneInput(),'');
+    assert.equal(p.turn(),null);
 });
 
-test('history count excludes this turn and meta messages, supports zero, and never crops compression input',()=>{
+test('unbounded history excludes this turn and meta messages and preserves explicit opt-out',()=>{
     const p=setup();
     for(let i=1;i<=65;i++)p.thread.push({role:i%2?'user':'char',text:'历史-'+i+'号'});
     p.thread.push({role:'meta',text:'系统错误'},{role:'user',text:'新消息'});
     const data=()=>p.phoneDataForTurn('新消息',66);
-    assert.equal(data().phoneHistory.split('\n').length,50);
-    assert.match(data().phoneHistory,/^甲: 历史-16号/);
+    assert.equal(data().phoneHistory.split('\n').length,65);
+    assert.match(data().phoneHistory,/^用户甲: 历史-1号/);
     assert.doesNotMatch(data().phoneHistory,/新消息|系统错误/);
     p.settings.smsHistoryCount=2;
-    assert.equal(data().phoneHistory,'甲: 历史-64号\n用户甲: 历史-65号');
+    assert.equal(data().phoneHistory.split('\n').length,65);
     p.settings.smsHistoryCount=0;
     assert.equal(data().phoneHistory,'');
     assert.equal(data().phoneInput,'新消息');
-    for(const n of [-1,'','1.5','x',null])assert.equal(p.getSmsHistoryCount(n),50);
+    for(const n of [-1,'','1.5','x',null])assert.equal(p.historyEnabled(n),true);
     const ask=p.buildMemoryCompressAsk(p.formatPhoneThreadPlainTranscript(),'旧记忆原文');
     assert.match(ask,/用户甲 与 甲/);
     assert.match(ask,/旧记忆原文[\s\S]*历史-1号[\s\S]*历史-65号[\s\S]*新消息/);
@@ -126,27 +100,27 @@ test('translation follows the selected character and editable preset, including 
     prompt.content+='测试原文不覆盖';
     p.setCharPhoneLanguage('custom','char:a.png',' 外星语 ');
     p.syncPhonePresetEntries();
-    assert(entry.enabled);
-    assert.equal(p.macros.Language(),'外星语');
+    assert(p.on(entry.identifier));
+    assert.equal(p.getLanguageMacroValue(),'外星语');
     assert.match(p.render(),/外星语[\s\S]*<i18n>[\s\S]*测试原文不覆盖/);
     p.context.characterId=1;
     p.syncPhonePresetEntries();
-    assert(!entry.enabled);
-    assert.equal(p.macros.Language(),'');
+    assert(!p.on(entry.identifier));
+    assert.equal(p.getLanguageMacroValue(),'');
     assert.doesNotMatch(p.render(),/外星语|<i18n>|测试原文不覆盖/);
     for(const id of ['en','ja','ko','ru','yue','fr','de','es']) {
         p.setCharPhoneLanguage(id);
         p.syncPhonePresetEntries();
-        assert(entry.enabled && p.macros.Language() && p.render().includes(p.macros.Language()));
+        assert(p.on(entry.identifier) && p.getLanguageMacroValue() && p.render().includes(p.getLanguageMacroValue()));
     }
     p.setCharPhoneLanguage('');
     p.syncPhonePresetEntries();
-    assert(!entry.enabled);
+    assert(!p.on(entry.identifier));
     p.context.characterId=0;
     p.syncPhonePresetEntries();
-    assert(entry.enabled && p.macros.Language()==='外星语');
+    assert(p.on(entry.identifier) && p.getLanguageMacroValue()==='外星语');
     await assert.rejects(p.withPhoneTurnData({phoneInput:'draft'},()=>{throw new Error('cancel');}));
-    assert.equal(p.macros.phoneInput(),'');
+    assert.equal(p.turn(),null);
 });
 
 test('old custom memory template stays editable and chat data cannot expand new placeholders',()=>{
@@ -177,7 +151,7 @@ test('phoneStickers is opt-in and only exposes enabled meanings during the phone
     const prompt=p.cfg.prompts.find(item=>item.content?.includes('{{phoneInput}}'));
     prompt.content+='\n{{phoneStickers}}';
     assert.match(await p.withPhoneTurnData(data,p.render),/偷看\n比心/);
-    assert.equal(p.macros.phoneStickers(),'');
+    assert.equal(p.turn(),null);
     p.context.characterId = 1;
     assert.equal(p.phoneDataForTurn('hi',0).phoneStickers,'偷看\n比心\n发呆');
     p.settings.characterOverrides['char:b.png'] = {disabledStickerPacks:['猫']};
@@ -262,31 +236,16 @@ for (const group of [100000, 100001]) {
     });
 }
 
-test('existing phone presets gain only the missing recall entry, including the native edit copy', () => {
-    const old = structuredClone(v12);
-    old.prompts[0].content = '保留我的修改';
-    for (const rows of [old.prompts, ...old.prompt_order.map(g => g.order)]) {
-        rows.splice(rows.findIndex(row => row.identifier === 'pp_phone_recall'), 1);
+test('opening older presets leaves deliberately removed entries absent', () => {
+    const old=structuredClone(v12);
+    for (const list of [old.prompts,...old.prompt_order.map(g=>g.order)]) {
+        for (const id of ['pp_phone_recall','pp_phone_heart']) list.splice(list.findIndex(e=>e.identifier===id),1);
     }
-    const p = setup({}, old);
-    const saved = structuredClone(old);
-    p.context.getPresetManager = () => ({getSelectedPresetName: () => name, getCompletionPresetByName: () => saved});
+    const p=setup({},old);
     p.loadBundle(v12);
-    p.settings.phonePresetName = '别的预设';
     p.syncPhonePresetEntries();
-    assert.deepEqual(p.cfg, old);
-    assert.deepEqual(saved, old);
-    p.settings.phonePresetName = name;
-    p.syncPhonePresetEntries();
-    p.syncPhonePresetEntries();
-    const expected = structuredClone(v12);
-    expected.prompts[0].content = '保留我的修改';
-    assert.deepEqual(saved, expected);
-    assert.deepEqual(p.cfg.prompts, expected.prompts);
-    for (const g of p.cfg.prompt_order) {
-        const entries = g.order.filter(e => e.identifier === 'pp_phone_recall');
-        assert.deepEqual(entries, [{identifier:'pp_phone_recall', enabled:true}]);
-    }
+    assert.deepEqual(p.cfg,old);
+    assert.deepEqual(p.projected.settings.prompts,old.prompts);
 });
 
 test('explicit removal of a seeded prompt survives export, reopening and automatic toggles', () => {
@@ -304,20 +263,13 @@ test('explicit removal of a seeded prompt survives export, reopening and automat
     }
 });
 
-test('phone snapshots take the named preset during a switch and refresh stale backup copies', () => {
-    const p = setup({}, v12);
-    const named = structuredClone(v12);
-    named.prompts[0].content = 'correct name';
-    p.cfg.prompts[0].content = 'previously selected';
-    const manager = p.context.getPresetManager();
-    manager.getCompletionPresetByName = key => key === name ? named : null;
-    p.context.getPresetManager = () => manager;
-    p.snapshotActivePresetIntoPhoneStore(name);
-    assert.deepEqual(p.settings.phonePresets[name].settings, named);
-    named.prompts[0].content = 'latest saved';
-    const copies = p.phonePresetsForBackup(p.settings);
-    assert.deepEqual(copies[name].settings, named);
-    assert.equal(p.settings.phonePresets[name].settings.prompts[0].content, 'correct name');
+test('backups read only the independent library and return detached snapshots',()=>{
+    const p=setup({},v12);
+    p.context.getPresetManager=()=>assert.fail('host lookup');
+    const copy=p.phonePresetsForBackup(p.settings);
+    assert.deepEqual(copy[name].settings,v12);
+    copy[name].settings.prompts[0].content='changed';
+    assert.deepEqual(p.cfg,v12);
 });
 
 test('both shipped presets and all orders only reference supported memory fields', () => {
@@ -334,29 +286,6 @@ test('both shipped presets and all orders only reference supported memory fields
 });
 
 for (const group of [100000, 100001]) {
-    test('saving a preset in an empty window keeps the saved pin preference ' + group, async () => {
-        const p = setup({}, v12, group);
-        const saved = structuredClone(v12);
-        const id = 'pp_phone_pinned_memory';
-        const row = p.order.find(e => e.identifier === id);
-        const savedRow = saved.prompt_order.find(g => g.character_id === group).order.find(e => e.identifier === id);
-        p.context.getPresetManager = () => ({ getSelectedPresetName: () => name, getCompletionPresetByName: () => saved });
-        const snapshot = () => p.phonePresetForSave(p.cfg).prompt_order.map(g => g.order.find(e => e.identifier === id).enabled);
-        for (const wanted of [true, false]) {
-            savedRow.enabled = wanted;
-            p.syncPhonePresetEntries();
-            assert.equal(row.enabled, false);
-            assert.deepEqual(snapshot(), saved.prompt_order.map(g => g.order.find(e => e.identifier === id).enabled));
-            assert.equal(row.enabled, false);
-            await p.withPhoneTurnData({phonePinnedMemory:'  第一行\n第二行  '}, () => {
-                p.ensurePhonePresetForGenerate();
-                assert.equal(row.enabled, wanted);
-                assert.equal(p.macros.phonePinnedMemory(), '  第一行\n第二行  ');
-            });
-            assert.equal(savedRow.enabled, wanted);
-        }
-    });
-
     test('pinned notes have an independent editable slot on linked turns ' + group, async () => {
         const p = setup({}, v12, group);
         const id = 'pp_phone_pinned_memory';
@@ -367,25 +296,25 @@ for (const group of [100000, 100001]) {
         assert.equal(row.enabled, true);
         p.setPhoneMemorySummary('旧短信摘要');
         const data = p.phoneDataForTurn('问候', 0);
-        const render = async () => p.orderSmsInPrompt([{role:'system', content:await p.withPhoneTurnData(data, () => {
+        const render = async () => p.withPhoneBackground([{role:'system', content:await p.withPhoneTurnData(data, () => {
             p.ensurePhonePresetForGenerate();
             return p.render();
         })}],data)
             .map(m => m.content).join('\n');
         entry.content = '我写的标题\n{{phonePinnedMemory}}';
         assert.doesNotMatch(await render(), /我写的标题/);
-        assert.equal(row.enabled, false);
+        assert.equal(p.on(id), false);
         data.phonePinnedMemory = '  \n\t';
         assert.doesNotMatch(await render(), /我写的标题/);
         data.phonePinnedMemory = '长岛 {{char}}';
         const text = await render();
         assert.equal(row.enabled, true);
         assert.match(text, group === 100000
-            ? /我写的标题\n长岛 \{\u200B\{char}}\s+【短信长期记忆】\n旧短信摘要/
-            : /【短信长期记忆】\n旧短信摘要[\s\S]*<\/ChatHistory>[\s\S]*我写的标题\n长岛 \{\u200B\{char}}/);
+            ? /我写的标题\n长岛 \{\{char}}\s+【短信长期记忆】\n旧短信摘要/
+            : /【短信长期记忆】\n旧短信摘要[\s\S]*<\/ChatHistory>[\s\S]*我写的标题\n长岛 \{\{char}}/);
         assert.doesNotMatch(text, /【置顶记忆】/);
         assert.equal(text.split('长岛').length, 2);
-        assert.equal(p.macros.phonePinnedMemory(), '');
+        assert.equal(p.turn(), null);
         row.enabled = false;
         p.syncPhonePresetEntries();
         const off = await render();
@@ -406,9 +335,9 @@ test('old linked presets still receive a single pin separate from the summary', 
     const body = await p.withPhoneTurnData(data, p.render);
     assert.match(body, /旧摘要/);
     assert.doesNotMatch(body, /早起/);
-    const messages = p.orderSmsInPrompt([{role:'system', content:body}],data);
+    const messages = p.withPhoneBackground([{role:'system', content:body}],data);
     assert.equal(messages[0].content, data.phonePinnedMemory);
-    assert.deepEqual(p.orderSmsInPrompt(messages,data), messages);
+    assert.deepEqual(p.withPhoneBackground(messages,data), messages);
 });
 
 test('v1.2 puts memory before the main chat and only the latest SMS after it in both orders', async () => {
@@ -485,7 +414,7 @@ test('v1.2 sticker instructions follow available packs per character, independen
         assert.equal(slot.enabled, false);
         slot.enabled = true; // stale persisted preset switch
         assert.doesNotMatch(await assemble(),/可用表情|<表情>|表情包 ·/);
-        assert.equal(slot.enabled,false);
+        assert.equal(p.on(id),false);
         settings.stickerPacks = [{name:'空包',items:[]}];
         assert.doesNotMatch(await assemble(), /<表情>/);
         settings.stickerPacks = [
@@ -494,7 +423,7 @@ test('v1.2 sticker instructions follow available packs per character, independen
         ];
         prompt.content+='\n我的自定义表情规则';
         p.syncPhonePresetEntries({render:true});
-        assert.equal(slot.enabled, true);
+        assert.equal(p.on(id), true);
         let text=await assemble();
         assert.match(text,/<可用表情>\n偷看\n比心\n发呆\n<\/可用表情>/);
         assert.equal(text.split('我的自定义表情规则').length,2);
@@ -510,22 +439,22 @@ test('v1.2 sticker instructions follow available packs per character, independen
         assert.match(text,/<i18n>/);
         stickers.setStickerPackEnabled(char,'包二',false);
         p.syncPhonePresetEntries();
-        assert.equal(slot.enabled,false);
+        assert.equal(p.on(id),false);
         text = await assemble();
         assert.doesNotMatch(text,/表情规则|<表情>|可用表情/);
         assert.match(text,/<i18n>/);
         // The snapshot and the catalog exposed to an already assembled turn stay paired.
         assert.match(await assemble(data),/发呆\n比心/);
         assert.doesNotMatch(await assemble(),/可用表情/);
-        assert.equal(p.macros.phoneStickers(),'');
+        assert.equal(p.turn(),null);
         context.characterId=1;
         p.syncPhonePresetEntries();
-        assert.equal(slot.enabled,true);
+        assert.equal(p.on(id),true);
         assert.match(await assemble(),/偷看\n比心\n发呆/);
         stickers.removeStickerPack(settings,'包一');
         stickers.removeStickerPack(settings,'包二');
         p.syncPhonePresetEntries();
-        assert.equal(slot.enabled,false);
+        assert.equal(p.on(id),false);
         assert.doesNotMatch(await assemble(),/<表情>|可用表情/);
         assert(prompt.content.endsWith('我的自定义表情规则'));
     }
@@ -543,142 +472,8 @@ test('the sticker switch leaves legacy placeholders and the main chat preset alo
     assert.deepEqual(p.order, before);
 });
 
-const bundledName = '📱 口袋小手机预设-v1.2';
-const catRows = JSON.parse(readFileSync(new URL('../表情包示例/猫.json', import.meta.url)));
-
-function upgrade(settings = {}, existing = null, otherPresets = {}) {
-    const saves = [];
-    const presets = [preset];
-    const preset_names = { [name]: 0 };
-    if (existing) preset_names[bundledName] = presets.push(existing) - 1;
-    for (const [key, value] of Object.entries(otherPresets)) preset_names[key] = presets.push(value) - 1;
-    const options = { ...preset_names };
-    const manager = {
-        findPreset: key => options[key],
-        getSelectedPresetName: () => name,
-        getPresetList: () => ({ presets, preset_names }),
-        getCompletionPresetByName: key => presets[preset_names[key]],
-        async savePreset(key, value, {skipUpdate}) {
-            assert.equal(skipUpdate, true);
-            assert.deepEqual(value, v12);
-            assert.equal(options[key], undefined);
-            saves.push(key);
-        },
-    };
-    const host = {
-        $: { async getJSON(url) {
-            const file = decodeURI(url).split('/').at(-1);
-            if (file === '猫.json') return catRows;
-            assert.equal(file, '口袋小手机预设-v1.2.json');
-            return structuredClone(v12);
-        } },
-        Option: class { constructor(key, value) { this.name = key; this.value = value; } },
-        document: {
-            addEventListener() {},
-            getElementById: id => id === 'settings_preset_openai' && {
-                add(option) { options[option.name] = option.value; },
-            },
-        },
-        console: { warn() {} },
-    };
-    const p = setup(settings, preset, 100001, host);
-    p.context.getPresetManager = id => id === 'openai' ? manager : null;
-    return { ...p, saves, manager };
-}
-
-test('upgrade installs the exact v1.2 preset once without selecting it in the main chat', async () => {
-    for (const old of [{phonePresetName:''}, {phonePresetName:'📱 旧预设',phonePresetMigratedV1:true}]) {
-        const p = upgrade(old);
-        assert.deepEqual(await Promise.all([p.ensureDefaultPreset(), p.ensureDefaultPreset()]), [true, true]);
-        assert.deepEqual(p.saves, [bundledName]);
-        assert.equal(p.manager.getSelectedPresetName(),name);
-        assert.equal(p.settings.phonePresetName,bundledName);
-        assert.deepEqual(p.manager.getCompletionPresetByName(bundledName), v12);
-        assert.equal(p.settings.stickerPacks[0].name,'猫');
-        assert.equal(p.settings.stickerPacks[0].items.length,49);
-        assert.deepEqual(p.settings.stickerPacks[0].items,catRows.map(({meaning,url})=>({meaning,url})));
-        p.settings.phonePresetName='📱 我的预设';
-        stickers.removeStickerPack(p.settings,'猫');
-        const next = upgrade(structuredClone(p.settings),v12);
-        assert.equal(await next.ensureDefaultPreset(),true);
-        assert.equal(next.settings.phonePresetName,'📱 我的预设');
-        assert.deepEqual(next.settings.stickerPacks,[]);
-        assert.deepEqual(next.saves,[]);
-    }
-});
-
-test('v1.2 upgrades the old default once, without changing saved v1.1 edits or a personal choice', async () => {
-    const prior = '📱 口袋小手机预设-v1.1';
-    const personal = '📱 自用';
-    const edited = structuredClone(v12);
-    edited.prompts[0].content = '保留这条手改';
-    const previous = { [prior]: structuredClone(edited), [personal]: structuredClone(edited) };
-    const p = upgrade({phonePresetName:prior, phonePresetMigratedV11:true}, null, previous);
-    assert.equal(await p.ensureDefaultPreset(), true);
-    assert.deepEqual(p.saves, [bundledName]);
-    assert.equal(p.settings.phonePresetName, bundledName);
-    assert.equal(p.settings.phonePresetMigratedV12, true);
-    assert.deepEqual(p.manager.getCompletionPresetByName(prior), edited);
-    p.settings.phonePresetName = prior;
-    await p.ensureDefaultPreset();
-    assert.equal(p.settings.phonePresetName, prior);
-    assert.deepEqual(p.saves, [bundledName]);
-    const custom = upgrade({phonePresetName:personal, phonePresetMigratedV11:true}, null, previous);
-    await custom.ensureDefaultPreset();
-    assert.equal(custom.settings.phonePresetName, personal);
-    assert.deepEqual(custom.manager.getCompletionPresetByName(personal), edited);
-});
-
-test('edited presets, personal sticker URLs and character opt-outs survive the upgrade', async () => {
-    const edited = structuredClone(v12);
-    edited.prompts[0].content='我的设定';
-    const own = { meaning:'偷看', url:'https://example.org/own.gif' };
-    const p = upgrade({
-        stickerPacks:[{name:'自用',items:[{...own,meaning:'自用'}]},{name:'猫',items:[own]}],
-        characterOverrides:{'char:a.png':{disabledStickerPacks:['猫']}},
-    }, edited);
-    assert.equal(await p.ensureDefaultPreset(),true);
-    assert.notEqual(p.settings.phonePresetName,bundledName);
-    assert.deepEqual(p.manager.getCompletionPresetByName(bundledName),edited);
-    assert.deepEqual(p.manager.getCompletionPresetByName(p.settings.phonePresetName),v12);
-    assert.equal(p.phoneDataForTurn('hi',0).phoneStickers,'自用');
-    assert.equal(stickers.stickerCatalog(p.settings.stickerPacks).get('偷看'),own.url);
-    assert.equal(stickers.stickerCatalog(p.settings.stickerPacks).size,50);
-    const same = upgrade({},v12);
-    await same.ensureDefaultPreset();
-    assert.deepEqual(same.saves,[]);
-    assert.equal(same.settings.phonePresetName,bundledName);
-});
-
-test('missing migration flag preserves an existing phone preset and its edited content', async () => {
-    for (const phonePresetName of [bundledName, '']) {
-        const edited = structuredClone(v12);
-        edited.prompts[0].content = '手改版本';
-        const p = upgrade({phonePresetName}, edited);
-        await p.ensureDefaultPreset();
-        assert.equal(p.settings.phonePresetName, bundledName);
-        assert.equal(p.settings.phonePresetMigratedV12, true);
-        assert.deepEqual(p.saves, []);
-        assert.equal(p.manager.getCompletionPresetByName(bundledName).prompts[0].content, '手改版本');
-    }
-});
-
-test('failed save keeps the earlier preset and retries without reseeding deleted stickers', async () => {
-    const p = upgrade({phonePresetName:'📱 旧预设'});
-    const save = p.manager.savePreset;
-    p.manager.savePreset = async () => { throw new Error('offline'); };
-    assert.equal(await p.ensureDefaultPreset(),false);
-    assert.equal(p.settings.phonePresetName,'📱 旧预设');
-    assert.ok(!p.settings.phonePresetMigratedV12);
-    stickers.removeStickerPack(p.settings,'猫');
-    p.manager.savePreset = save;
-    assert.equal(await p.ensureDefaultPreset(),true);
-    assert.equal(p.settings.phonePresetName,bundledName);
-    assert.deepEqual(p.settings.stickerPacks,[]);
-});
-
 const voiceIds = ['sms_voice_elevenlabs','sms_voice_minimax'];
-const enabledVoices = p => p.order.filter(e => e.enabled && voiceIds.includes(e.identifier)).map(e=>e.identifier);
+const enabledVoices = p => p.projected.order.filter(e => e.enabled && voiceIds.includes(e.identifier)).map(e=>e.identifier);
 const voiceConfig = /phoneVoice|当前语音配置|MiniMax|ElevenLabs|speech-2|eleven_v|设备朗读|其他型号|example\.org|custom_test|2\.8 轻笑示例/i;
 for (const group of [100000,100001]) {
     test('voice prompts are exclusive, editable and follow the saved API family and turn snapshot '+group, async () => {
@@ -691,7 +486,7 @@ for (const group of [100000,100001]) {
             return body;
         });
         const original=p.phoneDataForTurn('voice request',0);
-        assert.equal(await p.withPhoneTurnData({phoneVoice:'old config'},p.macros.phoneVoice),'');
+        assert.equal(p.turn(),null);
         const mini=p.cfg.prompts.find(e=>e.identifier==='sms_voice_minimax');
         mini.content+='\n我改的语音';
         let result=await assemble();
@@ -775,7 +570,7 @@ test('only the active phone preset upgrades its mixed slot once and preserves cu
     assert.deepEqual(enabledVoices(p),['sms_voice_elevenlabs']);
     assert.match(p.render(),/\[playfully\]/);
     assert.doesNotMatch(p.render(),/MiniMax/);
-    for (const group of p.cfg.prompt_order) {
+    for (const group of p.projected.settings.prompt_order) {
         assert.deepEqual(group.order.filter(e=>voiceIds.includes(e.identifier)).map(e=>e.identifier),voiceIds);
         assert.ok(!group.order.some(e=>e.identifier==='sms_voice'));
     }
@@ -804,7 +599,13 @@ test('older SMS fixed-format ElevenLabs examples are isolated from MiniMax', () 
     assert.doesNotMatch(p.render(),voiceConfig);
 });
 
-test('alternating chats reorder only request entries, retain repeated lines and never leak a timestamp or duplicate import',()=>{
+async function linkedRequest(p, input, historyEnd) {
+    const data = p.phoneDataForTurn(input,historyEnd);
+    return linkedMessages({ctx:p.context,fields:{},world:{},...p.workingPreset(data),data,
+        char:'甲',user:'用户甲',background:p.withPhoneBackground});
+}
+
+test('alternating chats retain edited phone floors and repeated RP lines without duplicating their SMS',async()=>{
     const p=setup({},v12);
     const main=(mes,send_date)=>({mes,send_date});
     const copy=until=>({mes:'<phone>saved '+until+'</phone>',extra:{pocket_phone_import:true,pocket_phone_until:until}});
@@ -812,45 +613,39 @@ test('alternating chats reorder only request entries, retain repeated lines and 
     p.thread.push({role:'user',text:'短信甲',ts:2},{role:'char',text:'答甲',ts:3},
         {role:'user',text:'短信乙',ts:5},{role:'char',text:'答乙',ts:6},{role:'user',text:'短信丙',ts:8});
     const snapshot=structuredClone([p.context.chat,p.thread]);
-    const assemble=()=>{
-        const data=p.phoneDataForTurn('新来信',5);
-        const rows=p.context.chat.map(m=>({role:'assistant',content:(m.extra?'Phone: ':'')+m.mes}));
-        const slot=content=>({role:'system',content});
-        return p.orderSmsInPrompt([slot('<ChatHistory>'),...rows,slot('</ChatHistory>\n'+data.phoneHistory),slot(data.phoneInput)],data)
-            .map(m=>m.content).join('\n');
-    };
-    assert.match(assemble(),/开场[\s\S]*短信甲[\s\S]*答甲[\s\S]*改约[\s\S]*短信乙[\s\S]*答乙[\s\S]*改约[\s\S]*短信丙[\s\S]*新来信/);
-    assert.doesNotMatch(assemble(),/saved|时间线|\d/);
+    const assemble=async()=> (await linkedRequest(p,'新来信',5)).map(m=>m.content).join('\n');
+    assert.match(await assemble(),/开场[\s\S]*saved 3[\s\S]*改约[\s\S]*saved 6[\s\S]*改约[\s\S]*短信丙[\s\S]*新来信/);
+    assert.doesNotMatch(await assemble(),/短信甲|答甲|短信乙|答乙/);
     assert.deepEqual([p.context.chat,p.thread],snapshot);
     p.settings.smsHistoryCount=0;
-    assert.doesNotMatch(assemble(),/saved|短信甲|答甲|短信乙|答乙|短信丙/);
+    assert.doesNotMatch(await assemble(),/短信甲|答甲|短信乙|答乙|短信丙/);
+    assert.match(await assemble(),/saved 3[\s\S]*saved 6/);
     p.settings.smsHistoryCount=3;
     p.context.chat=p.context.chat.filter(m=>!m.extra);
-    assert.match(assemble(),/改约[\s\S]*短信乙[\s\S]*答乙[\s\S]*改约[\s\S]*短信丙/);
-    assert.doesNotMatch(assemble(),/短信甲|答甲/);
+    assert.match(await assemble(),/改约[\s\S]*短信乙[\s\S]*答乙[\s\S]*改约[\s\S]*短信丙/);
+    assert.match(await assemble(),/短信甲[\s\S]*答甲/);
 });
 
-test('a rerolled SMS cannot see a later main-chat update; moving entries adds no chat records',()=>{
+test('a rerolled SMS cannot see a later import, summary or main-chat update',async()=>{
     const p=setup({},v12);
-    p.context.chat=[{mes:'original',send_date:1},{mes:'later',send_date:20}];
+    p.context.chat=[{mes:'original RP',send_date:1},
+        {mes:'future copy',extra:{pocket_phone_import:true,pocket_phone_until:6}},{mes:'later RP',send_date:20}];
     p.thread.push({role:'user',text:'question',ts:5},{role:'char',text:'old reply',ts:6});
-    const data=p.phoneDataForTurn('question',0);
-    const messages=['<ChatHistory>','original','later','</ChatHistory>'].map(content=>({role:'system',content}));
-    assert.deepEqual(p.orderSmsInPrompt(messages,data).map(m=>m.content),['<ChatHistory>','original','</ChatHistory>']);
-    assert.equal(p.context.chat.length,2);
+    p.setPhoneMemorySummary('future summary');
+    const text=(await linkedRequest(p,'question',0)).map(m=>m.content).join('\n');
+    assert.match(text,/original RP/);
+    assert.doesNotMatch(text,/future copy|old reply|later RP|future summary/);
+    assert.equal(p.context.chat.length,3);
     assert.equal(p.thread.length,2);
 });
 
-test('a missing import date still anchors SMS before later main-chat messages and not before unrelated earlier prose',()=>{
+test('dateless main-chat rows keep their original positions around a saved import',async()=>{
     const p=setup({},v12);
-    p.context.chat=[{mes:'opening'},{mes:'<phone>copied</phone>', extra:{pocket_phone_import:true,pocket_phone_until:10}},{mes:'follow-up'}];
-    p.thread.push({role:'user',text:'old text',ts:5},{role:'char',text:'old reply',ts:6},{role:'user',text:'current',ts:12});
-    const data=p.phoneDataForTurn('question',3);
-    const messages=['<ChatHistory>','opening','Phone: <phone>copied</phone>','modified by regexp','</ChatHistory>'].map(content=>({role:'system',content}));
-    const result=p.orderSmsInPrompt(messages,data).map(m=>m.content).join('\n');
-    assert.match(result,/opening[\s\S]*old text[\s\S]*old reply[\s\S]*modified by regexp/);
-    assert.doesNotMatch(result,/copied|current/);
-    assert.equal(data.phoneHistory,'用户甲: current');
+    p.context.chat=[{mes:'opening RP'},{mes:'<phone>copied</phone>', extra:{pocket_phone_import:true,pocket_phone_until:10}},{mes:'follow-up RP'}];
+    p.thread.push({role:'user',text:'old text',ts:5},{role:'char',text:'old reply',ts:6},{role:'user',text:'current SMS',ts:12});
+    const result=(await linkedRequest(p,'question',3)).map(m=>m.content).join('\n');
+    assert.match(result,/opening RP[\s\S]*copied[\s\S]*follow-up RP[\s\S]*current SMS/);
+    assert.doesNotMatch(result,/old text|old reply/);
 });
 
 test('phone history keeps the character’s own recall, respects user visibility and preserves late quotes', () => {
@@ -866,33 +661,27 @@ test('phone history keeps the character’s own recall, respects user visibility
     assert.equal(data.phoneHistory, '用户甲: 用户撤回了一条消息\n用户甲: 用户撤回了一条消息：看见了\n用户甲回复「先前的原话」：普通回复\n甲: [已撤回] 只有角色知道');
 });
 
-test('heart prompt migrates once after the reading without overriding personal wording or switches', () => {
-    const old = structuredClone(v12);
-    const id = 'pp_phone_heart';
-    const guide = 'sms_thinking_rules';
-    old.prompts.find(p => p.identifier === guide).content = '保留我的解读';
-    for (const rows of [old.prompts, ...old.prompt_order.map(g => g.order)]) {
-        rows.splice(rows.findIndex(row => row.identifier === id), 1);
-    }
-    const saved = structuredClone(old);
-    const p = setup({}, old);
-    p.context.getPresetManager = () => ({getSelectedPresetName: () => name, getCompletionPresetByName: () => saved});
-    p.loadBundle(v12);
-    p.syncPhonePresetEntries();
-    for (const cfg of [p.cfg, saved]) {
-        assert.equal(cfg.prompts.find(e => e.identifier === guide).content, '保留我的解读');
-        assert.match(cfg.prompts.find(e => e.identifier === id).content, /<心理话>.+<\/心理话>/);
-        for (const {order} of cfg.prompt_order) {
-            const at = order.findIndex(e => e.identifier === guide);
-            assert.deepEqual(order[at+1], {identifier:id, enabled:true});
-        }
-    }
-    p.order.find(e => e.identifier === id).enabled = false;
-    p.syncPhonePresetEntries();
-    assert.doesNotMatch(p.render(), /<心理话>/);
-    p.rememberRemovedPhonePrompt(old, id);
-    const fresh = setup({}, old);
-    fresh.loadBundle(v12);
-    fresh.syncPhonePresetEntries();
-    assert(!fresh.cfg.prompts.some(e => e.identifier === id));
+test('projected settings and backup never persist temporary automatic choices',()=>{
+    const p=setup({},v12);
+    p.setCharPhoneLanguage('en');
+    const projected=p.workingPreset();
+    assert.notDeepEqual(projected.settings.prompt_order,v12.prompt_order);
+    assert.deepEqual(p.phonePresetsForBackup(p.settings)[name].settings,v12);
+});
+
+test('call projection leaves custom slots, disabled rows and both saved layouts intact',()=>{
+    const p=setup({},v12);
+    const custom={identifier:'my-style',name:'口吻',content:'别忘了这句话'};
+    p.cfg.prompts.push(custom);
+    p.order.push({identifier:custom.identifier,enabled:true});
+    p.cfg.prompts.find(slot=>slot.identifier==='sms_user_input').content+='\n手动补充';
+    const original=structuredClone(p.cfg);
+    const projected=p.workingPreset({call:true,Language:'日语'});
+    const get=id=>projected.settings.prompts.find(slot=>slot.identifier===id).content;
+    assert.equal(get('sms_style'),'');
+    assert.equal(get('my-style'),custom.content);
+    assert.match(get('sms_user_input'),/手动补充/);
+    assert.match(get('pp_phone_multilang'),/i18n/);
+    assert.deepEqual(p.cfg,original);
+    assert.notEqual(p.workingPreset().settings.prompts.find(slot=>slot.identifier==='sms_style').content,'');
 });

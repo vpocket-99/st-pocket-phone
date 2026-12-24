@@ -1,3 +1,6 @@
+import { linkedMessages } from '../linked-prompt.js';
+import * as Calls from '../calls.js';
+import * as Presets from '../preset-sync.js';
 import * as Generation from '../generation.js';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
@@ -27,14 +30,15 @@ function setup(t, saved = {}, order = 100001) {
     const ctx = {
         characterId: 0, characters: [{ name: '小季', avatar: 'card.png', description: '一名修琴师',
             first_mes: '私密开场', scenario: '主线剧情' }],
-        chat: [{ mes: '主聊短信', send_date: 10 }], name1: '用户甲', chatCompletionSettings: cfg,
+        chat: [{ mes: '主聊短信', send_date: 10 }], name1: '用户甲', chatCompletionSettings: {preset_settings_openai:"main"},
         getCurrentChatId: () => 'main-a', getPresetManager: () => ({ getSelectedPresetName: () => '📱 sample' }),
         getTokenCountAsync: async () => 10001, getChatCompletionModel: () => 'test',
         generate: t.mock.fn(), generateQuietPrompt: t.mock.fn(), saveChat: t.mock.fn(), addOneMessage: noop,
     };
     const summarize = t.mock.fn(async () => '本段摘要');
     const requests = [];
-    const deps = { TavernWorldInfo: { getWorldInfoSettings: () => ctx.worldSettings }, ...rules, ...stickers, ...Voice, Groups, Branches, Generation, promptManager, user_avatar: '',
+    const world = { getWorldInfoSettings: () => ctx.worldSettings };
+    const deps = { linkedMessages, TavernHost:{ getCharacterCardFields:()=>({}) }, Presets, TavernWorldInfo:world, Calls, ...rules, ...stickers, ...Voice, Groups, Branches, Generation, promptManager, user_avatar: '',
         power_user: { persona_description: '在读研究生' }, document: doc, window: doc, getContext: () => ctx,
         saveSettings: noop, saveSettingsDebounced: noop, showHomeClock: noop,
         toastr: { success: noop, info: noop, warning: noop, error: noop },
@@ -42,6 +46,9 @@ function setup(t, saved = {}, order = 100001) {
         extension_settings: { 'st-pocket-phone': saved }, eventSource: { emit: noop }, event_types: {},
         createGenerationParameters: async (_, model, type, messages) => ({ generate_data: { messages } }),
         fetch: async (url, options) => {
+            if (url === '/api/chats/get' || url === '/api/chats/group/get') {
+                return new Response(JSON.stringify(ctx.readBack ?? ctx.chat));
+            }
             requests.push(JSON.parse(options.body));
             if (ctx.saveFile) return ctx.saveFile(url, requests.at(-1));
             if (ctx.down) throw Error('offline');
@@ -51,19 +58,23 @@ function setup(t, saved = {}, order = 100001) {
     const api = new Function(...Object.keys(deps),
         source.slice(source.indexOf('const MODULE_NAME'), source.indexOf('jQuery(async () => {')) + `
         phoneSessionActive = true;
-        Object.assign(getSettings(), { phonePresetName: '📱 sample', apiModel: 'test', apiKey: 'dummy', apiUrl: 'https://example.invalid' });
+        Object.assign(getSettings(), { phonePresetName: '📱 sample', phonePresets: { '📱 sample': {settings:promptManager.serviceSettings,orderId:promptManager.activeCharacter.id} }, apiModel: 'test', apiKey: 'dummy', apiUrl: 'https://example.invalid' });
         showView = screen => { field('pocket-phone-root').dataset.screen = screen; };
-        updateHeader = renderMessages = applyChatBackground = exitPhonePresetSession = stopPhoneOverlayGuard = unmountStPresetUi = () => {};
+        updateHeader = renderMessages = applyChatBackground = exitPhonePresetSession = stopPhoneOverlayGuard = () => {};
         generateViaMemoryModel = summarize;
         mainChatExists = (ctx, id) => ctx.files?.includes(id);
-        restorePhonePresetWithRetry = () => {};
         loadThread();
-        return { renderBubbleInnerHtml, expandedMedia, renderThinkChrome, voiceConfig, groupHeartHtml, getPhoneImportState, connectBranchOffline, orderSmsInPrompt, currentBranch, onChatContextChanged, loadThread, openCharacterConversation, resumeWindow, deleteBubbleAt, createNewThread, currentRecord, switchToThread, persistThread,
+        syncMemoryPage = () => {};
+        return { collectPendingUserTexts, phoneBatch, visit:()=>{phoneVisits=new WeakMap();beginPhoneVisit(activeThread);},
+            async build(input,end=activeThread.length) {
+                return withPhoneTurnData(phoneDataForTurn(input,end),()=>assembleMessagesFromPhonePreset(new AbortController().signal));
+            },
+            requestCallTurn, followMissedCall, renderBubbleInnerHtml, expandedMedia, renderThinkChrome, voiceConfig, groupHeartHtml, getPhoneImportState, connectBranchOffline, withPhoneBackground, currentBranch, onChatContextChanged, loadThread, openCharacterConversation, resumeWindow, deleteBubbleAt, createNewThread, currentRecord, switchToThread, persistThread,
             listCharacterThreads, phoneDataForTurn, generateModelReply, rerollBubbleAt, clearReplyFailures, compressBranch, prepareThreadChange,
-            setPhoneMemorySummary, getPhoneMemorySummary, closePhone, mainChatPositions,
+            setPhoneMemorySummary, getPhoneMemorySummary, closePhone,
             manual: () => importPhoneThreadToMainChat({ force: true }), settings: getSettings() };`
     )(...Object.values(deps));
-    return { ...api, ctx, cfg, summarize, requests, root, doc };
+    return { ...api, ctx, cfg, summarize, requests, root, doc, world };
 }
 
 function rounds(rec, first, end) {
@@ -292,8 +303,8 @@ for (const order of [100000, 100001]) for (const transport of ['st', 'custom']) 
         const text = ui.requests[0].messages.map(m => m.content).join('\n');
         assert.match(text, /<#0\.4#>/);
         assert.equal(text.split('置顶约定').length, 2);
-        assert.match(text, order === 100000 ? /置顶约定\s+【短信长期记忆】\n段落一/
-            : /【短信长期记忆】\n段落一[\s\S]*<\/ChatHistory>[\s\S]*这是希望角色着重记住的内容：置顶约定/);
+        assert.match(text, /置顶约定[\s\S]*【短信长期记忆】\n段落一[\s\S]*<\/ChatHistory>/);
+        assert.match(ui.requests[0].messages.at(-1).content,/试一下/);
         assert.doesNotMatch(text, /【置顶记忆】|{{phonePinnedMemory}}/);
         for (const word of ['主动添加', '真实身份', '用户手改内容', '修琴师', '在读研究生', '置顶约定', '段落一', '试一下']) assert.ok(text.includes(word), word);
         assert.doesNotMatch(text, /主线|主聊秘密|私密开场|支线一秘密|另一个开场|停用记忆|lastMessage/);
@@ -331,7 +342,10 @@ for (const mode of ['disabled', 'detached', 'edited', 'legacy']) {
         const text = messages.map(m => m.content).join('\n');
         assert.match(text, /明天去海边/);
         assert.equal(text.split('雨天带伞').length, ['legacy','edited'].includes(mode) ? 2 : 1);
-        if (mode === 'edited') assert.deepEqual(messages.at(-1), {role:'user', content:'提醒 雨天带伞'});
+        if (mode === 'edited') {
+            assert.deepEqual(messages.find(m=>m.content==='提醒 雨天带伞'), {role:'user', content:'提醒 雨天带伞'});
+            assert.match(messages.at(-1).content,/你好/);
+        }
     });
 }
 
@@ -349,7 +363,7 @@ test('an empty branch skips the whole pin instruction, even after a filled branc
         rec.messages.push({role:'user',text:'早安',pending:true});
         await ui.generateModelReply(['早安']);
         const notes = ui.requests.at(-1).messages.filter(m => m.content.includes('重要约定'));
-        assert.equal(row.enabled, rec === filled);
+        assert.equal(row.enabled, true); // The stored preference never reflects a temporary mute.
         assert.deepEqual(notes, rec === empty ? [] : [{role:'system', content:'重要约定：' + filled.pinnedMemory}]);
     }
 });
@@ -387,7 +401,7 @@ test('two independent segments survive equal timestamps and reload without re-co
     const ui = setup(t);
     const rec = ui.createNewThread({ title: '自定义', scene: '初次见面' });
     rec.pinnedMemory = '置顶不参与压缩';
-    rounds(rec, 1, 7);
+    rounds(rec, 1, 17);
     await Promise.all([ui.compressBranch(rec), ui.compressBranch(rec)]);
     assert.equal(ui.summarize.mock.callCount(), 1);
     assert.equal(rec.segments.length, 1);
@@ -396,7 +410,7 @@ test('two independent segments survive equal timestamps and reload without re-co
     const reloaded = setup(t, structuredClone(ui.settings));
     const next = reloaded.currentRecord();
     next.segments[0].text = '前段手改';
-    rounds(next, 8, 9);
+    rounds(next, 18, 19);
     await reloaded.compressBranch(next, true);
     assert.equal(next.segments.length, 2);
     assert.match(reloaded.summarize.mock.calls[0].arguments[0], /第3轮[\s\S]*第4轮/);
@@ -405,8 +419,8 @@ test('two independent segments survive equal timestamps and reload without re-co
     assert.equal(data.phonePinnedMemory, '置顶不参与压缩');
     assert.equal(data.phoneMemory, '前段手改\n\n本段摘要');
     assert.doesNotMatch(data.phoneHistory, /第[1234]轮/);
-    assert.match(data.phoneHistory, /第5轮[\s\S]*第9轮/);
-    assert.equal(next.messages.length, 18);
+    assert.match(data.phoneHistory, /第5轮[\s\S]*第19轮/);
+    assert.equal(next.messages.length, 38);
     assert.doesNotMatch(reloaded.phoneDataForTurn('重来', 2).phoneMemory, /前段手改|本段摘要/);
     await reloaded.compressBranch(next);
     assert.equal(next.segments.length, 2);
@@ -415,7 +429,7 @@ test('two independent segments survive equal timestamps and reload without re-co
 test('cancelled, stale and failed compressions never mark messages or change another window', async t => {
     const ui = setup(t);
     const rec = ui.createNewThread({ title: '甲' });
-    rounds(rec, 1, 6);
+    rounds(rec, 1, 16);
     rec.autoCompress = false;
     await ui.compressBranch(rec, true);
     assert.equal(ui.summarize.mock.callCount(), 0);
@@ -474,26 +488,26 @@ test('another linked window switches the host only when its file still exists', 
     assert.equal(b.mainChatId, 'main-b');
 });
 
-test('a greeting is not an exchange, deleted source messages pause just their own summary', async t => {
+test('a greeting counts as a bubble, deleted source messages pause just their own summary', async t => {
     const ui = setup(t);
     const rec = ui.createNewThread(withGreeting(0));
-    rounds(rec, 1, 5);
+    rounds(rec, 1, 14);
     await ui.compressBranch(rec, true);
     assert.equal(ui.summarize.mock.callCount(), 0);
-    rounds(rec, 6, 6);
+    rounds(rec, 15, 15);
     await ui.compressBranch(rec, true);
-    rounds(rec, 7, 7);
+    rounds(rec, 16, 16);
     await ui.compressBranch(rec, true);
     assert.equal(rec.segments.length, 2);
     rec.segments[0].text = '原文待核对';
-    ui.deleteBubbleAt(1);
+    ui.deleteBubbleAt(0);
     assert.equal(rec.segments[0].review, true);
     assert.equal(rec.segments[0].enabled, false);
     assert.equal(ui.phoneDataForTurn('继续', rec.messages.length).phoneMemory, '本段摘要');
 });
 
-function offlineFixture(t) {
-    const ui = setup(t);
+function offlineFixture(t, order = 100001) {
+    const ui = setup(t, {}, order);
     const source = ui.currentRecord();
     const rec = ui.createNewThread({title:'车站',scene:'{{user}}在车站等{{char}}\n【仅角色先发时】已过期开场',opening:''});
     rec.segments.push({id:'one',text:'周五见面'}, {id:'two',text:'禁用记忆',enabled:false});
@@ -587,14 +601,14 @@ test('a linked branch supplies its editable scene exactly once with either Taver
     const data = () => ui.phoneDataForTurn('现在呢',rec.messages.length);
     const scene = '用户甲在车站等小季';
     assert.equal(data().offlineScene,scene);
-    const rendered = rows => ui.orderSmsInPrompt(rows,data()).map(x=>x.content).join('\n');
+    const rendered = rows => ui.withPhoneBackground(rows,data()).map(x=>x.content).join('\n');
     for (const rows of [[], [{role:'system',content:'[背景] '+scene}]]) {
         assert.equal(rendered(rows).split(scene).length,2);
     }
     ui.ctx.chatMetadata.scenario = '新背景';
     assert.match(rendered([]),/新背景/);
     ui.ctx.chatMetadata.scenario = '';
-    assert.equal(rendered([]),'');
+    assert.doesNotMatch(rendered([]),/新背景|车站/);
 });
 
 test('a group handoff creates and registers a distinct group file before opening it', async t => {
@@ -897,4 +911,416 @@ test('a new exchange uses the last visible SMS clock, with exact time for direct
     ui.settings.realTimeAwareness=false;
     ui.settings.smsHistoryCount=50;
     assert.doesNotMatch(await ask('几点啦'),/2026-12-22|22:53|22:48/);
+});
+
+test('call sound switch controls the actual prompt and consecutive replies without changing old rows',async t=>{
+    const ui=setup(t);
+    const rec=ui.createNewThread(Branches.scenes[0]);
+    const prev={role:'char',callId:'call-one',text:'刚到车站。',sound:'广播里传来报站声。',ts:10};
+    rec.messages.push(prev);
+    ui.ctx.reply='<通话><声音>列车进站了。</声音>我上车了。</通话>';
+    const send=async sounds=>{
+        ui.settings.calls={sounds};
+        const res=await ui.requestCallTurn({kind:'talk',input:'上车没？',historyEnd:1},new AbortController().signal);
+        const prompt=ui.requests.at(-1).messages.map(m=>m.content).join('\n');
+        assert.equal(res.text,'我上车了。');
+        assert.match(prompt,/刚到车站/);
+        if(sounds){
+            assert.match(prompt,/<声音>描述<\/声音>/);
+            assert.match(prompt,/广播里传来报站声/);
+            assert.equal(res.sound,'列车进站了。');
+        }else{
+            assert.doesNotMatch(prompt,/<声音>|音效名词|广播里传来报站声|省略声音/);
+            assert.equal(res.sound,'');
+        }
+    };
+    await send(true);
+    await send(false);
+    await send(true);
+    assert.equal(prev.sound,'广播里传来报站声。');
+});
+
+for (const order of [100000,100001]) for (const transport of ['st','custom']) {
+    test(transport + ' call keeps branch, pin, character, style and order '+order+' without editing SMS', async t=>{
+        const ui = setup(t,{},order);
+        const rec = ui.createNewThread(Branches.scenes[0]);
+        rec.pinnedMemory='约好周五见';
+        rec.segments = [{id:'earlier',text:'在南门等'}, {id:'off',text:'停用的摘要',enabled:false}];
+        rec.messages.push({role:'char',text:'你到了吗',callId:'call-one',ts:10,thinking:'仅供回看的思考',heart:'仅供回看的心声'});
+        ui.settings.calls={speech:'只说一句口语'};
+        ui.settings.apiMode=transport;
+        ui.ctx.reply='<声音>雨声</声音><通话>带伞了吗？</通话>';
+        const old=structuredClone(ui.cfg);
+        const result=await ui.requestCallTurn({kind:'talk',input:'出门了',historyEnd:1},new AbortController().signal);
+        assert.equal(result.text,'带伞了吗？');
+        assert.equal(result.sound,'雨声');
+        const prompt=ui.requests[0].messages.map(m=>m.content).join('\n');
+        for (const word of ['只说一句口语','约好周五见','在南门等','修琴师','你到了吗','出门了','是否接通以本轮事件为准','[电话]']) assert.ok(prompt.includes(word),word);
+        assert.doesNotMatch(prompt,/停用的摘要|仅供回看的|主线剧情|主聊短信|通常 2 至 6 条|每个气泡的长短|<转账>|<红包>/);
+        assert.deepEqual(ui.cfg,old);
+        ui.ctx.reply='<msg>收到了</msg>';
+        rec.messages.push({role:'user',text:'又下雨了',ts:20,pending:true});
+        await ui.generateModelReply(['又下雨了']);
+        const next=ui.requests[1].messages.map(m=>m.content).join('\n');
+        assert.match(next,/\[电话\] 你到了吗/);
+        assert.doesNotMatch(next,/仅供回看的/);
+        assert.match(next,/通常 2 至 6 条/);
+        assert.doesNotMatch(next,/只说一句口语/);
+    });
+}
+
+for (const order of [100000,100001]) {
+    test('linked SMS keeps every floor through 18 RP turns and four SMS requests, order '+order, async t => {
+        const {ui,rec}=offlineFixture(t,order);
+        rec.scene='最初是匿名好友';
+        ui.settings.smsHistoryCount=1;
+        const rule = id => ui.cfg.prompts.find(p=>p.identifier===id);
+        rule('sms_style').content='自定义文风';
+        rule('sms_check_format').content='自定义检查';
+        const original=structuredClone(ui.cfg);
+        await ui.connectBranchOffline(rec);
+        delete ui.ctx.saveFile;
+        const chat=ui.ctx.chat;
+        chat[0].mes=chat[0].mes.replace('真的来吗','手改过的原文');
+        for (let n=1;n<=18;n++) {
+            chat.push({mes:'主聊用户-'+n,is_user:true,send_date:10+n*2},
+                {mes:n===18?'已经见面并公开身份':'相同的回复',send_date:11+n*2});
+        }
+        chat.push({mes:'隐藏楼层',is_system:true,send_date:50});
+        const floors=chat.slice(0,-1);
+        const before=structuredClone(chat);
+        ui.loadThread();
+        for (let n=1;n<=4;n++) {
+            const text='回到短信-'+n;
+            rec.messages.push({role:'user',text,ts:Date.now(),pending:true});
+            ui.ctx.reply='<msg>新回答-'+n+'</msg>';
+            await ui.generateModelReply([text]);
+            const request=ui.requests[n]?.messages;
+            assert.ok(request, 'missing request '+n);
+            const rows=request.map(m=>m.content);
+            const at=rows.findIndex(x=>x.includes('手改过的原文'));
+            assert.ok(at>0);
+            assert.ok(rows.indexOf('自定义文风')>=0 && rows.indexOf('自定义文风')<rows.indexOf('自定义检查'));
+            assert.ok(rows.indexOf('自定义检查')<at);
+            assert.deepEqual(request.slice(at,at+floors.length).map(m=>[m.role,m.content]),
+                floors.map(m=>[m.is_user?'user':'assistant',m.mes]));
+            assert.equal(request.at(-1).role,'user');
+            assert.ok(rows.at(-1).includes(text));
+            const all=rows.join('\n');
+            for (const token of ['最初是匿名好友','周五见面','我到了','手改过的原文',text]) assert.equal(all.split(token).length,2,token);
+            assert.doesNotMatch(all,/真的来吗|隐藏楼层|不能显示|单独解读|未发送|旧事/);
+            const recent=request.slice(at+floors.length,-1).filter(m=>/回到短信-|新回答-/.test(m.content));
+            assert.deepEqual(recent.map(m=>[m.role,m.content]),Array.from({length:n-1},(_,i)=>
+                [['user','用户甲: 回到短信-'+(i+1)],['assistant','小季: 新回答-'+(i+1)]]).flat());
+        }
+        assert.deepEqual(ui.cfg,original);
+        assert.deepEqual(chat,before);
+        await ui.closePhone();
+        assert.equal(chat.length,before.length+1);
+        assert.match(chat.at(-1).mes,/回到短信-1[\s\S]*新回答-4/);
+        assert.doesNotMatch(chat.at(-1).mes,/我到了|相同的回复/);
+        const data=ui.phoneDataForTurn('再打开',rec.messages.length);
+        assert.equal(data.phoneHistory,'');
+    });
+}
+
+test('branch handoff checks the threshold and writes one summary plus the last 30 bubbles',async t=>{
+    const {ui,rec}=offlineFixture(t);
+    rec.messages.length=0;
+    rec.segments=[];
+    rounds(rec,1,18);
+    rec.messages[1].recall='char';
+    await ui.connectBranchOffline(rec);
+    assert.equal(ui.summarize.mock.callCount(),1);
+    assert.doesNotMatch(ui.summarize.mock.calls[0].arguments[0],/第1次回复/);
+    assert.equal(ui.ctx.chat.length,1);
+    assert.match(ui.ctx.chat[0].mes,/本段摘要[\s\S]*来信第4轮[\s\S]*第18次回复/);
+    assert.doesNotMatch(ui.ctx.chat[0].mes,/来信第3轮/);
+    assert.equal(ui.ctx.chat[0].mes.match(/(?:小季|用户甲): /g).length,30);
+    assert.equal(rec.messages.length,36);
+    assert.equal(ui.phoneDataForTurn('开聊',36).phoneMemory,'');
+});
+
+test('RP after a saved phone floor reopens its window over a less recent independent branch',t=>{
+    const ui=setup(t);
+    const linked=ui.currentRecord();
+    linked.messages.push({role:'char',text:'早先短信',ts:11});
+    const other=ui.createNewThread(withGreeting(0));
+    other.messages[0].ts=20;
+    ui.ctx.chat.push({mes:'早先短信',extra:{pocket_phone_import:true,pocket_phone_thread:linked.id,pocket_phone_until:11}},
+        {mes:'后续剧情',send_date:30});
+    ui.openCharacterConversation();
+    assert.equal(ui.currentRecord(),linked);
+    other.messages[0].ts=40;
+    ui.openCharacterConversation();
+    assert.equal(ui.currentRecord(),other);
+});
+
+test('ordinary main chat returns after compression with its original phone floor only once',async t=>{
+    const ui=setup(t);
+    const rec=ui.currentRecord();
+    rounds(rec,1,18);
+    await ui.closePhone();
+    assert.equal(ui.ctx.chat.length,2);
+    const floor=ui.ctx.chat[1];
+    assert.equal(floor.extra.pocket_phone_import_mode,'memory');
+    ui.ctx.chat.push({mes:'线下经历',send_date:42});
+    ui.loadThread();
+    rec.messages.push({role:'user',text:'新来信',pending:true,ts:60});
+    await ui.generateModelReply(['新来信']);
+    const rows=ui.requests.at(-1).messages.map(m=>m.content);
+    const at=rows.indexOf(floor.mes);
+    assert.ok(at>0);
+    assert.equal(rows[at+1],'线下经历');
+    assert.equal(rows.join('\n').split('本段摘要').length,2);
+    assert.equal(rows.join('\n').split('第18次回复').length,2);
+    assert.match(rows.at(-1),/新来信/);
+    assert.doesNotMatch(rows.join('\n'),/来信第1轮/);
+});
+
+test('missed call follow-up uses the SMS preset with one event and no call prompt or fake user',async t=>{
+    const ui=setup(t);
+    const rec=ui.createNewThread(Branches.scenes[0]);
+    rec.messages.push({role:'char',callId:'call-missed',status:'missed',text:'[未接来电]',ts:20});
+    ui.settings.calls={invite:'拨号专属',mode:'通话专属',ambient:'声音专属'};
+    ui.ctx.reply='<沉默/>';
+    await ui.followMissedCall('missed');
+    assert.equal(ui.requests.length,1);
+    assert.equal(rec.messages.length,1);
+    const prompt=ui.requests[0].messages.map(m=>m.content).join('\n');
+    assert.match(prompt,/无人接听/);
+    assert.match(prompt,/通常 2 至 6 条/);
+    assert.doesNotMatch(prompt,/拨号专属|通话专属|声音专属|只输出以下一种/);
+    ui.ctx.reply='<心理话>晚点再说。</心理话><msg>我在楼下。</msg>';
+    await ui.followMissedCall('rejected');
+    assert.match(ui.requests.at(-1).messages.map(m=>m.content).join('\n'),/被拒接/);
+    assert.equal(rec.messages.length,2);
+    assert.equal(rec.messages[1].text,'我在楼下。');
+    assert.equal(rec.messages[1].heart,'晚点再说。');
+});
+test('user-edited fields arrive intact at their respective request boundaries',async t=>{
+    const ui=setup(t);
+    const rec=ui.createNewThread(Branches.scenes[0]);
+    const cfg=ui.settings.calls={invite:'来电邀请\n{拨号}',mode:'  接听及通话\n{接听}  ',ambient:'\n环境音示例',answer:'always'};
+    ui.ctx.reply='<通话>在听。</通话>';
+    await ui.requestCallTurn({kind:'dial',input:'[对方给你打来电话]',historyEnd:0},new AbortController().signal);
+    const messages=ui.requests.at(-1).messages.map(m=>m.content);
+    assert.ok(messages.includes(cfg.mode+'\n\n'+cfg.ambient));
+    assert.ok(messages.some(m=>m.includes('[你刚接起对方的电话]')));
+    assert.ok(!messages.includes(cfg.invite));
+    rec.messages.push({role:'user',text:'好',ts:15,pending:true});
+    ui.ctx.reply='<msg>来了。</msg>';
+    await ui.generateModelReply(['好']);
+    const sms=ui.requests.at(-1).messages.map(m=>m.content);
+    assert.ok(sms.includes(cfg.invite));
+    assert.ok(!sms.some(m=>m.includes(cfg.mode)||m.includes(cfg.ambient)));
+});
+
+const promptText = async ui => (await ui.build('本轮来信')).map(m=>m.content).join('\n');
+for (const group of [false,true]) test('no gap before summary in long branches, including calls, group='+group,async t=>{
+    const ui=setup(t,{smsHistoryCount:50},100000);
+    const rec=ui.createNewThread({title:'支线',scene:'背景'});
+    if (group) rec.group={members:[]};
+    rounds(rec,1,75);
+    if (!group) for (const m of rec.messages.slice(10,80)) m.callId='call-test';
+    ui.ctx.getTokenCountAsync=async()=>500;
+    await ui.compressBranch(rec,true);
+    const rows=await ui.build('本轮来信');
+    assert.equal(rec.segments.length,0);
+    assert.equal(rows.filter(m=>/来信第\d+轮|第\d+次回复/.test(m.content)).length,150);
+    assert.match(rows.at(-1).content,/本轮来信/);
+    assert.equal(ui.settings.smsHistoryCount,50);
+});
+
+test('invalidated segments use raw text in SMS and handoff while deliberately muted ones remain hidden',async t=>{
+    const {ui,rec}=offlineFixture(t);
+    rounds(rec,1,40);
+    await ui.compressBranch(rec,true);
+    ui.deleteBubbleAt(5);
+    assert.equal(rec.segments.at(-1).review,true);
+    const before=await promptText(ui);
+    assert.doesNotMatch(before,/本段摘要|来信第1轮|旧事|禁用记忆/);
+    assert.match(before,/第1次回复[\s\S]*来信第40轮/);
+    await ui.connectBranchOffline(rec);
+    const floor=ui.ctx.chat[0].mes;
+    assert.equal(floor.match(/来信第\d+轮|第\d+次回复/g).length,79);
+    assert.doesNotMatch(floor,/本段摘要|来信第1轮|旧事|禁用记忆/);
+});
+
+test('same host shares regular RP but isolates private SMS, group SMS and world-book scan', async t=>{
+    const ui=setup(t), main=ui.currentRecord();
+    ui.ctx.getTokenCountAsync=async()=>10;
+    ui.ctx.substituteParams=x=>x;
+    ui.ctx.chatMetadata={timedWorldInfo:{sticky:{},cooldown:{}}};
+    ui.ctx.worldSettings={world_info_depth:10};
+    ui.world.getSortedEntries=async()=>[{uid:0,world:'book',key:['私信关键词'],position:0,order:100,hash:23,decorators:[],content:'世界书命中'}];
+    const join=list=>list.map(m=>m.content).join('\n');
+    assert.match(join(await ui.build('私信关键词')),/世界书命中/);
+    main.messages.push({role:'user',ts:32,text:'私信关键词'});
+    assert.match(await promptText(ui),/世界书命中/);
+    await ui.prepareThreadChange();
+    const g=ui.createNewThread({title:'群聊',scene:''});
+    Object.assign(g,{group:{members:[]},kind:'linked',mainChatId:main.mainChatId});
+    ui.switchToThread(g);
+    assert.doesNotMatch(await promptText(ui),/私信关键词|世界书命中/);
+    g.messages.push({role:'char',speaker:'阿明',text:'只在群内',ts:45});
+    await ui.prepareThreadChange();
+    ui.ctx.chat.push({mes:'共同经历',send_date:46});
+    ui.switchToThread(main);
+    const text=await promptText(ui);
+    assert.match(text,/私信关键词[\s\S]*共同经历/);
+    assert.doesNotMatch(text,/只在群内/);
+});
+
+test('pending before exit is in the prior floor once, separate from the new user input',async t=>{
+    const ui=setup(t),rec=ui.currentRecord();
+    rec.messages.push({role:'user',text:'此前未回复',pending:true,ts:20});
+    await ui.closePhone();
+    ui.visit();
+    ui.ctx.chat.push({mes:'后续剧情',send_date:30});
+    rec.messages.push({role:'user',text:'最新来信',pending:true,ts:40});
+    await ui.generateModelReply(ui.collectPendingUserTexts());
+    const rows=ui.requests.at(-1).messages;
+    assert.equal(rows.map(m=>m.content).join('\n').split('此前未回复').length,2);
+    assert.match(rows.at(-1).content,/最新来信/);
+    assert.doesNotMatch(rows.at(-1).content,/此前未回复/);
+});
+
+test('hand-edited host summary and transfer pin are each used once and never overwrite the phone cache',async t=>{
+    const {ui,rec}=offlineFixture(t);
+    await ui.connectBranchOffline(rec,true);
+    ui.ctx.chat[0].mes=ui.ctx.chat[0].mes.replace('周五见面','周六见面');
+    const before=structuredClone(ui.ctx.chat);
+    const text=await promptText(ui);
+    assert.equal(text.split('本机置顶内容').length,2);
+    assert.match(text,/周六见面/);
+    assert.doesNotMatch(text,/周五见面/);
+    assert.equal(ui.getPhoneMemorySummary(),'周五见面');
+    assert.deepEqual(ui.ctx.chat,before);
+    ui.ctx.chat.length=0;
+    assert.doesNotMatch(await promptText(ui),/周五见面|我到了|真的来吗/);
+});
+
+test('revising a delivered answer changes phone context across reload while leaving the main floor intact',async t=>{
+    const ui=setup(t), rec=ui.currentRecord();
+    rec.messages.push({role:'user',text:'旧提问',ts:30},{role:'char',text:'旧答案',ts:31,replyGroupId:'a'});
+    await ui.closePhone();
+    ui.visit();
+    ui.ctx.chat.push({mes:'后续现场',send_date:40});
+    const saved=structuredClone(ui.ctx.chat);
+    ui.ctx.reply='<msg>新答案</msg>';
+    await ui.rerollBubbleAt(1);
+    assert.doesNotMatch(JSON.stringify(ui.requests.at(-1).messages),/旧答案|后续现场/);
+    assert.match(await promptText(ui),/旧提问[\s\S]*新答案[\s\S]*后续现场/);
+    await ui.closePhone();
+    assert.deepEqual(ui.ctx.chat,saved);
+    const reopened=setup(t,structuredClone(ui.settings));
+    reopened.ctx.chat=saved;
+    assert.doesNotMatch(await promptText(reopened),/旧答案/);
+    reopened.deleteBubbleAt(1);
+    assert.doesNotMatch(await promptText(reopened),/旧答案|新答案/);
+    assert.match(saved[1].mes,/旧答案/);
+});
+
+test('a failed batch survives a settings reload and can be retried even with no new bubbles',async t=>{
+    const ui=setup(t),rec=ui.currentRecord();
+    rounds(rec,1,30);
+    ui.summarize.mock.mockImplementationOnce(async()=>{throw Error('offline')});
+    await ui.closePhone();
+    const reopened=setup(t,structuredClone(ui.settings));
+    assert.equal(reopened.phoneBatch().messages.length,60);
+    assert.equal((await reopened.manual()).mode,'memory');
+    assert.equal(reopened.phoneBatch().messages.length,0);
+    assert.equal((await reopened.manual()).skipped,true);
+    assert.equal(reopened.ctx.chat.length,2);
+    assert.match(await promptText(reopened),/本段摘要[\s\S]*来信第16轮[\s\S]*第30次回复/);
+});
+
+test('a resolved host save is checked against server data and retries the same floor',async t=>{
+    const ui=setup(t),rec=ui.currentRecord();
+    ui.ctx.getRequestHeaders=()=>({});
+    rec.messages.push({role:'user',text:'第一批',ts:25});
+    ui.ctx.readBack=[];
+    assert.equal((await ui.manual()).ok,false);
+    assert.equal(ui.getPhoneImportState().lastMsgTs,0);
+    assert.equal(ui.phoneBatch().messages.length,1);
+    ui.ctx.readBack=undefined;
+    rec.messages.push({role:'user',text:'第二批',ts:25});
+    await ui.manual();
+    assert.equal(ui.ctx.chat.length,3);
+    assert.match(ui.ctx.chat[1].mes,/第一批/);
+    assert.doesNotMatch(ui.ctx.chat[2].mes,/第一批/);
+    assert.match(ui.ctx.chat[2].mes,/第二批/);
+    assert.equal(ui.phoneBatch().messages.length,0);
+});
+
+test('branch and linked budget trimming protects current input, summaries and stored raw rows',async t=>{
+    const ui=setup(t);
+    rounds(ui.currentRecord(),1,20);
+    await ui.closePhone();
+    ui.ctx.chat.push({mes:'最新进展',send_date:22});
+    ui.ctx.getTokenCountAsync=async text=>text.includes('来信第6轮')?99999999:1;
+    const text=await promptText(ui);
+    assert.match(text,/本段摘要[\s\S]*最新进展[\s\S]*本轮来信/);
+    assert.doesNotMatch(text,/来信第6轮/);
+    assert.match(ui.ctx.chat[1].mes,/来信第6轮/);
+    const branch=ui.createNewThread({title:'独立',scene:'旧友'});
+    rounds(branch,1,20);
+    const trimmed=await promptText(ui);
+    assert.doesNotMatch(trimmed,/来信第6轮/);
+    assert.match(trimmed,/第20次回复[\s\S]*本轮来信/);
+    assert.equal(branch.messages.length,40);
+    ui.ctx.getTokenCountAsync=async()=>99999999;
+    await assert.rejects(ui.build('本轮来信'),/上下文不足/);
+});
+
+test('a new batch does not publish or hide unconfirmed legacy text from an older visit',async t=>{
+    const ui=setup(t), rec=ui.currentRecord();
+    rec.messages.push({role:'user',text:'升级前的消息',ts:22});
+    ui.visit();
+    rec.messages.push({role:'char',text:'新消息',ts:23});
+    await ui.closePhone();
+    assert.doesNotMatch(ui.ctx.chat.at(-1).mes,/升级前的消息/);
+    assert.match(await promptText(ui),/升级前的消息[\s\S]*新消息/);
+});
+
+test('old summary remains in its floor, subsequent compression cannot reintroduce an obsolete detail',async t=>{
+    const ui=setup(t), rec=ui.currentRecord();
+    rounds(rec,1,17);
+    ui.summarize.mock.mockImplementationOnce(async()=>'首次约定周五');
+    await ui.closePhone();
+    ui.ctx.chat.at(-1).mes=ui.ctx.chat.at(-1).mes.replace('首次约定周五','已改成周六');
+    ui.visit();
+    rounds(rec,18,36);
+    await ui.closePhone();
+    assert.doesNotMatch(ui.summarize.mock.calls[1].arguments[0],/首次约定周五/);
+    assert.doesNotMatch(await promptText(ui),/首次约定周五/);
+    assert.match(await promptText(ui),/已改成周六[\s\S]*本段摘要/);
+});
+
+test('a long 30-bubble tail does not cause a new summary for every incoming bubble',async t=>{
+    const ui=setup(t),rec=ui.createNewThread({title:'支线'});
+    rounds(rec,1,16);
+    ui.ctx.getTokenCountAsync=async text=>text.length>200?11000:100;
+    await ui.compressBranch(rec,true);
+    assert.equal(ui.summarize.mock.callCount(),1);
+    rounds(rec,17,17);
+    await ui.compressBranch(rec,true);
+    assert.equal(ui.summarize.mock.callCount(),1);
+    assert.match(await promptText(ui),/来信第2轮/);
+    await ui.compressBranch(rec,true,true);
+    assert.equal(ui.summarize.mock.callCount(),2);
+});
+
+test('deleting one bubble from a saved summary restores the rest of the batch on the phone only',async t=>{
+    const ui=setup(t),rec=ui.currentRecord();
+    rounds(rec,1,18);
+    await ui.closePhone();
+    const saved=structuredClone(ui.ctx.chat);
+    ui.visit();
+    ui.deleteBubbleAt(0);
+    const prompt=await promptText(ui);
+    assert.doesNotMatch(prompt,/来信第1轮|本段摘要/);
+    assert.equal(prompt.match(/来信第\d+轮|第\d+次回复/g).length,35);
+    assert.deepEqual(ui.ctx.chat,saved);
 });

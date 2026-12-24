@@ -251,14 +251,15 @@ export function lineIcon(id) {
 
 export function chatDrawer(walletIcon) {
     const tools = [
+        ['call', '电话', svg('24 24', '<path fill="currentColor" stroke="none" d="M7 2c1 0 1.3.5 1.6 1.4l1.2 3.8c.3 1-.3 1.6-1 2.2l-1.1 1c1.3 2.6 3.3 4.6 5.9 5.9l1.1-1.2c.6-.7 1.2-1.2 2.2-.9l3.8 1.2c.9.3 1.3.8 1.3 1.6v2.6c0 1.4-1.1 2.5-2.6 2.4C10.2 21.4 2.6 13.8 2 4.6 1.9 3.1 3 2 4.4 2Z"/>', 1.8)],
         ['transfer', '转账', walletIcon('transfer')],
         ['packet', '发红包', walletIcon('packet')],
         ['packs', '表情包设置', svg('24 24', '<path d="M20.8 13.5V8a5 5 0 0 0-5-5H8a5 5 0 0 0-5 5v8a5 5 0 0 0 5 5h5.5q1.4 0 2.4-1l4-4q1-1 1-2.5ZM14 21v-3a4 4 0 0 1 4-4h2.8M8.5 9v1m7-1v1m-7 3q2 2.7 5 1.2"/>', 1.7)],
-        ['voice-id', '音色 ID', svg('24 24', '<path d="M2.5 10v4m4.8-9v14M12 2v20m4.7-15v10m4.8-7v4"/>', 2.2)],
         ['new-chat', '窗口管理', svg('24 24', '<rect x="6.5" y="3" width="15" height="13" rx="3"/><path d="M3 8v10a3 3 0 0 0 3 3h11M10.5 8h7m-7 3.5h4"/>', 1.8)],
         ['memory', '记忆管理', svg('24 24', '<path d="M12 6Q7.5 3 2 5v14q5.5-2 10 1 4.5-3 10-1V5q-5.5-2-10 1Zm0 0v14M16 4.5V12l1.8-1.5 1.7 1.5V4.5"/>', 1.7)],
         ['preset', '预设', penIcon('preset')],
         ['offline', '到线下互动', svg('24 24', '<path d="M19 10c0 5-7 11-7 11S5 15 5 10a7 7 0 1 1 14 0Z"/><circle cx="12" cy="10" r="2.6"/>', 1.8)],
+        ['voice-id', '音色 ID', svg('24 24', '<path d="M2.5 10v4m4.8-9v14M12 2v20m4.7-15v10m4.8-7v4"/>', 2.2)],
         ['wallet', '我的钱包', walletIcon('wallet')],
         ['toggle-multilang', '多语言', svg('24 24', '<path d="M2 6h13M8 3v3m4.5 0q-1 8-10 12M5 9q2 4.5 6 6m1 6 5-12 5 12m-8.4-4h6.8"/>', 1.8)],
         ['chat-bg', '聊天背景', lineIcon('photo')],
