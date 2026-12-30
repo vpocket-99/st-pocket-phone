@@ -22,13 +22,25 @@ export const scenes = [
     }
 ];
 
+// The room type follows the people in the conversation, including the player.
+export function participantPlan(me, count) {
+    const spectator = !me, direct = me && count === 1;
+    const ready = me || count >= 2;
+    const hint = !ready ? '偷看需要至少两位成员。'
+        : !count ? '直接建群，按消息署名自动加入发言人。无需额外调用模型。'
+        : spectator ? '偷看 · ' + count + ' 位成员聊天，你不在场。'
+        : direct ? '私聊 · 你和一位成员。'
+        : '群聊 · 含你共 ' + (count + 1) + ' 人。';
+    return { ready, direct, spectator, hint };
+}
+
 export function cleanName(value) {
     const name = typeof value === 'string' ? value.trim().normalize('NFC') : '';
     return /^[^<>:：{}\r\n\x00-\x1f]{1,48}$/u.test(name) && !/^(?:未知成员|系统|旁白|system|assistant|user|用户|我|思考|心理话|角色姓名|角色名称)$/i.test(name) ? name : '';
 }
 
 export function member(group, name) {
-    return group.members.find(m => m.name === name || m.aliases.includes(name));
+    return group.members.find(m => m.name === name || m.aliases?.includes(name));
 }
 
 // Rendering and the model must agree on names, aliases and boundaries.
@@ -36,7 +48,7 @@ function mentionMatcher(group, user) {
     const names = new Map([[user.trim(), null]]);
     for (const m of group.members) {
         names.set(m.name, m.name);
-        for (const alias of m.aliases) names.set(alias, m.name);
+        for (const alias of m.aliases || []) names.set(alias, m.name);
     }
     const ordered = [...names.keys()].filter(Boolean).sort((a,b) => b.length - a.length);
     return function* (text) {
@@ -94,22 +106,26 @@ export function add(group, name, manual = false) {
 export function resolver(group, user) {
     const members = structuredClone(group.members);
     const locked = group.locked;
-    return value => {
-        if (!value) return locked ? null : '';
-        const name = cleanName(value);
+    const resolve = value => {
+        if (!value) return locked || group.fromSignatures ? null : '';
+        const name = cleanName(value.replace(/^\*\*([^*]+)\*\*$/u, '$1'));
         if (!name || name.toLowerCase() === user.trim().normalize('NFC').toLowerCase()) return null;
         const canonical = member({ members }, name)?.name;
         if (canonical && canonical.toLowerCase() === user.trim().toLowerCase()) return null;
         return canonical ?? (locked ? null : name);
     };
+    // Inside a message, a colon may be ordinary prose. Only recover a
+    // misplaced signature when the sender is already in this room.
+    resolve.known = value => !!member({members}, cleanName(value));
+    return resolve;
 }
 
 export function prune(rec, profiles = []) {
     const g = rec.group;
     if (!g || g.locked) return;
     const live = new Set(rec.messages.flatMap(m => [m.speaker, m.recipient, m.quote?.name]));
-    g.members = g.members.filter(m => m.manual || m.language || m.aliases.length || live.has(m.name)
-        || profiles.some(p => p.name === m.name));
+    g.members = g.members.filter(m => m.manual || m.language || m.aliases?.length || live.has(m.name)
+        || profiles.some(p => !p.transient && p.name === m.name));
 }
 
 // Keep names, aliases and the lock portable. Personal settings stay in full backups.
@@ -124,6 +140,7 @@ export function portable(group) {
             if (a && !member(out, a)) item.aliases.push(a);
         }
     }
+    if (group.fromSignatures) out.fromSignatures = true;
     out.locked = !!group.locked && !!out.members.length;
     return out;
 }
@@ -287,7 +304,7 @@ export function variables(group, title, scene, language) {
     const members = group.members.map(m => {
         const spoken = language(m);
         if (spoken !== fallback) overrides.push(m.name + '（' + spoken + '）');
-        const aliases = m.aliases.length ? '（别名 ' + m.aliases.join('、') + '）' : '';
+        const aliases = m.aliases?.length ? '（别名 ' + m.aliases.join('、') + '）' : '';
         return m.name + aliases + ' · ' + spoken;
     });
     return {
@@ -295,7 +312,8 @@ export function variables(group, title, scene, language) {
         phoneGroupTitle: title,
         phoneGroupScene: scene,
         phoneGroupLock: group.locked ? '锁定' : '开放',
-        phoneGroupMembers: members.join('\n'),
+        phoneGroupMembers: members.join('\n') || (group.fromSignatures
+            ? '由角色资料和当前情境确定发言人。每条气泡前都用稳定的角色本名署名，不写用户名、群名或旁白，不要输出名单。' : ''),
         phoneGroupLanguages: overrides.join('、') || '无',
     };
 }
@@ -315,3 +333,5 @@ export function adapt(prompt, edits = {}) {
     }
     return prompt;
 }
+
+export * as social from './social.js';

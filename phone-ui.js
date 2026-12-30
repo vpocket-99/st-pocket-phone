@@ -1,3 +1,4 @@
+import { applyImported, bindLibrary, importedTheme, bundledThemes, mergeRetroPreferences, themeAsset, themeFamily, themeThumbnail } from './appearance-library.js';
 // Scalable pen strokes, shared by the home screen and the conversation toolbar.
 const appFrame = `
     <path class="pp-tile" stroke-width="1.85" d="M23 4Q47 3 66 4.1C79 4.4 84 11 84.4 23Q85 43 84.2 66C84 79 77 84 64 84.3L24 84C10 84.2 4.5 78 4 66Q3 46 4 22C4.2 11 10 4.2 23 4Z"/>
@@ -252,6 +253,7 @@ export function lineIcon(id) {
 export function chatDrawer(walletIcon) {
     const tools = [
         ['call', '电话', svg('24 24', '<path fill="currentColor" stroke="none" d="M7 2c1 0 1.3.5 1.6 1.4l1.2 3.8c.3 1-.3 1.6-1 2.2l-1.1 1c1.3 2.6 3.3 4.6 5.9 5.9l1.1-1.2c.6-.7 1.2-1.2 2.2-.9l3.8 1.2c.9.3 1.3.8 1.3 1.6v2.6c0 1.4-1.1 2.5-2.6 2.4C10.2 21.4 2.6 13.8 2 4.6 1.9 3.1 3 2 4.4 2Z"/>', 1.8)],
+        ['people', '偷看 / 私聊', svg('24 24', '<path d="M2 12Q12 -3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3.5"/>', 1.8)],
         ['transfer', '转账', walletIcon('transfer')],
         ['packet', '发红包', walletIcon('packet')],
         ['packs', '表情包设置', svg('24 24', '<path d="M20.8 13.5V8a5 5 0 0 0-5-5H8a5 5 0 0 0-5 5v8a5 5 0 0 0 5 5h5.5q1.4 0 2.4-1l4-4q1-1 1-2.5ZM14 21v-3a4 4 0 0 1 4-4h2.8M8.5 9v1m7-1v1m-7 3q2 2.7 5 1.2"/>', 1.7)],
@@ -265,12 +267,13 @@ export function chatDrawer(walletIcon) {
         ['chat-bg', '聊天背景', lineIcon('photo')],
         ['more', '全部设置', penIcon('settings')],
     ];
-    const pages = [tools.slice(0, 8), tools.slice(8)];
+    // The group picker and the one-to-one call share one spot.
+    const pages = [tools.slice(0, 9), tools.slice(9)];
     return `<section id="pp-chat-drawer" aria-label="聊天快捷功能" hidden>
         <button type="button" class="pp-drawer-grip" data-quick="close" aria-label="收起快捷功能"></button>
         <div class="pp-drawer-pages">
             ${pages.map(page => `<div class="pp-drawer-grid">${page.map(([action, label, art]) =>
-                `<button type="button" ${action === 'offline' ? 'hidden ' : ''}${['more', 'new-chat', 'memory', 'preset'].includes(action) ? '' : 'aria-haspopup="dialog" '}data-quick="${action}"><span>${art}</span>${label}</button>`).join('')}</div>`).join('')}
+                `<button type="button" ${['offline','people'].includes(action) ? 'hidden ' : ''}${['more', 'new-chat', 'memory', 'preset'].includes(action) ? '' : 'aria-haspopup="dialog" '}data-quick="${action}"><span>${art}</span>${label}</button>`).join('')}</div>`).join('')}
         </div>
         <div class="pp-drawer-dots">${pages.map((_, i) => `<button type="button" data-drawer-page="${i}" aria-label="快捷功能第 ${i + 1} 页" aria-current="${i === 0}"></button>`).join('')}</div>
     </section>`;
@@ -540,6 +543,7 @@ const themes = [
     { id: 'mono', name: '月影磨砂', font: 'notosanssc' },
     { id: 'line', name: 'LINE 晴空', font: 'notosanssc' },
     { id: 'ios', name: 'iOS 短信', font: 'system' },
+    ...bundledThemes,
 ];
 
 const inks = [
@@ -581,6 +585,9 @@ export function bubbleTextColor(hex) {
 // Keep the saved 'butter' key and the other themes' apricot swatch.
 const lineButter = ['柠檬黄', '#ffdc3d', '#765805'];
 function swatchFor(themeId, color, iosDark = false) {
+    if (themeId === 'ios-retro') return retroColors[color];
+    const imported = importedTheme(themeId)?.colors?.[color];
+    if (imported) return imported;
     if (themeId === 'ios') {
         if (color === 'system' && iosDark) return [iosColors.system[0], '#0a84ff', '#409cff'];
         if (iosColors[color]) return iosColors[color];
@@ -591,6 +598,10 @@ function swatchFor(themeId, color, iosDark = false) {
     return themeId === 'line' && color === 'butter' ? lineButter : swatches[color];
 }
 
+const retroColors = {
+    green: ['经典绿', '#abea39', '#476587'],
+    pink: ['复古粉', '#f9daea', '#98446f'],
+};
 const palettes = {
     ios: Object.keys(iosColors),
     line: ['line', 'pink', 'butter', 'blue', 'violet'],
@@ -600,9 +611,14 @@ const palettes = {
     mono: ['silver', 'seafoam', 'pink', 'blue', 'violet'],
 };
 
-const paletteSlots = Math.max(...Object.values(palettes).map(colors => colors.length));
+for (const {id} of bundledThemes) {
+    const colors = importedTheme(id).colors;
+    if (colors) palettes[id] = Object.keys(colors);
+}
+const paletteSlots = Math.max(6, ...Object.values(palettes).map(colors => colors.length));
 
 function selectedPalette(settings, id) {
+    if (id === 'ios-retro') return themeAsset(id, settings) === 'pink-retro' ? 'pink' : 'green';
     const choices = palettes[id];
     const saved = settings.phoneAppearance?.[id]?.palette;
     if (id === 'ios' && typeof saved === 'string' && /^#[\da-f]{6}$/i.test(saved)) {
@@ -618,6 +634,7 @@ const faces = [
     ['chillround', '寒蝉全圆体', '圆润'], ['maiyuan', '荆南麦圆体', '软糯'],
     ['notosanssc', 'Noto 黑体', '方正'], ['notoserifsc', 'Noto 宋体', '经典'],
     ['zcoolkuaile', '站酷快乐体', '可爱'],
+    ['fusionpixel', '缝合像素体', '像素'],
     ['system', '系统字体', '原生'],
 ];
 
@@ -627,67 +644,97 @@ function themePage() {
     const tick = `<span class="pp-choice-mark">${penIcon('check')}</span>`;
     return `<section class="pocket-phone-view pocket-phone-panel pp-theme-page" data-view="theme" aria-label="主题设置">
         <div class="pp-theme-inner">
-            <h3 id="pp-styles-label">主题风格</h3>
-            <div class="pp-styles" role="group" aria-labelledby="pp-styles-label">
-                ${[...themes].reverse().map(({id, name, bunny}) => `
-                    <button type="button" data-style="${id}">
-                        <span class="pp-mini-screen${bunny ? ' pp-bunny-preview' : ''}" aria-hidden="true"><span>Hi!</span><span>你好呀</span></span>
-                        <span class="pp-style-name">${name}${tick}</span>
-                    </button>`).join('')}
+            <div class="pp-appearance-tabs" role="tablist" aria-label="外观设置">
+                ${[['style','主题'],['color','配色'],['font','字体']].map(([key,title],i) =>
+                    `<button type="button" role="tab" data-appearance-tab="${key}" id="pp-appearance-${key}"
+                        aria-controls="pp-pane-${key}" aria-selected="${i===0}" tabindex="${i ? -1 : 0}">${title}</button>`).join('')}
             </div>
-            <div class="pp-garden-options" hidden>
-                <h3>格纹配色 <span id="pp-fabric-label"></span></h3>
-                ${gardenPalette()}
+            <div class="pp-theme-pane" id="pp-pane-style" role="tabpanel" aria-labelledby="pp-appearance-style">
+                <div class="pp-library-head">
+                    <h3 id="pp-styles-label">主题风格</h3>
+                    <span class="pp-library-hint"><span>长按</span><span>右键</span>可导出</span>
+                    <button type="button" data-library="import" data-kind="theme">＋ 导入美化</button>
+                    <input hidden type="file" accept=".json,.css" data-import="theme">
+                </div>
+                <div class="pp-library-status" role="status"></div>
+                <div class="pp-styles" role="group" aria-labelledby="pp-styles-label">
+                    ${themes.filter(t=>themeFamily(t.id) === t.id).reverse().map(({id, name, bunny}) => `
+                        <button type="button" data-style="${id}">
+                            <span class="pp-mini-screen${bunny ? ' pp-bunny-preview' : ''}" aria-hidden="true"><span>Hi!</span><span>你好呀</span></span>
+                            <span class="pp-style-name">${id === 'ios-retro' ? `<span>${name}<small>经典绿 · 复古粉</small></span>` : name}${tick}</span>
+                        </button>`).join('')}
+                </div>
+                <button type="button" class="pp-theme-reset">恢复当前主题默认设置</button>
             </div>
-            <div class="pp-color-options" hidden>
-                <h3 id="pp-swatch-heading">主题配色 <span id="pp-swatch-name"></span></h3>
-                <div class="pp-flowers" role="group" aria-labelledby="pp-swatch-heading">
-                    ${Array.from({ length: paletteSlots }, () => `<button type="button" data-swatch>${colorFlower()}</button>`).join('')}
-                    <label class="pp-custom-color pp-ios-picker" title="自定义主题色" hidden>${penIcon('picker')}
-                        <input type="color" id="pp-ios-color" aria-label="自定义主题色">
-                    </label>
+            <div class="pp-library-actions" role="group" id="pp-theme-actions" aria-label="主题操作" hidden>
+                <button type="button" data-library="export" data-kind="theme">${svg('24 24','<path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/>',1.8)}导出</button>
+                <button type="button" data-library="rename" data-kind="theme" hidden>改名</button>
+                <button type="button" data-library="delete" data-kind="theme" hidden>删除</button>
+            </div>
+            <div class="pp-theme-pane" id="pp-pane-color" role="tabpanel" aria-labelledby="pp-appearance-color" hidden>
+                <h3 class="pp-color-preview-title"><span data-active-style></span></h3>
+                <div class="pp-color-preview">
+                    <div class="pp-example-char"><strong>对方</strong><span>今晚看电影吗？</span></div>
+                    <div class="pp-example-user"><strong>我</strong><span>好，七点见！</span></div>
+                </div>
+                <div class="pp-garden-options" hidden>
+                    <h3>格纹配色 <span id="pp-fabric-label"></span></h3>
+                    ${gardenPalette()}
+                </div>
+                <div class="pp-color-options" hidden>
+                    <h3 id="pp-swatch-heading">主题配色 <span id="pp-swatch-name"></span></h3>
+                    <div class="pp-flowers" role="group" aria-labelledby="pp-swatch-heading">
+                        ${Array.from({ length: paletteSlots }, () => `<button type="button" data-swatch>${colorFlower()}</button>`).join('')}
+                        <label class="pp-custom-color pp-ios-picker" title="自定义主题色" hidden>${penIcon('picker')}
+                            <input type="color" id="pp-ios-color" aria-label="自定义主题色">
+                        </label>
+                    </div>
+                </div>
+                <div class="pp-paper-options">
+                    <h3 id="pp-palette-label">纸笔配色 <span id="pp-color-label"></span></h3>
+                    <div class="pp-palette" role="group" aria-labelledby="pp-palette-label">
+                        ${inks.map(([hex, name]) => `
+                            <button type="button" data-tone="${hex}" title="${name}" aria-label="${name}" style="--swatch:${hex}">${colorFlower()}</button>`).join('')}
+                        <label class="pp-custom-color" title="自定义颜色">${penIcon('picker')}
+                            <input type="color" aria-label="自定义颜色" id="pp-custom-tone">
+                        </label>
+                    </div>
+                </div>
+                <button type="button" class="pp-color-detail">
+                    <span>气泡颜色</span><i aria-hidden="true"></i><i aria-hidden="true"></i>${lineIcon('next')}
+                </button>
+            </div>
+            <div class="pp-theme-pane" id="pp-pane-font" role="tabpanel" aria-labelledby="pp-appearance-font" hidden>
+                <h3 class="pp-size-heading">
+                    <span id="pp-size-label">字体大小</span>
+                    <output id="pp-size-value" for="pp-font-size"></output>
+                    <button type="button" id="pp-size-reset">还原字号</button>
+                </h3>
+                <div class="pp-size-card">
+                    <div class="pp-size-control">
+                        <button type="button" id="pp-size-down" aria-label="减小字号">A−</button>
+                        <input id="pp-font-size" type="range" aria-labelledby="pp-size-label"
+                            min="${fontSize.min}" max="${fontSize.max}" step="${fontSize.step}" value="${fontSize.normal}">
+                        <button type="button" id="pp-size-up" aria-label="增大字号">A+</button>
+                    </div>
+                    <div class="pp-size-example">晚安，明天见。Aa 123</div>
+                </div>
+                <h3 id="pp-fonts-label">字体<span data-active-style></span></h3>
+                <div id="pp-fonts" role="group" aria-labelledby="pp-fonts-label">
+                    ${faces.map(([id, name, type]) => `
+                        <button type="button" data-face="${id}" aria-label="${name}，${type}">
+                            <span class="pp-face-name">${name}<small>${type}</small></span>
+                            <span class="pp-sample" aria-hidden="true">晚安，好梦 Aa</span>${tick}
+                        </button>`).join('')}
                 </div>
             </div>
-            <div class="pp-paper-options">
-                <h3 id="pp-palette-label">纸笔配色 <span id="pp-color-label"></span></h3>
-                <div class="pp-palette" role="group" aria-labelledby="pp-palette-label">
-                    ${inks.map(([hex, name]) => `
-                        <button type="button" data-tone="${hex}" title="${name}" aria-label="${name}" style="--swatch:${hex}">${colorFlower()}</button>`).join('')}
-                    <label class="pp-custom-color" title="自定义颜色">${penIcon('picker')}
-                        <input type="color" aria-label="自定义颜色" id="pp-custom-tone">
-                    </label>
-                </div>
-            </div>
-            <h3 class="pp-size-heading">
-                <span id="pp-size-label">字体大小</span>
-                <output id="pp-size-value" for="pp-font-size"></output>
-                <button type="button" id="pp-size-reset">还原字号</button>
-            </h3>
-            <div class="pp-size-card">
-                <div class="pp-size-control">
-                    <button type="button" id="pp-size-down" aria-label="减小字号">A−</button>
-                    <input id="pp-font-size" type="range" aria-labelledby="pp-size-label"
-                        min="${fontSize.min}" max="${fontSize.max}" step="${fontSize.step}" value="${fontSize.normal}">
-                    <button type="button" id="pp-size-up" aria-label="增大字号">A+</button>
-                </div>
-                <div class="pp-size-example">晚安，明天见。Aa 123</div>
-            </div>
-            <h3 id="pp-fonts-label">字体</h3>
-            <div id="pp-fonts" role="group" aria-labelledby="pp-fonts-label">
-                ${faces.map(([id, name, type]) => `
-                    <button type="button" data-face="${id}" aria-label="${name}，${type}">
-                        <span class="pp-face-name">${name}<small>${type}</small></span>
-                        <span class="pp-sample" aria-hidden="true">晚安，好梦 Aa</span>${tick}
-                    </button>`).join('')}
-            </div>
-            <button type="button" class="pp-theme-reset">恢复当前主题默认设置</button>
         </div>
     </section>`;
 }
 
 export function themeValues(settings) {
-    const theme = themes.find(t => t.id === settings.phoneTheme) || themes[0];
-    const options = settings.phoneAppearance?.[theme.id];
+    const theme = themes.find(t => t.id === themeFamily(settings.phoneTheme)) || themes[0];
+    const options = settings.phoneAppearance?.[settings.phoneTheme] ?? settings.phoneAppearance?.[theme.id];
     const face = faces.find(([id]) => id === options?.font)?.[0] || theme.font || 'default';
     const tone = theme.paper && /^#[\da-f]{6}$/i.test(options?.color) ? options.color.toLowerCase() : inks[0][0];
     const fabric = gardenColors.find(([id]) => id === settings.phoneAppearance?.garden?.fabric) || gardenColors[0];
@@ -703,13 +750,15 @@ export function themeValues(settings) {
 // independent of the phone's SVG definitions, which are hidden in main chat.
 export function floatingBubble(settings) {
     const { theme, tone, fabric, palette } = themeValues(settings);
-    const key = [theme.id, tone, fabric[0], palette].join(':');
-    const tint = palette && palette !== palettes[theme.id][0] ? `;--pp-orb:${swatchFor(theme.id, palette)[2]}` : '';
+    const asset = importedTheme(themeAsset(theme.id,settings));
+    const key = [theme.id, tone, fabric[0], palette, asset?.version || '', asset?.preview[3] || ''].join(':');
+    const tint = palette && theme.id !== 'ios-retro' && palette !== palettes[theme.id]?.[0] ? `;--pp-orb:${swatchFor(theme.id, palette)[2]}` : asset ? ';--pp-orb:'+asset.preview[3] : '';
     const handset = svg('24 24', `
         <rect x="5.6" y="1.7" width="12.8" height="20.6" rx="3.1"/>
         <path d="M10.4 4.7h3.2" stroke-width="1.7"/>`, 2);
     const html = `<span class="pp-float-art" aria-hidden="true" data-theme="${theme.id}"
         data-garden-color="${fabric[0]}" style="--pp-pen:${tone}${tint}">${handset}</span>`;
+    if (asset?.orb) return { key,html:`<img class="pp-library-orb" src="${asset.orb}" alt="">` };
     return { key, html };
 }
 
@@ -786,7 +835,7 @@ function paintPalette(root, page, settings, theme) {
         const color = selectedPalette(settings, id);
         if (id === 'ios' && color.startsWith('#')) el.style.setProperty('--ios-on-out', bubbleTextColor(color));
         else el.style.removeProperty('--ios-on-out');
-        if (color && color !== palettes[id][0]) el.dataset.recolored = color;
+        if (color && id !== 'ios-retro' && color !== palettes[id]?.[0]) el.dataset.recolored = color;
         else delete el.dataset.recolored;
         if (color) {
             const [, fill, ink] = swatchFor(id, color, iosDark);
@@ -799,7 +848,7 @@ function paintPalette(root, page, settings, theme) {
     }
     tint(root, theme.id);
     for (const tile of page.querySelectorAll('[data-style]')) tint(tile, tile.dataset.style);
-    const choices = palettes[theme.id];
+    const choices = theme.id === 'ios-retro' ? Object.keys(retroColors) : palettes[theme.id];
     const ios = theme.id === 'ios';
     const picker = page.querySelector('#pp-ios-color');
     picker.parentElement.hidden = !ios;
@@ -833,7 +882,19 @@ function paintPalette(root, page, settings, theme) {
 
 function paintTheme(root, settings) {
     const { theme, face, tone, fabric, fontScale, dark } = themeValues(settings);
-    root.dataset.theme = theme.id;
+    root.dataset.theme = theme.layout ?? theme.id;
+    const asset = themeAsset(theme.id,settings);
+    const pack = importedTheme(asset);
+    root.dataset.themeKey = theme.id;
+    applyImported(root,asset);
+    root.dataset.skinMessages = pack?.messages || '';
+    root.dataset.skinTitle = pack?.title || '';
+    root.toggleAttribute('data-recent-home', !!pack);
+    const classicHeader = pack?.header === 'compact';
+    const recent = root.querySelector('.pp-ios-edit');
+    recent.textContent = classicHeader ? '最近聊天' : '编辑';
+    recent.setAttribute('aria-label', classicHeader ? '最近聊天' : '编辑最近对话');
+    root.toggleAttribute('data-compact-home',classicHeader);
     root.toggleAttribute('data-ios-dark', dark);
     const mode = root.querySelector('.pp-ios-mode');
     mode.hidden = theme.id !== 'ios';
@@ -851,6 +912,9 @@ function paintTheme(root, settings) {
     paintFontSize(root, fontScale);
     const page = root.querySelector('.pp-theme-page');
     paintPalette(root, page, settings, theme);
+    page.querySelector('.pp-color-preview').dataset.sampleSkin = pack ? themeThumbnail(pack).kind : '';
+    for (const label of page.querySelectorAll('[data-active-style]')) label.textContent = theme.name;
+    page.querySelector('.pp-color-detail span').textContent = pack?.messages === 'transcript' ? '发言人颜色' : '气泡颜色';
     page.querySelector('.pp-garden-options').hidden = !garden;
     page.querySelector('#pp-fabric-label').textContent = fabric[1];
     for (const button of root.querySelectorAll('.pp-garden-colors [data-fabric]')) {
@@ -870,10 +934,36 @@ function paintTheme(root, settings) {
 }
 
 // Each theme remembers its own palette, typeface and text size.
-export function bindThemePage(root, getSettings, save) {
+function bindAppearanceTabs(page) {
+    const tabs = [...page.querySelectorAll('[data-appearance-tab]')];
+    const select = current => {
+        for (const tab of tabs) {
+            tab.setAttribute('aria-selected', String(tab === current));
+            tab.tabIndex = tab === current ? 0 : -1;
+            page.querySelector('#' + tab.getAttribute('aria-controls')).hidden = tab !== current;
+        }
+    };
+    for (const [i, tab] of tabs.entries()) {
+        tab.addEventListener('click', () => select(tab));
+        tab.addEventListener('keydown', e => {
+            const to = { ArrowRight:i+1, ArrowLeft:i-1, Home:0, End:tabs.length-1 }[e.key];
+            if (to == null) return;
+            e.preventDefault();
+            const next = tabs[(to + tabs.length) % tabs.length];
+            select(next);
+            next.focus({preventScroll:true});
+        });
+    }
+}
+
+export function bindThemePage(root, getSettings, save, editColors) {
     const page = root.querySelector('.pp-theme-page');
+    mergeRetroPreferences(getSettings());
+    bindAppearanceTabs(page);
+    page.querySelector('.pp-color-detail').onclick = editColors;
     const change = (options, next) => {
         const settings = getSettings();
+        const previousRetro = themeAsset('ios-retro',settings);
         if (next) {
             settings.phoneTheme = next;
         } else {
@@ -881,11 +971,12 @@ export function bindThemePage(root, getSettings, save) {
             const prefs = settings.phoneAppearance ??= {};
             prefs[theme.id] = options ? { ...prefs[theme.id], ...options } : {};
         }
-        paintTheme(root, settings);
+        if (previousRetro !== themeAsset('ios-retro',settings)) renderLibrary();
+        else paintTheme(root, settings);
         save();
     };
     root.querySelector('.pp-ios-mode').addEventListener('click', () => {
-        if (root.dataset.theme === 'ios') change({ dark: !root.hasAttribute('data-ios-dark') });
+        if (getSettings().phoneTheme === 'ios') change({ dark: !root.hasAttribute('data-ios-dark') });
     });
     for (const palette of root.querySelectorAll('.pp-garden-colors')) {
         palette.addEventListener('click', event => {
@@ -923,5 +1014,7 @@ export function bindThemePage(root, getSettings, save) {
     });
     page.querySelector('#pp-ios-color').addEventListener('input', event => change({ palette: event.target.value }));
     page.querySelector('#pp-custom-tone').addEventListener('input', event => change({ color: event.target.value }));
+    const renderLibrary = bindLibrary({root,page,themes,faces,palettes,getSettings,save,template:themePage,
+        paint:()=>paintTheme(root,getSettings()),});
     paintTheme(root, getSettings());
 }

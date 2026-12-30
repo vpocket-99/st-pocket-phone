@@ -238,3 +238,43 @@ test('mention addressing uses canonical names per input, excludes emails and pre
         assert.deepEqual(s.prompt_order,before);
     }
 });
+
+test('signed boundaries, misplaced names and translations survive every stream split',async()=>{
+    const group={members:[{name:'林川',aliases:['小林']},{name:'阿洛',aliases:[]}]};
+    const text='**小林**：<msg>はい<i18n>在</i18n>\n**阿洛：**\n<msg>Hello</msg><i18n>你好</i18n>\n'+
+        '林川：<voice>待って</voice>\n<i18n>等等</i18n>\n阿洛：<ima>Light</ima><i18n>灯</i18n>\n'+
+        '林川：<msg>在</msg><msg>阿洛：OK</msg><msg>无署名</msg>';
+    for(let n=1;n<=text.length;n++){
+        const {out}=await parse(text,group,n);
+        assert.deepEqual(out.map(b=>[b.speaker,b.text]),[
+            ['林川','はい<i18n>在</i18n>'],['阿洛','Hello<i18n>你好</i18n>'],
+            ['林川','待って<i18n>等等</i18n>'],['阿洛','Light<i18n>灯</i18n>'],
+            ['林川','在'],['阿洛','OK'],['','无署名'],
+        ],'chunk '+n);
+    }
+});
+
+test('first group bubble streams immediately and a rejected reply never donates a translation',async()=>{
+    const group={members:[{name:'阿洛',aliases:[]}],locked:true};
+    const rows=[],updated=[];
+    const parser=createTagStreamParser(b=>rows.push(b),null,Groups.resolver(group,'小夏'),b=>updated.push(b.text));
+    await parser.push('阿洛：<msg>OK</msg>');
+    assert.equal(rows.length,1);
+    await parser.push('陌生人：<msg>Hi</msg><i18n>不属于第一条</i18n>');
+    await parser.push('\n阿洛：<msg>Go</msg>');
+    await parser.push('<i18n>走</i18n>');
+    await parser.end();
+    assert.deepEqual(rows.map(b=>b.text),['OK','Go<i18n>走</i18n>']);
+    assert.deepEqual(updated,['Go<i18n>走</i18n>']);
+});
+
+test('the checked participants determine whether the user takes part and how many contacts are required', () => {
+    for (const [me, n, ready, direct, spectator] of [
+        [true,0,true,false,false], [true,1,true,true,false], [true,2,true,false,false],
+        [false,0,false,false,true], [false,1,false,false,true], [false,2,true,false,true], [false,4,true,false,true],
+    ]) {
+        const {hint,...plan}=Groups.participantPlan(me,n);
+        assert.deepEqual(plan,{ready,direct,spectator});
+        assert.ok(hint);
+    }
+});

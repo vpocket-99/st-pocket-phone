@@ -3884,6 +3884,10 @@ body.pocket-phone-open dialog[open] {
 @font-face { font-family: "PP KuaiLe Sample"; src: url("./fonts/zcoolkuaile-sample.woff2") format("woff2"); font-display: swap; }
 #pocket-phone-root[data-font="zcoolkuaile"] { font-family: "PP KuaiLe", var(--mainFontFamily, sans-serif) !important; }
 #pocket-phone-root #pp-fonts [data-face="zcoolkuaile"] { font-family: "PP KuaiLe Sample", sans-serif !important; }
+@font-face { font-family: "PP Fusion Pixel"; src: url("./fonts/fusionpixel.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "PP Fusion Pixel Sample"; src: url("./fonts/fusionpixel-sample.woff2") format("woff2"); font-display: swap; }
+#pocket-phone-root[data-font="fusionpixel"] { font-family: "PP Fusion Pixel", var(--mainFontFamily, sans-serif) !important; }
+#pocket-phone-root #pp-fonts [data-face="fusionpixel"] { font-family: "PP Fusion Pixel Sample", sans-serif !important; }
 @font-face { font-family: "PP Sans Light"; src: url("./fonts/notosanslight.woff2") format("woff2"); font-display: swap; }
 @font-face { font-family: "PP Sans Light Sample"; src: url("./fonts/notosanslight-sample.woff2?v=2") format("woff2"); font-display: swap; }
 #pocket-phone-root[data-font="notosanslight"] { font-family: "PP Sans Light", var(--mainFontFamily, sans-serif) !important; }
@@ -3969,13 +3973,15 @@ body.pocket-phone-open dialog[open] {
 .pp-styles {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
-    grid-auto-rows: 1fr;
     gap: 9px;
 }
 #pocket-phone-root .pp-styles button {
     display: grid;
-    grid-template-columns: min(43%, 154px) minmax(0, 1fr);
+    grid-template-columns: min(34%, 154px) minmax(0, 1fr);
     gap: clamp(12px, 4cqw, 20px);
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
     align-items: center;
     box-sizing: border-box;
     width: 100%;
@@ -4020,6 +4026,123 @@ body.pocket-phone-open dialog[open] {
 }
 .pp-mini-screen span:first-child { justify-self: start; background: white; border-radius: 14px 15px 14px 4px; }
 .pp-mini-screen span:last-child { justify-self: end; background: #7ddec0; border-radius: 15px 14px 4px 14px; }
+
+/* Shipped packs load their chat CSS only when active. The gallery must also
+   work before selection, without applying imported CSS to the theme page. */
+#pocket-phone-root .pp-styles .pp-mini-screen[data-sample-skin] {
+    --pp-picked-char: initial;
+    --pp-picked-user: initial;
+    --pp-picked-char-text: initial;
+    --pp-picked-user-text: initial;
+    --example-char: var(--pp-picked-char,var(--mini-char));
+    --example-user: var(--pp-picked-user,var(--mini-user));
+    background: var(--mini-wall);
+    color: #111;
+}
+#pocket-phone-root .pp-theme-page .pp-styles .pp-mini-screen[data-sample-skin] > span:where(:first-child) {
+    background-color: var(--example-char);
+    color: var(--pp-picked-char-text,inherit);
+}
+#pocket-phone-root .pp-theme-page .pp-styles .pp-mini-screen[data-sample-skin] > span:where(:last-child) {
+    background-color: var(--example-user);
+    color: var(--pp-picked-user-text,inherit);
+}
+#pocket-phone-root .pp-styles [data-style]:has(.pp-mini-screen[data-sample-skin]) { --pp-swatch: initial; }
+#pocket-phone-root .pp-styles .pp-mini-screen:is([data-sample-skin="grouped"],[data-sample-skin="receipts"],[data-sample-skin="kakao"]) {
+    --example-user: var(--pp-picked-user,var(--pp-swatch,var(--mini-user)));
+}
+#pocket-phone-root .pp-styles [data-recolored] .pp-mini-screen:is([data-sample-skin="grouped"],[data-sample-skin="receipts"],[data-sample-skin="transcript"]) {
+    border-top-color: var(--pp-swatch);
+}
+#pocket-phone-root .pp-styles .pp-mini-screen:is([data-sample-skin="grouped"],[data-sample-skin="receipts"],[data-sample-skin="transcript"]) {
+    border-top: 6px solid var(--mini-bar);
+}
+
+/* Match the TALK tile in the supplied pack, including when another skin is active. */
+#pocket-phone-root .pp-styles .pp-mini-screen[data-sample-skin="kakao"] {
+    padding-inline: 46% 7%;
+    color: #211c19;
+}
+#pocket-phone-root .pp-styles .pp-mini-screen[data-sample-skin="kakao"]::before {
+    content: "TALK";
+    position: absolute;
+    inset: 50% auto auto 22%;
+    translate: -50% -50%;
+    display: grid;
+    place-items: center;
+    width: min(34%, 46px);
+    aspect-ratio: 1;
+    border-radius: 30%;
+    background: radial-gradient(ellipse 42% 33%, #392020 98%, transparent 100%), #fee500;
+    color: #fee500;
+    font: 800 clamp(8px,2.4cqw,10px) system-ui,sans-serif;
+}
+#pocket-phone-root .pp-styles .pp-mini-screen[data-sample-skin="kakao"] > span {
+    padding-inline: clamp(4px,1.3cqw,7px);
+    border-radius: 8px;
+}
+#pocket-phone-root .pp-styles [data-recolored="grass"] .pp-mini-screen[data-sample-skin="kakao"],
+#pocket-phone-root[data-recolored="grass"] .pp-color-preview[data-sample-skin="kakao"] {
+    background: #96acd3 url("./line/clouds.svg") center bottom / cover no-repeat;
+}
+#pocket-phone-root .pp-styles [data-recolored="grass"] .pp-mini-screen[data-sample-skin="kakao"] > span {
+    border-radius: 14px;
+}
+
+/* XP displays a left-aligned chat log. Only the sender names use colour. */
+#pocket-phone-root .pp-styles .pp-mini-screen:is([data-sample-skin="win7"],[data-sample-skin="transcript"]) {
+    padding-inline: 9px;
+    border-radius: 2px;
+    gap: 0;
+}
+#pocket-phone-root .pp-styles .pp-mini-screen[data-sample-skin="win7"] {
+    --mini-win-bar: linear-gradient(100deg,#082879,#1054b8 49%,#76ade2);
+    border: 2px solid #d6d4ca;
+    border-top-width: 1px;
+    padding-top: 12px;
+    box-shadow: inset 0 12px #eceadf, inset 1px 13px #56565a, inset -1px -1px #b6b5ab;
+}
+#pocket-phone-root .pp-styles [data-recolored] .pp-mini-screen[data-sample-skin="win7"] {
+    --mini-win-bar: linear-gradient(100deg,var(--pp-depth),var(--pp-swatch) 49%,color-mix(in srgb,var(--pp-swatch) 52%,white));
+}
+#pocket-phone-root .pp-styles .pp-mini-screen[data-sample-skin="win7"]::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 auto;
+    height: 10px;
+    background: var(--mini-win-bar);
+}
+#pocket-phone-root .pp-styles .pp-mini-screen[data-sample-skin="win7"]::after {
+    content: "×";
+    position: absolute;
+    top: 1px;
+    right: 2px;
+    width: 9px;
+    border-radius: 1px;
+    box-shadow: inset 0 0 0 1px #fff9;
+    background: linear-gradient(#feab88,#cd310b);
+    color: white;
+    font: bold 9px/8px Arial,sans-serif;
+    text-align: center;
+}
+#pocket-phone-root .pp-theme-page .pp-styles .pp-mini-screen:is([data-sample-skin="win7"],[data-sample-skin="transcript"]) > span {
+    display: flex;
+    justify-self: start;
+    padding: 0;
+    background: transparent;
+    color: #15151a;
+}
+#pocket-phone-root .pp-styles .pp-mini-screen:is([data-sample-skin="win7"],[data-sample-skin="transcript"]) > span::before {
+    content: "对方: ";
+    color: var(--example-char);
+    font-weight: 700;
+    white-space: pre;
+}
+#pocket-phone-root .pp-styles .pp-mini-screen:is([data-sample-skin="win7"],[data-sample-skin="transcript"]) > span:last-child::before {
+    content: "我: ";
+    color: var(--example-user);
+}
+
 [data-style="ink"] .pp-mini-screen {
     background: linear-gradient(#eff1f4eb,#eff1f4eb), url("./sketch-paper.svg");
     color: #222326;
@@ -4035,6 +4158,8 @@ body.pocket-phone-open dialog[open] {
 [data-style="ink"] .pp-mini-screen span:last-child { background-color: color-mix(in srgb, var(--pp-tone) 20%, #ffffff55); }
 .pp-style-name {
     display: flex;
+    min-width: 0;
+    overflow-wrap: anywhere;
     align-items: center;
     justify-content: space-between;
     gap: 6px;
@@ -7890,6 +8015,7 @@ body.pocket-phone-open dialog[open] {
 
 /* Text calls. Call controls stay inside the device, including on a split keyboard. */
 #pocket-phone-root #pp-chat-drawer [data-quick="call"] { --tool-paper: #30bd65; }
+#pocket-phone-root #pp-chat-drawer [data-quick="people"] { --tool-paper: #8062bf; }
 /* The photo and the caption panel need separate foreground colors on bright water. */
 #pocket-phone-root {
     --call-base:#122133; --call-ink:#fff; --call-glass:#ffffff29;
@@ -8290,3 +8416,631 @@ body.pocket-phone-open dialog[open] {
     #pocket-phone-root .pp-call, #pocket-phone-root .pp-call *, #pocket-phone-root .pp-call *::before, #pocket-phone-root .pp-call *::after { animation:none !important; transition:none !important; }
     .pp-call[data-phase="incoming"] [data-call="accept"]::before { display:none; }
 }
+
+/* The first group turn and the request inspector share the active skin. */
+#pocket-phone-root #pp-private-trace[hidden] { display:none; }
+#pocket-phone-root #pp-opening-mode { grid-template-columns: repeat(2,minmax(0,1fr)); margin:12px 0; gap:8px; }
+#pocket-phone-root #pp-opening-mode button { padding:3px; min-height:38px; }
+#pocket-phone-root #pp-modal:has(#pp-opening-mode) :is(#pp-window-scene,#pp-window-opening) { min-height:4em; }
+#pocket-phone-root #pp-member-picker { margin:12px 0; padding-block:6px; border-block:var(--window-line); font-size:var(--pp-fs-sm); }
+#pp-member-picker .pp-pick-head, #pp-member-picker summary {
+    display:flex; align-items:center; gap:10px; min-height:40px; justify-content:space-between;
+}
+#pp-member-picker .pp-pick-head strong { font-size:var(--pp-fs-base); }
+#pp-member-picker :is([data-count],small,[data-result]) { color:var(--window-muted); font-weight:400; font-size:var(--pp-fs-sm); }
+#pp-member-picker [data-result] { margin:2px 0 7px; line-height:1.55; }
+#pocket-phone-root #pp-member-picker button {
+    background:none; border:none; font:inherit; min-height:36px; border-radius:10px; color:var(--window-accent); padding:4px 7px;
+    cursor:pointer; box-shadow:none; white-space:normal; overflow-wrap:anywhere;
+}
+#pocket-phone-root #pp-member-picker [data-identify] { background:var(--pp-preset-accent-soft); padding-inline:11px; font-weight:600; }
+#pp-member-picker [data-result]:empty,
+#pocket-phone-root #pp-modal #pp-member-picker [hidden],
+#pocket-phone-root #pp-modal .pp-pin-choice[hidden] { display:none; }
+#pp-member-picker .pp-scan { margin-top:5px; border-top:var(--window-line); border-bottom:0; }
+#pp-member-picker .pp-scan > summary { color:var(--window-accent); padding:3px 4px; }
+#pp-member-picker .pp-scan p { color:var(--window-muted); margin:4px 0 9px; line-height:1.55; overflow-wrap:anywhere; }
+#pp-member-picker .pp-scan p[data-scan-model] { color:var(--pp-text); font-weight:550; }
+#pp-member-picker .pp-scan-sources { border-radius:12px; background:color-mix(in srgb,var(--pp-text) 5%,transparent); padding:5px 10px; }
+#pocket-phone-root #pp-modal .pp-scan-sources label {
+    display:flex; gap:7px; align-items:center; min-height:36px; margin:0; cursor:pointer; font:inherit; color:var(--pp-text);
+}
+#pocket-phone-root #pp-modal .pp-scan-sources label input { flex:none; width:16px; height:16px; margin:0; accent-color:var(--window-accent); }
+#pp-member-picker .pp-scan-sources label small { flex:1; text-align:right; font-size:var(--pp-fs-xs,12px); }
+#pp-member-picker .pp-scan-sources [data-books] { margin-left:23px; font-size:var(--pp-fs-xs,12px); }
+#pp-member-picker .pp-scan details > summary::before { content:'›'; font-size:17px; color:var(--window-muted); }
+#pp-member-picker .pp-scan details[open] > summary::before { transform:rotate(90deg); }
+#pp-member-picker .pp-scan pre, #pp-member-picker .pp-book-entries {
+    white-space:pre-wrap; overflow-wrap:anywhere; overflow:auto; max-height:22cqh; font:inherit; line-height:1.55; scrollbar-width:thin;
+}
+#pp-member-picker .pp-scan pre { user-select:text; -webkit-user-select:text; margin:6px 0 12px; padding:9px; border:var(--window-line); border-radius:9px; }
+#pp-member-picker .pp-scan [data-identify] { width:100%; margin:8px 0; }
+#pp-member-picker .pp-scan [data-identify]:disabled { opacity:.45; }
+#pocket-phone-root #pp-modal #pp-person-dm {
+    display:flex; align-items:center; justify-content:center; gap:7px; min-height:39px; width:min(65%,180px);
+    margin:10px auto 15px; padding:6px; border-radius:20px; font-weight:600; color:var(--window-accent); background:var(--pp-preset-accent-soft);
+}
+#pp-person-dm svg { width:18px; height:18px; stroke:currentColor; stroke-width:1.7; fill:none; }
+#pocket-phone-root #pp-modal #pp-window-delete {
+    color:color-mix(in srgb,#df3c34 81%,var(--pp-text)); background:#d7464111; margin:12px 0 0; min-height:42px;
+}
+#pocket-phone-root #pp-modal:has(#pp-delete-summary) #pp-modal-ok { background:#bc302d; color:white; }
+#pp-delete-summary { overflow-wrap:anywhere; padding:12px; background:#d7464111; border-radius:12px; }
+#pp-delete-summary p { margin:5px 0 0; color:var(--window-muted); font-size:var(--pp-fs-sm); }
+#pp-member-picker .pp-pick-options { display:flex; flex-wrap:wrap; gap:6px; margin-block:7px; }
+#pp-member-picker .pp-pick-options:empty { display:none; }
+#pocket-phone-root #pp-member-picker .pp-pick-options button { border:var(--window-line); border-radius:20px; padding:4px 10px; }
+#pocket-phone-root #pp-member-picker [aria-pressed=true] { border-color:currentColor; background:var(--pp-preset-accent-soft); }
+#pp-member-picker [aria-pressed=true]::before { content:'✓ '; }
+#pp-member-picker details { border-bottom:var(--window-line); }
+#pp-member-picker summary { list-style:none; cursor:pointer; }
+#pp-member-picker summary b { flex:1; font-weight:500; }
+#pp-member-picker summary small { max-width:55%; }
+#pp-member-picker summary :is(b,small) { overflow-wrap:anywhere; }
+#pp-member-picker summary i, #pp-modal .pp-trace-list summary i { font-size:11px; opacity:.65; }
+#pp-member-picker details[open] summary i, #pp-modal .pp-trace-list details[open] summary i { transform:rotate(180deg); }
+#pocket-phone-root #pp-member-picker [data-remove] { color:#bf5047; }
+#pocket-phone-root #pp-modal[data-chat-tool="turn"] .pp-modal-panel {
+    --trace-ink:color-mix(in srgb,var(--pp-preset-accent) 78%,var(--pp-text));
+    --trace-soft:color-mix(in srgb,var(--pp-text) 6%,var(--pp-panel));
+    --trace-muted:color-mix(in srgb,var(--pp-muted) 78%,var(--pp-text));
+    background:var(--pp-panel); color:var(--pp-text);
+    width:min(100%,510px); height:min(90cqh,780px); max-height:100%; padding:16px;
+}
+#pp-modal[data-chat-tool="turn"] .pp-modal-title { color:inherit; margin-bottom:13px; }
+#pocket-phone-root #pp-modal[data-chat-tool="turn"] .pp-modal-actions { grid-template-columns:1fr; margin-top:12px; }
+#pocket-phone-root #pp-modal[data-chat-tool="turn"] #pp-modal-secondary { display:none; }
+#pp-modal[data-chat-tool="turn"] #pp-modal-body { flex:1; display:flex; flex-direction:column; overflow:hidden; }
+#pp-modal .pp-trace-tabs { flex:none; display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:2px; padding:3px; border-radius:12px; background:var(--trace-soft); }
+#pocket-phone-root #pp-modal .pp-trace-tabs button, #pocket-phone-root #pp-modal .pp-trace-actions button {
+    padding:3px; margin:0; border:0; border-radius:9px; color:var(--trace-ink); background:transparent;
+    font:inherit; font-size:var(--pp-fs-sm); min-height:36px; cursor:pointer; box-shadow:none;
+}
+#pocket-phone-root #pp-modal .pp-trace-tabs button { color:var(--trace-muted); font-size:clamp(11px,3.4cqw,var(--pp-fs-sm)); }
+#pocket-phone-root #pp-modal .pp-trace-tabs [aria-pressed=true] { background:var(--pp-panel); color:var(--trace-ink); font-weight:600; box-shadow:0 1px 5px #0001; }
+#pp-modal .pp-trace-content { flex:1; min-height:0; overflow:auto; overscroll-behavior:contain; scrollbar-width:thin; padding:0 2px; font-size:var(--pp-fs-sm); }
+#pp-modal .pp-trace-head { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:4px 8px; padding:16px 3px 13px; color:var(--trace-muted); }
+#pp-modal .pp-trace-head strong { color:var(--pp-text); font-size:var(--pp-fs-lg); overflow-wrap:anywhere; }
+#pp-modal .pp-trace-head time { font-variant-numeric:tabular-nums; }
+#pp-modal .pp-trace-head span:last-child { color:var(--trace-ink); text-align:right; }
+#pp-modal .pp-trace-list { padding:0 12px; border:1px solid var(--pp-preset-border); border-radius:14px; }
+#pp-modal .pp-trace-list :is(summary,.pp-trace-row), #pp-modal .pp-trace-actions { display:flex; gap:9px; min-height:37px; align-items:center; }
+#pp-modal .pp-trace-list :is(details,.pp-trace-row) + :is(details,.pp-trace-row) { border-top:1px solid var(--trace-soft); }
+#pp-modal .pp-trace-list span { flex:1; min-width:0; overflow-wrap:anywhere; }
+#pp-modal .pp-trace-list small { color:var(--trace-muted); font-size:inherit; }
+#pp-modal .pp-trace-row i { width:14px; text-align:center; color:var(--trace-muted); }
+#pp-modal .pp-trace-row[data-state="ok"] i { color:color-mix(in srgb,#18aa7c 85%,var(--pp-text)); }
+#pp-modal .pp-trace-row[data-state="warn"] i { color:#d48824; }
+#pp-modal .pp-trace-list summary { list-style:none; cursor:pointer; padding-block:6px; }
+#pp-modal .pp-trace-list summary small { color:var(--trace-ink); min-width:65px; font:600 11px ui-monospace,monospace; }
+#pp-modal .pp-trace-list summary::-webkit-details-marker, #pp-member-picker summary::-webkit-details-marker { display:none; }
+#pp-modal .pp-trace-actions { justify-content:space-between; flex-wrap:wrap; }
+#pp-modal .pp-trace-content h4 { margin:15px 3px 7px; color:var(--pp-text); font-size:var(--pp-fs-base); }
+#pocket-phone-root #pp-modal .pp-trace-content pre, #pp-modal .pp-trace-lang {
+    display:block; font:inherit; color:inherit; background:none; margin:0; padding:10px 0; line-height:1.7;
+    user-select:text; -webkit-user-select:text; overflow-wrap:anywhere; white-space:pre-wrap; text-align:left; max-height:none;
+}
+#pocket-phone-root #pp-modal .pp-trace-content pre.pp-trace-list, #pp-modal .pp-trace-lang { padding:11px 12px; }
+#pp-modal .pp-trace-note { background:var(--trace-soft); padding:10px; line-height:1.55; border-radius:12px; margin:0 0 10px; }
+#pp-modal .pp-trace-foot { color:var(--trace-muted); line-height:1.5; margin:12px 2px; }
+#pp-modal .pp-trace-empty { margin:auto; text-align:center; max-width:20em; padding:8px; overflow:auto; }
+#pp-modal .pp-trace-empty i { display:block; color:var(--trace-ink); font-size:28px; margin-bottom:16px; }
+#pp-modal .pp-trace-empty p { font-size:var(--pp-fs-sm); color:var(--trace-muted); line-height:1.6; }
+
+/* Appearance library */
+#pocket-phone-root .pp-library-head,
+#pocket-phone-root .pp-library-actions {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+}
+#pocket-phone-root .pp-library-head { margin: 2px 0 10px; }
+#pocket-phone-root .pp-theme-page .pp-library-head h3 { margin: 0 2px; }
+#pocket-phone-root .pp-library-hint {
+    font-size: clamp(11px,var(--pp-fs-sm),13px);
+    color: var(--pp-muted);
+}
+#pocket-phone-root .pp-library-hint span:last-child { display: none; }
+@media (hover: hover) and (pointer: fine) {
+    #pocket-phone-root .pp-library-hint span:first-child { display: none; }
+    #pocket-phone-root .pp-library-hint span:last-child { display: inline; }
+}
+#pocket-phone-root .pp-library-status:not(:empty) {
+    font-size: var(--pp-fs-sm, 13px);
+    color: var(--pp-muted);
+    line-height: 1.5;
+    margin: 4px 2px 10px;
+    overflow-wrap: anywhere;
+}
+#pocket-phone-root .pp-theme-page :is([data-import],.pp-library-actions,.pp-library-actions button)[hidden],
+#pocket-phone-root[data-compact-home] .pp-ios-heading { display: none !important; }
+#pocket-phone-root .pp-theme-page .pp-library-head button[data-library] {
+    margin-inline-start: auto;
+    min-height: 32px;
+    padding: 4px 10px;
+    font-size: max(12px, 13px * var(--pp-font-scale));
+    line-height: 1.3;
+    white-space: nowrap;
+    border: 1px solid var(--pp-border);
+    border-radius: 7px;
+}
+#pocket-phone-root .pp-theme-page button[data-library]:hover {
+    background: color-mix(in srgb, var(--theme-mark) 12%, transparent);
+}
+.pp-library-orb { width: 100%; height: 100%; object-fit: contain; }
+#pocket-phone-root .pp-style-name small {
+    display: block;
+    color: var(--pp-muted);
+    font-weight: 400;
+    font-size: clamp(11px,3cqw,13px);
+    margin-top: 3px;
+}
+
+#pocket-phone-root .pp-library-actions {
+    position: absolute;
+    z-index: 3;
+    width: max-content;
+    padding: 4px;
+    gap: 2px;
+    border: 1px solid var(--pp-border);
+    border-radius: min(12px,var(--theme-radius));
+    background: var(--theme-surface, white);
+    box-shadow: 0 4px 18px #15203b33;
+}
+#pocket-phone-root .pp-theme-page .pp-library-actions button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 40px;
+    padding: 0 14px;
+    border-radius: min(8px,var(--theme-radius));
+    color: var(--pp-text);
+    font-size: clamp(14px,var(--pp-fs-base),18px);
+}
+#pocket-phone-root .pp-library-actions svg { width: 17px; height: 17px; }
+#pocket-phone-root .pp-theme-page .pp-library-actions [data-library="delete"] { color: #d33b36; }
+
+/* Keep all three appearance controls within reach while each list scrolls. */
+#pocket-phone-root .pocket-phone-panel.pp-theme-page {
+    overflow: hidden;
+    padding: 0;
+    --pp-tab-inset: clamp(14px,4.5cqw,24px);
+}
+#pocket-phone-root .pp-theme-inner {
+    position: relative;
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-height: 0;
+}
+#pocket-phone-root .pp-appearance-tabs {
+    display: grid;
+    grid-template-columns: repeat(3,minmax(0,1fr));
+    flex: none;
+    margin: 12px var(--pp-tab-inset) 0;
+    background: color-mix(in srgb, var(--pp-text) 8%, transparent);
+    padding: 3px;
+    border-radius: min(12px,var(--theme-radius));
+}
+#pocket-phone-root .pp-theme-page .pp-appearance-tabs button {
+    min-height: 36px;
+    padding: 4px;
+    border-radius: min(9px,var(--theme-radius));
+    color: var(--pp-muted);
+    font-size: clamp(14px,var(--pp-fs-base),18px);
+    text-align: center;
+    font-weight: 500;
+}
+#pocket-phone-root .pp-theme-page .pp-appearance-tabs button[aria-selected="true"] {
+    background: var(--theme-surface);
+    color: var(--theme-mark);
+    box-shadow: 0 1px 4px #151c2d20;
+    font-weight: 650;
+}
+#pocket-phone-root .pp-theme-pane {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 14px var(--pp-tab-inset) calc(22px + env(safe-area-inset-bottom));
+    scrollbar-width: thin;
+}
+#pocket-phone-root .pp-theme-page .pp-theme-pane > h3:first-child { margin-top: 2px; }
+#pocket-phone-root .pp-theme-page #pp-fonts-label [data-active-style] {
+    color: var(--pp-muted);
+    font-size: var(--pp-fs-sm);
+    font-weight: 400;
+}
+#pocket-phone-root .pp-theme-pane [data-active-style] {
+    text-overflow: ellipsis;
+    overflow: hidden;
+    white-space: nowrap;
+    max-width: 80%;
+}
+#pocket-phone-root #pp-pane-color {
+    --example-user: var(--pp-picked-user,var(--pp-user-bubble));
+    --example-char: var(--pp-picked-char,var(--pp-char-bubble));
+}
+#pocket-phone-root .pp-color-preview {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 20px 16px;
+    background: var(--example-wall, color-mix(in srgb, var(--pp-border) 26%, var(--pp-bg)));
+    border-radius: var(--theme-radius);
+    border: var(--theme-line);
+}
+#pocket-phone-root .pp-color-preview > div {
+    padding: .5em .84em;
+    max-width: 90%;
+    font-size: var(--pp-fs-base);
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+    box-shadow: 0 1px 2px #1218220f;
+}
+#pocket-phone-root .pp-color-preview strong { display: none; }
+#pocket-phone-root .pp-example-char {
+    background: var(--example-char);
+    color: var(--pp-picked-char-text,var(--pp-text));
+    align-self: flex-start;
+    border-radius: 17px 17px 17px 4px;
+}
+#pocket-phone-root .pp-example-user {
+    background: var(--example-user);
+    color: var(--pp-picked-user-text,var(--example-text,var(--pp-text)));
+    align-self: flex-end;
+    border-radius: 17px 17px 4px;
+}
+#pocket-phone-root[data-theme="ios"] #pp-pane-color {
+    --example-text: var(--ios-on-out,white);
+    --example-wall: var(--ios-canvas);
+}
+#pocket-phone-root[data-theme="mono"] #pp-pane-color { --example-text: white; }
+#pocket-phone-root[data-theme="line"] #pp-pane-color { --example-wall: var(--line-sky,#9ab8db); }
+#pocket-phone-root[data-skin="kakao"] #pp-pane-color { --example-wall:#b2c7da; }
+#pocket-phone-root[data-theme-key="ios-retro"] #pp-pane-color {
+    --pp-user-bubble: var(--retro-lime);
+    --pp-char-bubble: var(--retro-pearl);
+    --example-text: #111;
+    --example-wall: var(--retro-wall);
+}
+/* The colour panel and gallery share bubble shapes. Position tails relative
+   to their own bubbles, even at the smallest gallery width. */
+#pocket-phone-root .pp-theme-page :is([data-sample-skin="kakao"],[data-sample-skin="ios-retro"],[data-sample-skin="pink-retro"]) > * {
+    position: relative;
+}
+#pocket-phone-root .pp-theme-page :is([data-sample-skin="kakao"],[data-sample-skin="ios-retro"],[data-sample-skin="pink-retro"]) > *::before {
+    content: "";
+    position: absolute;
+    background-color: inherit;
+    pointer-events: none;
+}
+#pocket-phone-root .pp-color-preview[data-sample-skin="kakao"] > div {
+    border-radius: 13px;
+    box-shadow: none;
+}
+#pocket-phone-root[data-recolored="grass"] .pp-color-preview[data-sample-skin="kakao"] > div { border-radius: 21px; }
+#pocket-phone-root .pp-theme-page [data-sample-skin="kakao"] > :is(span,div)::before {
+    left: -6px;
+    top: 4px;
+    width: 15px;
+    height: 14px;
+    clip-path: path("M15 2C8 3 4 3 0 0Q1 8 12 12Z");
+}
+#pocket-phone-root .pp-theme-page [data-sample-skin="kakao"] > :is(span,div):last-child::before {
+    left: auto;
+    right: -6px;
+    transform: scaleX(-1);
+}
+#pocket-phone-root .pp-styles .pp-mini-screen[data-sample-skin="kakao"] > span::before {
+    scale: .7;
+    top: 2px;
+}
+#pocket-phone-root .pp-theme-page [data-sample-skin="ios-retro"] > * {
+    background-image: var(--retro-glass,linear-gradient(#0002,transparent 12%,#fff9 19%,#fff4 46%,transparent 53%,#0001 76%,#fff5));
+    box-shadow: inset 0 2px 3px #0004,inset 0 -2px 3px #fff9;
+    filter: drop-shadow(0 0 .65px #161912) drop-shadow(0 1px 1px #26304155);
+    border-radius: 16px;
+}
+#pocket-phone-root .pp-theme-page [data-sample-skin="ios-retro"] > *::before {
+    width: 18px;
+    height: 12px;
+    bottom: 0;
+    left: -6px;
+    background-image: linear-gradient(transparent,#fff5 75%,#fff8);
+    clip-path: path("M0 12Q7 10 7 0L18 9Q11 13 0 12Z");
+}
+#pocket-phone-root .pp-theme-page [data-sample-skin="ios-retro"] > :last-child::before {
+    left: auto;
+    right: -6px;
+    transform: scaleX(-1);
+}
+#pocket-phone-root .pp-mini-screen[data-sample-skin="ios-retro"] > span::before {
+    scale: .76;
+    transform-origin: center bottom;
+}
+#pocket-phone-root .pp-styles .pp-mini-screen[data-sample-skin="pink-retro"] {
+    color: #29253e;
+    border-radius: 3px;
+    box-shadow: inset 0 0 0 2px #e7a5c7,inset 0 0 0 3px #887699;
+    padding-inline: 12%;
+}
+#pocket-phone-root .pp-theme-page [data-sample-skin="pink-retro"] > * {
+    --bubble-line: #657aa6;
+    border: 1px solid var(--bubble-line);
+    border-radius: 6px;
+    box-shadow: inset 1px 1px #ffffffa6,1px 1px #56466b26;
+}
+#pocket-phone-root .pp-theme-page [data-sample-skin="pink-retro"] > :last-child { --bubble-line: #b37597; }
+#pocket-phone-root .pp-theme-page [data-sample-skin="pink-retro"] > *::before {
+    top: min(8px,30%);
+    width: 8px;
+    height: 8px;
+    left: -5px;
+    border-left: 1px solid var(--bubble-line);
+    border-bottom: 1px solid var(--bubble-line);
+    transform: rotate(45deg);
+}
+#pocket-phone-root .pp-theme-page [data-sample-skin="pink-retro"] > :last-child::before {
+    left: auto;
+    right: -5px;
+    transform: rotate(225deg);
+}
+#pocket-phone-root[data-theme-key="ios-retro"] .pp-flowers button {
+    width: 48%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    border-radius: 8px;
+}
+#pocket-phone-root[data-theme-key="ios-retro"] .pp-flowers button::after {
+    content: attr(aria-label);
+    font-size: clamp(13px,var(--pp-fs-sm),16px);
+    font-weight: 500;
+}
+#pocket-phone-root .pp-theme-page .pp-color-detail {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    padding: 14px;
+    margin-top: 18px;
+    border: var(--theme-line);
+    border-radius: var(--theme-radius);
+    background: var(--theme-surface);
+    color: var(--pp-text);
+}
+#pocket-phone-root .pp-color-detail span { margin-right: auto; }
+#pocket-phone-root .pp-color-detail i {
+    width: 20px;
+    height: 20px;
+    border: 1px solid var(--pp-border);
+    border-radius: 50%;
+    background: var(--example-char);
+}
+#pocket-phone-root .pp-color-detail i + i { background:var(--example-user); }
+#pocket-phone-root .pp-color-detail svg { width: 17px; height:17px; color: var(--pp-muted); }
+#pocket-phone-root[data-skin-messages="transcript"] {
+    --pp-user-bubble: #073fa8;
+    --pp-char-bubble: #b6191c;
+}
+#pocket-phone-root[data-skin-messages="transcript"] .pp-color-preview {
+    background: white;
+    padding-top: 0;
+    border-radius: 2px;
+}
+#pocket-phone-root[data-skin-messages="transcript"] .pp-color-preview::before {
+    content: "";
+    background: var(--win-bar,var(--pp-swatch));
+    height: 18px;
+    margin-inline: -16px;
+}
+#pocket-phone-root[data-skin-messages="transcript"] .pp-color-preview > div {
+    align-self: flex-start;
+    color: #15151a;
+    background: none;
+    padding: 0;
+    box-shadow: none;
+}
+#pocket-phone-root[data-skin-messages="transcript"] .pp-color-preview strong { display: inline; color: var(--example-char); }
+#pocket-phone-root[data-skin-messages="transcript"] .pp-color-preview .pp-example-user strong { color: var(--example-user); }
+#pocket-phone-root[data-skin-messages="transcript"] .pp-color-preview strong::after { content: "："; }
+#pocket-phone-root[data-skin-messages="transcript"].pp-custom-char #pocket-phone-messages :is(.char .pp-sender-label,.pp-group-row .pp-speaker) { color: var(--pp-picked-char) !important; }
+#pocket-phone-root[data-skin-messages="transcript"].pp-custom-user #pocket-phone-messages .user .pp-sender-label { color: var(--pp-picked-user) !important; }
+#pocket-phone-root[data-theme-key="ios-retro"].pp-custom-user .pocket-phone-bubble.pp-role-user,
+#pocket-phone-root[data-skin="kakao"].pp-custom-user .pocket-phone-bubble.pp-role-user {
+    background-color: var(--pp-picked-user) !important;
+    color: var(--pp-picked-user-text) !important;
+}
+#pocket-phone-root:is([data-theme-key="ios-retro"],[data-skin="kakao"]).pp-custom-char .pocket-phone-bubble:is(.pp-role-char,.pp-role-voice,.pp-role-photo) {
+    background-color: var(--pp-picked-char) !important;
+    color: var(--pp-picked-char-text) !important;
+}
+
+/* One current session and its side conversations. Reuse the theme's paper,
+   typography and accent, including custom colour variations. */
+#pocket-phone-root {
+    --pw-fill: var(--pp-preset-accent, var(--pp-mint-deep));
+    --pw-ink: #fff;
+    --pw-paper: var(--pp-panel, white);
+    --pw-radius: 20px;
+    --pw-tone: color-mix(in srgb, var(--pw-fill) 58%, var(--pp-text));
+}
+#pocket-phone-root[data-theme="ios"] { --pw-fill: var(--ios-blue,#087bff); --pw-paper: var(--pp-bg); }
+#pocket-phone-root[data-theme="ios"][data-ios-dark] { --pw-paper:#27272a; }
+#pocket-phone-root[data-theme="line"] { --pw-fill: var(--line-accent,#08b75f); }
+#pocket-phone-root:is(.pp-stationery,[data-theme="mono"],[data-theme="ink"]) {
+    --pw-paper: var(--pp-bg); --pw-fill:var(--pp-accent,var(--pp-text)); --pw-radius:14px;
+}
+#pocket-phone-root[data-theme="mint"] { --pw-fill:var(--pp-mint); --pw-ink:#133e35; }
+#pocket-phone-root[data-skin="kakao"] {
+    --pw-fill:var(--pp-swatch,#fee500); --pw-ink:#312519; --pw-paper:#fff; --pw-radius:16px;
+    --pw-tone:var(--pp-depth,#594414);
+}
+#pocket-phone-root :is(.pw-symbol,.pw-notice-mark,.pw-toggle,.pw-dismiss) svg,
+#pocket-phone-root #pw-observer button svg {
+    display:block; width:20px; height:20px; flex:none;
+}
+#pocket-phone-root:is([data-skin="win7"],[data-skin="pink-retro"]) { --pw-radius:4px; }
+#pocket-phone-root[data-skin="ios-retro"] { --pw-radius:10px; }
+#pocket-phone-root .pp-ios-thread { position:relative; }
+#pocket-phone-root .pp-ios-thread [data-roster-open] > span {
+    display:block; min-width:0; grid-column:1/-1; overflow:hidden;
+    white-space:nowrap; text-overflow:ellipsis; font-size:clamp(13px,var(--pp-fs-sm),16px);
+    -webkit-line-clamp:unset;
+}
+#pocket-phone-root .pp-ios-thread:has(.pw-toggle) [data-roster-open] > span { padding-right:38px; }
+#pocket-phone-root .pp-ios-thread [data-roster-open] > .pw-details { white-space:normal; }
+#pocket-phone-root .pw-details .pp-roster-notes { margin-top:1px; }
+#pocket-phone-root .pw-details .pp-roster-tags { flex-wrap:wrap; max-height:calc(1.45em + 2px); }
+#pocket-phone-root[data-screen="home"] .pp-ios-home .pp-ios-thread .pw-toggle {
+    position:absolute; right:-5px; top:calc(50% - 13px); padding:0;
+}
+#pocket-phone-root[data-screen] :is(.pp-ios-thread,.pp-line-recent,.pp-roster-item) .pw-toggle {
+    display:grid; place-items:center; align-self:center; width:38px; min-height:40px;
+    padding:0; border:0; border-radius:12px; background:transparent; color:var(--pp-muted);
+    flex:0 0 34px; cursor:pointer;
+}
+#pocket-phone-root .pw-toggle svg { width:18px; height:18px; transition:transform .18s ease; }
+#pocket-phone-root[data-skin="win7"] .pp-ios-thread .pw-toggle svg { display:none; }
+#pocket-phone-root .pw-toggle[aria-expanded=true] svg { transform:rotate(180deg); }
+#pocket-phone-root .pw-count {
+    display:block; overflow:hidden; white-space:nowrap; text-overflow:ellipsis;
+    font-weight:550; font-style:normal; font-size:var(--pp-fs-sm); line-height:1.55; color:var(--pw-tone);
+}
+#pocket-phone-root .pw-count.pw-new { color:var(--pw-tone); font-weight:700; }
+#pocket-phone-root .pp-roster-preview:has(.pw-count) { display:block; }
+#pocket-phone-root .pw-list[hidden], #pocket-phone-root #pp-peer-name-row[hidden] { display:none!important; }
+#pocket-phone-root[data-screen] :is(.pp-ios-recents,.pp-line-recents,#pp-roster-list) .pw-list {
+    margin:1px 0 8px clamp(19px,9%,42px); min-width:0; max-width:100%;
+    padding:0 0 0 13px; position:relative; color:var(--pp-text);
+}
+#pocket-phone-root .pw-list::before {
+    content:""; position:absolute; left:0; top:0; bottom:25px; width:1px;
+    background:color-mix(in srgb,var(--pp-muted) 20%,transparent);
+}
+#pocket-phone-root[data-screen] .pw-list button.pw-child {
+    position:relative; display:flex; align-items:center; min-width:0; width:100%; min-height:51px; gap:9px;
+    padding:7px 3px 7px 1px; text-align:left; color:inherit; border:0; border-radius:0;
+    background:transparent; font-size:clamp(13px,var(--pp-fs-sm),15px); line-height:1.36; cursor:pointer;
+}
+#pocket-phone-root .pw-child::before {
+    content:""; position:absolute; top:50%; left:-13px; width:9px;
+    border-bottom:1px solid color-mix(in srgb,var(--pp-muted) 20%,transparent);
+}
+#pocket-phone-root .pw-child + .pw-child::after {
+    content:""; position:absolute; left:38px; right:0; top:0;
+    border-top:1px solid color-mix(in srgb,var(--pp-muted) 12%,transparent);
+}
+#pocket-phone-root .pw-symbol {
+    width:28px; height:28px; display:grid; place-items:center; flex:none; border-radius:10px;
+    background:color-mix(in srgb,var(--pw-fill) 14%,transparent); color:var(--pw-tone);
+}
+#pocket-phone-root .pw-symbol svg { width:17px; height:17px; }
+#pocket-phone-root .is-watch .pw-symbol { color:var(--pp-muted); background:color-mix(in srgb,var(--pp-muted) 10%,transparent); }
+#pocket-phone-root .pw-copy { min-width:0; flex:1; }
+#pocket-phone-root .pw-copy :is(b,small) { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#pocket-phone-root .pw-copy b { font-size:1em; font-weight:600; }
+#pocket-phone-root .pw-list .pw-copy small { color:var(--pp-muted); font-size:.91em; margin-top:2px; }
+#pocket-phone-root .pw-list em { display:flex; align-items:center; flex:none; gap:4px; color:var(--pp-muted); font-size:.85em; font-style:normal; }
+#pocket-phone-root .pw-list em strong { background:#e44b52; color:white; padding:2px 6px; border-radius:12px; }
+#pocket-phone-root .pp-window.pw-nested { margin-inline-start:22px; }
+#pocket-phone-root .pw-nested .pp-window-open { padding-block:8px; gap:2px; }
+#pocket-phone-root .pw-nested .pp-window-title { font-size:var(--pp-fs-sm); }
+#pocket-phone-root #pp-peer-name-row { display:block; margin:9px 0; color:var(--pp-muted); font-size:var(--pp-fs-sm); }
+#pocket-phone-root #pp-peer-name { display:block; width:100%; margin-top:4px; }
+
+/* Peer exchanges stay in the source timeline, separate from incoming DMs. */
+#pocket-phone-root #pocket-phone-messages .pw-peek {
+    display:flex; flex:none; align-items:center; align-self:center; justify-content:center;
+    gap:7px; padding:7px 11px 7px 13px; margin:9px auto 5px;
+    min-height:36px; max-width:100%; width:fit-content; cursor:pointer;
+    font:inherit; font-size:clamp(12px,var(--pp-fs-sm),15px); line-height:1.4;
+    border-radius:var(--pw-radius); color:var(--pp-text);
+    border:1px solid color-mix(in srgb,var(--pp-text) 10%,transparent);
+    background:color-mix(in srgb,var(--pw-paper) 86%,transparent);
+    box-shadow:0 2px 6px #0f172a0a; backdrop-filter:blur(12px);
+}
+#pocket-phone-root .pw-peek b { color:var(--pw-tone); font-weight:600; white-space:nowrap; }
+#pocket-phone-root .pw-peek svg { flex:none; width:17px; height:17px; color:var(--pw-tone); }
+#pocket-phone-root .pw-peek svg:last-child { transform:rotate(-90deg); width:14px; margin-left:-6px; }
+#pocket-phone-root .pw-peek:active { opacity:.67; }
+
+/* Notifications stay inside the phone shell, including on narrow screens. */
+#pocket-phone-root #pp-inbox-alerts {
+    position:absolute; z-index:90; top:max(10px,env(safe-area-inset-top,0px));
+    left:10px; right:10px; pointer-events:none; margin:auto; max-width:460px;
+}
+#pocket-phone-root .pw-notice {
+    pointer-events:auto; display:flex; align-items:center; padding:5px 5px 5px 10px;
+    background:color-mix(in srgb,var(--pw-paper) 94%,transparent);
+    border:1px solid color-mix(in srgb,var(--pp-text) 10%,transparent);
+    -webkit-backdrop-filter:blur(20px); backdrop-filter:blur(20px);
+    border-radius:var(--pw-radius); box-shadow:0 8px 26px #0f172a24,0 1px 4px #0f172a0d; color:var(--pp-text);
+}
+#pocket-phone-root .pw-notice button {
+    display:flex; align-items:center; justify-content:center; padding:4px; background:transparent;
+    border:none; color:inherit; cursor:pointer; font:inherit; border-radius:12px;
+}
+#pocket-phone-root .pw-notice .pw-arrival { flex:1; text-align:left; min-width:0; gap:11px; }
+#pocket-phone-root .pw-notice-mark {
+    width:38px; height:38px; display:grid; place-items:center; flex:none; color:var(--pw-ink);
+    background:var(--pw-fill); border-radius:12px;
+}
+#pocket-phone-root .pw-notice-mark svg { width:23px; height:23px; }
+#pocket-phone-root .pw-notice-body { flex:1; min-width:0; line-height:1.45; }
+#pocket-phone-root .pw-notice-body b { display:block; font-size:var(--pp-fs-base); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+#pocket-phone-root .pw-notice-body span { color:var(--pp-muted); font-size:var(--pp-fs-sm); }
+#pocket-phone-root .pw-notice time { font-size:12px; color:var(--pp-muted); align-self:flex-start; margin-top:3px; }
+#pocket-phone-root .pw-notice .pw-dismiss { flex:none; width:38px; height:42px; color:var(--pp-muted); }
+#pocket-phone-root .pw-notice .pw-dismiss svg { width:16px; height:16px; }
+@media (prefers-reduced-motion:no-preference) {
+    #pocket-phone-root .pw-notice { animation:pp-inbox-enter .24s cubic-bezier(.15,.83,.3,1); }
+}
+@keyframes pp-inbox-enter { from { opacity:0; transform:translateY(-28px); } to {opacity:1;transform:none;} }
+
+/* Observer mode uses a compact pair of controls over the chat wallpaper. */
+#pocket-phone-root #pw-observer, #pocket-phone-root .pw-watching #pocket-phone-composer { display:none!important; }
+#pocket-phone-root .pw-watching #pw-observer {
+    display:flex!important; flex:none; gap:9px; align-items:center; align-self:center;
+    padding:9px 14px max(12px,env(safe-area-inset-bottom,0px)); width:100%; box-sizing:border-box;
+    max-width:430px; background:transparent; border:0;
+}
+#pocket-phone-root #pw-observer button {
+    display:flex; min-width:0; height:44px; align-items:center; justify-content:center;
+    gap:7px; padding:0 15px; border-radius:var(--pw-radius); font:inherit;
+    font-size:clamp(14px,var(--pp-fs-base),17px); font-weight:600; white-space:nowrap;
+    cursor:pointer; color:var(--pw-ink); background:var(--pw-fill);
+    border:1px solid #0000000a; box-shadow:0 2px 6px #0b132410;
+}
+#pocket-phone-root #pw-observer #pw-switch {
+    flex:none; color:var(--pp-text); background:color-mix(in srgb,var(--pw-paper) 92%,transparent); font-weight:500;
+}
+#pocket-phone-root #pw-observer #pw-watch { flex:1; }
+#pocket-phone-root #pw-observer #pw-watch.is-stopping { color:#b42a3c; background:#fff0ef; }
+#pocket-phone-root :is(.pw-child,.pw-toggle,.pw-notice button,#pw-observer button):active { opacity:.69; }
+
+#pocket-phone-root .pp-social-review { display:block; font-size:.8em; margin-top:.4em; opacity:.8; }
+#pocket-phone-root #pp-modal-body label.pp-pin-choice[hidden] { display:none !important; }
+
+#pocket-phone-root #pp-modal-body .pp-sharing {
+    min-width: 0;
+    margin: 10px 0;
+    padding: 8px 12px;
+    border-radius: 12px;
+    border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+}
+#pocket-phone-root #pp-modal-body .pp-sharing legend {
+    font-size: var(--pp-fs-sm);
+    padding: 0 5px;
+    font-weight: 600;
+}
+
+#pocket-phone-root .pp-player-choice { overflow-wrap:anywhere; cursor:pointer; }
+#pocket-phone-root .pp-player-choice small { margin-left:auto; flex:none; color:var(--window-muted); font-weight:400; }
+#pocket-phone-root .pp-peer-list { grid-template-columns:repeat(2,minmax(0,1fr)); margin-block:12px; }
+#pocket-phone-root .pp-peer-list button { white-space:normal; overflow-wrap:anywhere; }
+#pocket-phone-root .pp-peer-list [aria-pressed=true]::before { content:'✓ '; }
+#pocket-phone-root #pp-modal[data-chat-tool="branch"] #pp-modal-ok:disabled { opacity:.5; cursor:default; }

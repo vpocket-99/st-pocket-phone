@@ -26,7 +26,7 @@ const basicText = {
 
 const optional = new Set(['pp_phone_recall', 'pp_phone_wallet', 'sms_thinking_rules', 'pp_group_thinking',
     'pp_phone_heart', 'pp_group_heart', 'dialogueExamples']);
-const automatic = new Set(['pp_phone_multilang', 'sms_translation', 'sms_voice_elevenlabs', 'sms_voice_minimax', 'pp_phone_stickers']);
+const automatic = new Set(['pp_phone_social', 'pp_phone_multilang', 'sms_translation', 'sms_voice_elevenlabs', 'sms_voice_minimax', 'pp_phone_stickers']);
 const conditional = new Set(['pp_phone_pinned_memory', 'pp_group_translation']);
 
 export function basicPhonePreset(bundle) {

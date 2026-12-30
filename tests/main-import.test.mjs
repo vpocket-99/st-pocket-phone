@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import * as rules from '../conversation.js';
+import * as Branches from '../branches.js';
 
 const src = readFileSync(new URL('../index.js',import.meta.url),'utf8');
 const flush = () => new Promise(resolve => setImmediate(resolve));
@@ -25,7 +26,7 @@ function setup(t, chat=[], settings={}) {
         getTokenCountAsync:t.mock.fn(async()=>20),
     };
     const emit=t.mock.fn(async()=>{});
-    const deps = { ...rules, document:doc,window:doc, user_avatar:'',power_user:{},getContext:()=>ctx,
+    const deps = { Branches, ...rules, document:doc,window:doc, user_avatar:'',power_user:{},getContext:()=>ctx,
         saveSettings(){},saveSettingsDebounced(){},extension_settings:{'st-pocket-phone':settings},
         eventSource:{emit},event_types:{MESSAGE_RECEIVED:'receive',CHARACTER_MESSAGE_RENDERED:'render'},
         showHomeClock(){},console:{warn(){},error(){}},toastr:{info(){},error(){},success(){}},

@@ -1,3 +1,4 @@
+import * as TurnPreview from '../turn-preview.js';
 import * as Calls from '../calls.js';
 import { linkedMessages } from '../linked-prompt.js';
 import * as Groups from '../groups.js';
@@ -65,7 +66,7 @@ function setup(t, mode = 'st') {
     const preset = { prompts:[{identifier:'sms_user_input',role:'user',content:'{{phoneInput}}'}],
         prompt_order:[{character_id:100001,order:[{identifier:'sms_user_input',enabled:true}]}] };
     const world = {};
-    const deps = { Presets, linkedMessages, Groups, TavernHost:{getCharacterCardFields:()=>({})},TavernWorldInfo:world,
+    const deps = { TurnPreview, Presets, linkedMessages, Groups, TavernHost:{getCharacterCardFields:()=>({})},TavernWorldInfo:world,
         Calls, ...rules, ...stickers, Wallet, WalletUI, Generation, user_avatar:'', power_user:{}, getContext:()=>ctx, document:doc, window:doc, extension_settings:{}, saveSettingsDebounced(){},
         requestAnimationFrame:fn=>fn(),
         event_types:{CHAT_COMPLETION_PROMPT_READY:'prompt',GENERATE_AFTER_DATA:'after'},
@@ -96,7 +97,7 @@ function setup(t, mode = 'st') {
         readFileAsDataUrl = async image => 'data:image/jpeg;base64,' + await image.text();
         return {requestModelReply, generateViaMemoryModel, rerollBubbleAt, deleteBubbleAt, renderMessages, useThread, settings:getSettings(),
           smsPromptParts, toggleMessageThinking,
-          queuePhoto, editBubbleAt, sendUserSticker, recallBubbleAt, quoteMessage, getThreadPreview, formatPhoneThreadPlainTranscript, turnInput:()=>phoneTurnData.phoneInput,
+          savePhonePhoto, queuePhoto, editBubbleAt, sendUserSticker, recallBubbleAt, quoteMessage, getThreadPreview, formatPhoneThreadPlainTranscript, turnInput:()=>phoneTurnData.phoneInput,
           thread:()=>activeThread, typing:()=>phoneTyping, busy:()=>!!activeReply};
     `);
     const api=load(...Object.values(deps));
@@ -1060,6 +1061,60 @@ test('reroll recalculates the selected index after deleting earlier errors',asyn
 
 const photoPath = n => '/user/images/pocket-phone/pp_' + String(n).padStart(32, '0') + '.jpg';
 const jpg = data => new Response(data, {headers:{'Content-Type':'image/jpeg'}});
+
+function startPhotoUpload(ui) {
+    ui.ctx.getRequestHeaders = () => ({});
+    const upload = ui.savePhonePhoto('data:image/jpeg;base64,YWFh', new AbortController().signal);
+    const request = ui.requests.at(-1);
+    assert.equal(request.url, '/api/images/upload');
+    const { filename } = JSON.parse(request.body);
+    return { upload, request, expected: '/user/images/pocket-phone/' + filename + '.jpg' };
+}
+
+for (const prefix of ['/', '']) {
+    test(`photo upload returning ${prefix}user/images/ uses the canonical path for display and model input`, async t => {
+        const ui = setup(t);
+        ui.settings.autoReplyEnabled = false;
+        const { upload, request, expected } = startPhotoUpload(ui);
+        request.resolve(Response.json({ path: prefix + expected.slice(1) }));
+        ui.queuePhoto(await upload);
+        assert.equal(ui.thread()[0].photoPath, expected);
+        assert.ok(ui.html().includes('src="' + expected + '"'));
+        const done = ui.requestModelReply();
+        await flush();
+        assert.equal(ui.requests[1].url, expected);
+        ui.requests[1].resolve(jpg('YWFh'));
+        await flush();
+        const completion = ui.requests[2];
+        const content = JSON.parse(completion.body).messages.at(-1).content;
+        assert.equal(content.find(p => p.type === 'image_url').image_url.url, 'data:image/jpeg;base64,YWFh');
+        completion.resolve(new Response(sse('<msg>收到</msg>')));
+        await done;
+        assert.deepEqual(ui.errors, []);
+    });
+}
+
+test('photo upload rejects malformed paths and files other than the one just uploaded', async t => {
+    const ui = setup(t);
+    for (const invalid of [
+        path => 'https://example.org' + path,
+        path => '/' + path,
+        path => path.replace('pocket-phone/', 'other/'),
+        path => path.slice(1).replace('pocket-phone/', 'other/../pocket-phone/'),
+        path => path.replace('.jpg', '.png'),
+        path => path + '?preview',
+        path => path.replace(/pp_(.)/, (_, first) => first === '0' ? 'pp_1' : 'pp_0'),
+        path => [path.slice(1)],
+        () => null,
+        () => undefined,
+    ]) {
+        const { upload, request, expected } = startPhotoUpload(ui);
+        const path = invalid(expected);
+        request.resolve(Response.json({ path }));
+        await assert.rejects(upload, /Invalid photo upload path/, String(path));
+    }
+});
+
 test('description cards keep the draft with its quote and can be edited or recalled', async t=>{
     const ui=setup(t);
     ui.settings.autoReplyEnabled=false;

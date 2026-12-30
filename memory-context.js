@@ -1,8 +1,21 @@
+// Labels live outside the payload. A history row can contain the very same
+// text as a rule, so trace object identity through trimming and time labels.
+const labels = new WeakMap();
+export function labelMessage(message, identifier, name) {
+    labels.set(message, {identifier, name});
+    return message;
+}
+export const messageLabel = message => labels.get(message);
+
+export function openingInput(text) {
+    return text.replace(/【{{user}}\s*本轮发出的短信】\s*<UserInput>\s*{{\s*phoneInput\s*}}\s*<\/UserInput>/g, '{{phoneInput}}');
+}
+
 // Work on request objects only. Never look for delimiters in expanded SMS text.
 export function promptSections(data) {
     const rules = [], opening = [], closing = [], inputs = [];
     let inserted = false;
-    function add(p, text, expand, marker = false, depth) {
+    function add(p, text, expand, marker = false, depth, onRow) {
         const source = marker ? '' : text;
         const tail = /{{\s*phoneHistory\s*}}/;
         const target = /{{\s*phoneInput\s*}}/.test(source) ? inputs
@@ -10,10 +23,11 @@ export function promptSections(data) {
             : p.identifier === 'sms_summary' || /{{\s*phoneMemory\s*}}/.test(source) ? opening : rules;
         const push = content => {
             if (!content?.trim()) return;
-            const m = { role: p.role || 'system', content };
+            const m = labelMessage({ role: p.role || 'system', content }, p.identifier, p.name);
             if (depth && target === rules && p.injection_position === 1) {
                 depth.push({ m, depth:p.injection_depth, priority:p.injection_order });
             } else target.push(m);
+            onRow?.(m);
         };
         if (tail.test(source) && data.smsTail?.length) {
             const [prefix,...suffix] = text.split(tail);
@@ -47,7 +61,7 @@ export async function fitHistory(result, { ctx, settings, signal, onTrim, histor
         const kept = [];
         for (const m of result) {
             if (!(indices.get(m) < n)) kept.push(m);
-            else if (summaries.has(m)) kept.push({role:'system', content:summaries.get(m)});
+            else if (summaries.has(m)) kept.push(labelMessage({role:'system', content:summaries.get(m)}, 'mainHistory', '主聊摘要'));
         }
         return kept;
     };

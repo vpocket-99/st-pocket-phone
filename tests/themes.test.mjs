@@ -4,10 +4,22 @@ import { bubbleTextColor, floatingBubble, phoneNavigation, themeValues } from '.
 
 test('the gallery stays newest first across renders and keeps the pencil fallback', () => {
     const gallery = () => Array.from(phoneNavigation().matchAll(/data-style="([^"]+)"/g), match => match[1]);
-    const order = ['ios', 'line', 'mono', 'garden', 'cherry-tea', 'bunny-post', 'mint', 'ink'];
+    const order = ['kakao', 'ios-retro', 'win7', 'ios', 'line', 'mono', 'garden', 'cherry-tea', 'bunny-post', 'mint', 'ink'];
     assert.deepEqual(gallery(), order);
     assert.equal(themeValues({}).theme.id, 'ink');
     assert.deepEqual(gallery(), order);
+});
+
+test('all theme cards share one hidden export menu outside the scrolling list', () => {
+    const page = phoneNavigation();
+    const [style, menu] = page.split('id="pp-pane-style"')[1].split('<div class="pp-library-actions"');
+    assert.match(style, /data-library="import"/);
+    assert.doesNotMatch(style, /data-library="(?:export|rename|delete)"/);
+    assert.match(menu, /id="pp-theme-actions"[^>]*hidden>/);
+    assert.equal(page.match(/data-library="export"/g)?.length, 1);
+    for (const action of ['rename','delete']) {
+        assert.match(menu,new RegExp('data-library="'+action+'"[^>]*hidden>'));
+    }
 });
 
 test('text size follows the active theme, with 100% for existing profiles', () => {
@@ -115,10 +127,18 @@ test('iOS colours are isolated, validated and restored independently of day or n
     assert.equal(phoneNavigation().match(/id="pp-ios-color"/g)?.length, 1);
 });
 
-test('iOS uses the shared flower palette below the gallery and the same colour picker as ink', () => {
+test('iOS uses the shared flowers in the colour panel and the same colour picker as ink', () => {
     const page = phoneNavigation().split('class="pp-theme-inner"')[1];
     const palette = page.slice(page.indexOf('class="pp-color-options"'), page.indexOf('class="pp-size-heading"'));
-    assert.ok(page.indexOf('class="pp-styles"') < page.indexOf('class="pp-color-options"'));
+    assert.deepEqual([...page.matchAll(/data-appearance-tab="([^"]+)"/g)].map(m=>m[1]),['style','color','font']);
+    const [styles, colors, fonts] = page.split('class="pp-theme-pane"').slice(1);
+    assert.match(styles,/pp-styles/);
+    assert.doesNotMatch(styles,/pp-font-size|pp-color-options|data-style="pink-retro"/);
+    assert.match(colors,/pp-color-options/);
+    assert.match(colors,/pp-garden-options/);
+    assert.match(colors,/pp-paper-options/);
+    assert.match(colors,/pp-color-detail/);
+    assert.match(fonts,/pp-font-size[^]*?pp-fonts/);
     assert.equal(palette.match(/data-swatch><svg/g)?.length, 6);
     assert.equal(palette.match(/<label class="pp-custom-color/g)?.length, 2);
     for (const [palette, hex] of [['blue','#b6ddff'],['pink','#ffc4da'],['violet','#d9c8ff'],['mint','#afe9d7'],['peach','#ffd2ad']]) {
@@ -141,4 +161,91 @@ test('sticker import is a home app on all four layouts and More stays accessible
     assert.match(header, /class="pp-home-more" data-tab="more"/);
     assert.match(html, /class="pp-line-dock"[^]*?data-tab="more"/);
     assert.match(html, /class="pp-ios-tools"[^]*?data-tab="more"/);
+});
+
+test('four portable files share three gallery entries while their settings remain independent of iOS', () => {
+    const settings = {phoneTheme:'ios',phoneAppearance:{ios:{dark:true},kakao:{font:'fusionpixel',palette:'grass'}}};
+    const before = structuredClone(settings);
+    assert.deepEqual(['kakao','ios-retro','pink-retro','win7'].map(phoneTheme => {
+        const {theme,dark} = themeValues({...settings,phoneTheme});
+        assert.equal(dark,false);
+        return [theme.name,theme.layout];
+    }), [['KakaoTalk','kakao'],['iOS 复古','ios'],['iOS 复古','ios'],['经典 XP','ios']]);
+    const kakao = themeValues({...settings,phoneTheme:'kakao'});
+    assert.equal(kakao.face,'fusionpixel');
+    assert.equal(kakao.palette,'grass');
+    assert.equal(themeValues(settings).dark,true);
+    assert.deepEqual(settings,before);
+    assert.match(phoneNavigation(),/data-face="fusionpixel"/);
+});
+
+test('gallery uses the matching skin for original packs and round trips, and portable swatches for replacements', async () => {
+    const { importedTheme, themeThumbnail, readTheme } = await import('../appearance-library.js');
+    const { default: packs } = await import('../theme-packs.js');
+    for (const raw of packs) {
+        const pack = importedTheme(raw.id);
+        assert.equal(themeThumbnail(raw).kind,raw.id);
+        assert.equal(themeThumbnail(readTheme(JSON.parse(JSON.stringify(pack)))).kind,raw.id);
+        const other = {...pack, css:'.pocket-phone-screen { color: red }', preview:['#123456','#abcdef','#333333','#ffffff']};
+        assert.deepEqual(themeThumbnail(other),{kind:pack.messages,colors:other.preview});
+    }
+    assert.deepEqual(themeThumbnail(importedTheme('pink-retro')).colors.slice(0,3),['#fffcfa','#dce7f9','#f8dce9']);
+    assert.deepEqual(themeThumbnail(importedTheme('win7')).colors.slice(1,3),['#b6191c','#073fa8']);
+});
+
+test('theme export keeps portable appearance only, without private settings or unrelated fields', async () => {
+    const { readTheme, importedTheme } = await import('../appearance-library.js');
+    for (const id of ['ios-retro','pink-retro','win7','kakao']) {
+        const pack = importedTheme(id);
+        const copy = readTheme({...pack, threads:[1], apiKey:'omit', characterOverrides:{}, options:{font:'fusionpixel',phonePresets:{},fontScale:900}, bubbles:{user:'#7ddec0',char:'invalid'}});
+        assert.deepEqual(copy.options,{font:'fusionpixel',fontScale:140});
+        assert.deepEqual(copy.bubbles,{user:'#7ddec0'});
+        assert.deepEqual(readTheme(JSON.parse(JSON.stringify(copy))),copy);
+        assert.equal(copy.css,pack.css);
+        for (const key of ['threads','apiKey','characterOverrides']) assert.equal(Object.hasOwn(copy,key),false);
+    }
+});
+
+test('theme imports reject unsafe names, unsupported formats and external styles', async () => {
+    const { readTheme, importedTheme } = await import('../appearance-library.js');
+    const pack = importedTheme('kakao');
+    for (const changes of [{schemaVersion:2},{id:'constructor'},{id:'__proto__'},{name:'<b>test</b>'},
+        {css:'@import "example.css";'},{css:'div { background: url(https://example.invalid/a) }'},
+        {css:'div { background: image-set("example.png" 1x) }'}, {css:'body { position:fixed }'}]) {
+        assert.throws(()=>readTheme({...pack,...changes}));
+    }
+});
+
+test('legacy pink is a Retro palette and keeps font, size, selected shortcut and bubble colours', async () => {
+    const {mergeRetroPreferences, themeAsset} = await import('../appearance-library.js');
+    const pink = {font:'fusionpixel',fontScale:125};
+    const settings = {phoneTheme:'pink-retro',phoneAppearance:{'pink-retro':pink,ios:{palette:'mint'}},
+        bubbleColors:{version:3,themes:{'pink-retro':{version:2,user:'#122544'}}}};
+    assert.equal(themeValues(settings).palette,'pink');
+    mergeRetroPreferences(settings);
+    assert.equal(settings.phoneTheme,'ios-retro');
+    assert.equal(themeValues(settings).palette,'pink');
+    assert.equal(themeAsset(settings.phoneTheme,settings),'pink-retro');
+    assert.equal(settings.bubbleColors.themes['ios-retro'].user,'#122544');
+    assert.equal(themeValues(settings).fontScale,125);
+    assert.match(floatingBubble(settings).html,/pp-library-orb/);
+    settings.phoneAppearance['ios-retro'].palette='green';
+    mergeRetroPreferences(settings);
+    assert.equal(themeValues(settings).face,'fusionpixel');
+    assert.equal(themeValues(settings).fontScale,125);
+    assert.equal(themeAsset(settings.phoneTheme,settings),'ios-retro');
+    assert.doesNotMatch(floatingBubble(settings).html,/pp-library-orb/);
+    assert.deepEqual(settings.phoneAppearance.ios,{palette:'mint'});
+    assert.deepEqual(pink,{font:'fusionpixel',fontScale:125});
+});
+
+test('each XP colour and each KakaoTalk palette is selectable without switching themes', async () => {
+    for (const [id, palettes] of Object.entries({win7:['classic','olive','silver'],kakao:['kakao','grass','pink','blue','violet']})) {
+        for (const palette of palettes) {
+            const values=themeValues({phoneTheme:id,phoneAppearance:{[id]:{palette,font:'maiyuan'}}});
+            assert.equal(values.theme.id,id);
+            assert.equal(values.palette,palette);
+            assert.equal(values.face,'maiyuan');
+        }
+    }
 });

@@ -381,6 +381,24 @@ const BUBBLE = /(?:^|\n)[ \t]*(?:(?:語音訊息|语音消息|语音讯息|照�
 
 const GROUP_BUBBLE = /(?:^|\n)[ \t]*(?:([^<>\n：:]{1,48})[：:][ \t]*)?<(msg|voice|ima|表情|sticker|转账|红包|撤回|recall|电话)(?=[\s>])[^>]*>([\s\S]*?)<\/\2\s*>/i;
 
+// Repair only at an explicit, signed line boundary, after hidden sections
+// have been removed. Never let a malformed bubble absorb the next sender.
+function repairGroupLines(text) {
+    let open = '';
+    return text.replace(/(^|\n)[ \t]*(?:\*\*)?([^<>\n：:*]{1,48}?)(?:\*\*)?[ \t]*[：:](?:\*\*)?[ \t]*(?:\r?\n[ \t]*)?(?=<(?:msg|voice|ima|表情|sticker|转账|红包|撤回|recall)\b|<(?:表情|转账|红包|撤回)>)|<\/?(?:msg|voice|ima)\b[^>]*>/gi,
+        (all, line, name) => {
+            if (name) {
+                const close = open ? '</' + open + '>' : '';
+                open = '';
+                return close + line + name.trim() + '：';
+            }
+            const tag = all.match(/^<(\/?)(\w+)/);
+            if (!tag[1]) open = tag[2];
+            else if (tag[2].toLowerCase() === open.toLowerCase()) open = '';
+            return all;
+        });
+}
+
 function decodeBubble(tag, content) {
     const text = content.trim();
     if (!text) return null;
@@ -421,13 +439,29 @@ export function stripPhotoMemories(value, onPhoto) {
     }).replace(/<\/?photo_memory\b[^>]*(?:>|$)/gi, '');
 }
 
-export function createTagStreamParser(onBubble, onPhoto, resolveSpeaker) {
+export function createTagStreamParser(onBubble, onPhoto, resolveSpeaker, onTranslation, {taggedOnly=false} = {}) {
+    // A provider can send an adjacent <i18n> in a later chunk. Retain the
+    // exact eligible bubble, never "the last visible message" (which could
+    // belong to someone else after a rejected signature).
+    let adjacent;
+    function consumeTranslation() {
+        if (!adjacent) return;
+        const tail = /^\s*<i18n>([^<>]+)<\/i18n>/i.exec(buf);
+        if (!tail) return;
+        adjacent.text += tail[0].trim();
+        buf = buf.slice(tail[0].length);
+        onTranslation?.(adjacent);
+        adjacent = undefined;
+    }
+
     let speaker = '', sameLine = false;
     let matched = false, dialing = false, silent = false;
     let buf = '';
     let emitted = 0;
     let thinking = '';
     let heart = '';
+    let social = '';
+    let trailer = '';
 
     async function emit(bubble) {
         if (!bubble || dialing) return;
@@ -440,6 +474,10 @@ export function createTagStreamParser(onBubble, onPhoto, resolveSpeaker) {
             bubble.speaker = speaker;
         }
         emitted += 1;
+        if (resolveSpeaker) {
+            adjacent = !bubble.payment && !bubble.recall && ['char','voice','photo'].includes(bubble.role)
+                && !/<i18n>/i.test(bubble.text) ? bubble : undefined;
+        }
         await onBubble(bubble);
     }
 
@@ -461,6 +499,17 @@ export function createTagStreamParser(onBubble, onPhoto, resolveSpeaker) {
     }
 
     async function drain(final) {
+        // The supplement contains real SMS, thoughts and hearts. Quarantine it
+        // before any of the public parsers see it, including on partial chunks.
+        // Markers quoted inside a reading are examples, not deliveries.
+        for (const hit of buf.matchAll(/<social(?=[\s>])|<(?:私聊|互聊)(?=[\s>])/gi)) {
+            const prefix = buf.slice(0,hit.index);
+            if (unclosedThinkDepth(prefix) || /<心[理里]话\s*>(?:(?!<\/心[理里]话\s*>)[\s\S])*$/u.test(prefix)
+                || /<photo_memory\b(?:(?!<\/photo_memory>)[\s\S])*$/i.test(prefix)) continue;
+            trailer = buf.slice(hit.index);
+            buf = prefix;
+            break;
+        }
         // Never expose nested tags inside an unfinished summary across SSE chunks.
         if (!final && buf.toLowerCase().lastIndexOf('<photo_memory') > buf.toLowerCase().lastIndexOf('</photo_memory')) return;
         buf = stripPhotoMemories(buf, onPhoto);
@@ -489,6 +538,10 @@ export function createTagStreamParser(onBubble, onPhoto, resolveSpeaker) {
             if (resolveSpeaker) buf = buf.replace(/(^|\n)([^<>\n：:]{1,48}[：:]\s*)<(撤回|recall)\s*>([^<]*)(?:<\/[^>\n]*)?$/i, '$1$2<$3>$4</$3>');
             buf = buf.replace(/(^|\n)[ \t]*<(撤回|recall)\s*>([^<]*)(?:<\/[^>\n]*)?$/i, '$1<$2>$3</$2>');
         }
+        if (resolveSpeaker) {
+            buf = repairGroupLines(buf);
+            consumeTranslation();
+        }
         let match;
         while ((match = buf.match(resolveSpeaker ? GROUP_BUBBLE : BUBBLE))) {
             const prefix = buf.slice(0, match.index);
@@ -496,28 +549,55 @@ export function createTagStreamParser(onBubble, onPhoto, resolveSpeaker) {
             if (!final && (unclosedThinkDepth(prefix) > 0 ||
                 /(?:^|\n)[ \t]*<(?:msg|撤回|recall)(?=[\s>])[^>]*>/i.test(prefix) ||
                 /<\|(?:begin_of_thought|thinking)\|>|◁think▷|\[(?:THINK|分析|思考|推理|思维链)\]|【(?:思考|思维链|推理|内心独白)】|```(?:thinking|analysis|think)/i.test(prefix))) break;
-            matched = true;
             const offset = resolveSpeaker ? 1 : 0;
-            if (resolveSpeaker && (match[1] || !sameLine || match.index || match[0].startsWith('\n'))) {
-                speaker = resolveSpeaker(match[1]?.trim() || '');
+            const tag = match[1 + offset].toLowerCase();
+            let body = match[2 + offset];
+            const end = match.index + match[0].length;
+            adjacent = undefined;
+            matched = true;
+            if (resolveSpeaker) {
+                let signature = match[1]?.trim();
+                if (!signature) {
+                    const inner = /^([^<>:\n：]{1,48})[：:]\s*(.+)$/s.exec(body);
+                    if (inner && resolveSpeaker.known?.(inner[1].trim())) {
+                        signature = inner[1].trim();
+                        body = inner[2];
+                    }
+                }
+                const attached = sameLine && !match.index && !match[0].startsWith('\n') && ['表情','sticker','撤回','recall'].includes(tag);
+                if (signature || !attached) speaker = resolveSpeaker(signature || '');
             }
             sameLine = true;
-            buf = buf.slice(match.index + match[0].length);
-            await emitMessage(match[1 + offset].toLowerCase(), match[2 + offset]);
+            buf = buf.slice(end);
+            await emitMessage(tag, body);
+            consumeTranslation();
         }
     }
 
     return {
         async push(chunk) {
             if (!chunk) return;
+            if (trailer) {
+                trailer += String(chunk);
+                return;
+            }
             buf += String(chunk);
             // Keep spaces at chunk boundaries inside a message until its closing tag.
-            if (chunk.includes('>') && /<\/(?:msg|voice|ima|表情|sticker|转账|红包|撤回|recall)\s*>/i.test(buf)) await drain(false);
+            if (chunk.includes('>') && (/<\/(?:msg|voice|ima|表情|sticker|转账|红包|撤回|recall)\s*>/i.test(buf)
+                || (adjacent && /<\/i18n>/i.test(buf)))) await drain(false);
         },
         async end() {
             const trailingDial = !resolveSpeaker && /(?:^|\n)[ \t]*\{(?:拨号|拨通电话)\}\s*$/.exec(buf);
             const standalone = trailingDial && (!matched || trailingDial[0].startsWith('\n'));
             await drain(true);
+            if (matched && emitted && trailer.length <= 32768) {
+                const part = /^<social\s*>([\s\S]*?)<\/social\s*>\s*$/i.exec(trailer)?.[1].trim();
+                // Old presets may still send the text-only JSON format.
+                if (part != null && !/<\/?social\b/i.test(part) &&
+                    (/^<(?:私聊|互聊)\s/.test(part) || !/[<>]/.test(part.replace(/<i18n>[^<>]*<\/i18n>/gi,'')))) {
+                    social = part || '无';
+                }
+            }
             // Only a complete, standalone trailing instruction can start a call.
             // Wait for the final chunk so quotes and unfinished bubbles stay inert.
             if (!resolveSpeaker && !emitted && /^<沉默\s*\/>$/.test(buf.trim())) {
@@ -528,7 +608,7 @@ export function createTagStreamParser(onBubble, onPhoto, resolveSpeaker) {
             const dial = standalone && /(?:^|\n)[ \t]*\{(?:拨号|拨通电话)\}\s*$/.exec(buf);
             const canDial = dial && !/[<>]|```/.test(buf.slice(0,dial.index));
             if (canDial) buf = buf.slice(0,dial.index);
-            if (!emitted && !dialing && !(matched && resolveSpeaker)) {
+            if (!taggedOnly && !emitted && !dialing && !(matched && resolveSpeaker)) {
                 const plain = buf.replace(/<电话>[^<]*(?:<\/电话>)?/g, '').replace(/<\/?(?:msg|voice|ima|表情|sticker|转账|红包|撤回|recall)(?=[\s>])[^>]*>/gi, '');
                 for (const line of plain.split(/\n+/).map(s => s.trim()).filter(s => s && !s.startsWith('```'))) {
                     if (/^\{(?:拨号|拨通电话|接听|拒接|未接|挂断)\}$/.test(line)) continue;
@@ -549,6 +629,7 @@ export function createTagStreamParser(onBubble, onPhoto, resolveSpeaker) {
         get emitted() { return emitted; },
         get dialing() { return dialing; },
         get silent() { return silent; },
+        get social() { return social; },
         getThinking() { return thinking; },
         getHeart() { return heart; },
     };

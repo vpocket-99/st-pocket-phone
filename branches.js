@@ -1,4 +1,6 @@
-import { promptSections } from './memory-context.js';
+import * as Archive from './memory-parts.js';
+export { Archive };
+import { promptSections, labelMessage, openingInput } from './memory-context.js';
 export { fitHistory } from './memory-context.js';
 import { copyFields, recover } from './calls.js';
 import { scanWorldInfo } from './world-scan.js';
@@ -53,8 +55,7 @@ const firstMessage = '现在由 {{char}} 主动发出本窗口的第一条私信
 export function memoryText(record, historyEnd = record.messages.length) {
     // Replaying an earlier turn must not reveal summaries from its future.
     const later = new Set(record.messages.slice(historyEnd).map(m => m.archivedIn).filter(Boolean));
-    return (record.segments || []).filter(s => !later.has(s.id) && s.enabled !== false)
-        .map(s => s.text).join('\n\n');
+    return Archive.branchText((record.segments || []).filter(s => !later.has(s.id) && s.enabled !== false && !s.review),record.memoryVolumes);
 }
 
 // Never run Tavern's chat builder or macro engine on an isolated conversation.
@@ -65,6 +66,7 @@ export async function branchLore({ card, user, data, settings, loadWorldInfo, ge
     const filename = card.avatar?.replace(/\.[^/.]+$/, '');
     const extra = settings.world_info?.charLore?.find(item => item.name === filename)?.extraBooks;
     const names = new Set([card.data?.extensions?.world, ...(extra || [])].filter(Boolean));
+    if (data.audit && !names.size) data.audit.loreStatus = '未绑定世界书';
     if (!names.size) return;
     const entries = [];
     for (const world of names) {
@@ -72,6 +74,7 @@ export async function branchLore({ card, user, data, settings, loadWorldInfo, ge
         if (!book?.entries) throw new Error('无法读取绑定的世界书「' + world + '」');
         for (const { uid, ...fields } of Object.values(book.entries)) entries.push({ uid, ...fields, world });
     }
+    if (data.audit && !entries.length) data.audit.loreStatus = '无可扫描条目';
     const history = data.scanHistory;
     const chat = history.map(({name, text}) => settings.world_info_include_names ? name + ': ' + text : text).reverse();
     // The history limit controls visible text. Timers still count the actual
@@ -105,6 +108,7 @@ export async function branchLore({ card, user, data, settings, loadWorldInfo, ge
 }
 
 export function branchMessages({ prompts, order, card, user, data, scene, legacyPin = '' }) {
+    if (data.audit) data.audit.hasPersonality = !!card.personality?.trim();
     const vars = {
         char: card.name, user: user.name, persona: user.description,
         description: card.description, personality: card.personality, mesExamples: card.mes_example,
@@ -137,8 +141,8 @@ export function branchMessages({ prompts, order, card, user, data, scene, legacy
         if (!p || ['chatHistory', 'scenario'].includes(p.identifier)) continue;
         let content = String(p.content || '');
         // Omit just the empty SMS envelope. Retain personal additions, role and order.
-        if (data.branchOpening && !p.marker) {
-            content = content.replace(/【{{user}}\s*本轮发出的短信】\s*<UserInput>\s*{{\s*phoneInput\s*}}\s*<\/UserInput>/g, '{{phoneInput}}');
+        if ((data.observe || data.branchOpening) && !p.marker) {
+            content = openingInput(content);
         }
         const marker = Object.hasOwn(markers, p.identifier);
         if (p.marker && !marker) continue;
@@ -164,16 +168,16 @@ export function branchMessages({ prompts, order, card, user, data, scene, legacy
         !smsTail.length && !used.has('phoneHistory') && vars.phoneHistory,
     ].filter(Boolean).join('\n\n');
     const {rules, opening, closing, inputs} = sections.finish();
-    const result = [{role:'system', content:context}, ...rules, ...opening, ...closing];
+    const result = [labelMessage({role:'system', content:context},'branchScene','支线背景'), ...rules, ...opening, ...closing];
     const end = result.length;
     for (const e of [...(lore?.WIDepthEntries || [])].sort((a,b) => a.depth-b.depth)) {
         const back = Math.max(0, (e.depth ?? 4) - Number(!!data.phoneInput));
         const anchor = back && smsTail.length ? result.indexOf(smsTail[Math.max(0,smsTail.length-back)]) : end;
-        result.splice(anchor, 0, {role:['system','user','assistant'][e.role] || 'system',content:e.entries.join('\n')});
+        result.splice(anchor, 0, labelMessage({role:['system','user','assistant'][e.role] || 'system',content:e.entries.join('\n')},'worldDepth','世界书 · 指定深度'));
     }
     result.push(...inputs);
     if (data.branchOpening) {
-        result.push({ role: 'user', content: expandNames([data.group ? '由群内成员主动开场，按群聊格式署名，不编造用户此前的言行。' : firstMessage, ...openingLines].join('\n\n')) });
+        result.push(labelMessage({ role: 'user', content: expandNames([data.group ? '由群内成员主动开场，按群聊格式署名，不编造用户此前的言行。' : firstMessage, ...openingLines].join('\n\n')) }, 'groupOpening', '主动开场'));
     }
     return result;
 }
@@ -181,10 +185,74 @@ export function branchMessages({ prompts, order, card, user, data, scene, legacy
 const string = value => typeof value === 'string' ? value : '';
 const time = value => Number.isSafeInteger(value) && value > 0 && value <= 8640000000000000 ? value : 0;
 
+// A stage can only travel with ALL its local sources. Never serialize host
+// batch IDs, old version strings, or other window metadata into a transcript.
+function portableVolumes(volumes, segments) {
+    const byId = new Map(segments.map(s => [s.id,s]));
+    const out = [];
+    for (const v of volumes || []) {
+        if (!Array.isArray(v?.ids) || !v.ids.length || new Set(v.ids).size !== v.ids.length
+            || !v.ids.every(id => byId.has(id)) || !string(v.text).trim()) continue;
+        const version = Archive.version(JSON.stringify(v.ids.map(id => byId.get(id).text)));
+        const review = v.review === true || version !== v.version;
+        out.push({ id:'volume-' + (out.length+1), ids:[...v.ids], text:v.text, ts:time(v.ts),
+            enabled:v.enabled !== false && !review, review, version });
+    }
+    return out;
+}
+
+// Localize the original messages, independent archive entries and their
+// links together. Keep this projection separate from the live store.
+function archiveForExport(record, mainMemory) {
+    const linked = record.kind === 'linked' && record.mainChatId && mainMemory && record.segments?.length;
+    const segments = linked ? [] : [...(record.segments || [])];
+    const byId = new Map(segments.map(s => [s.id,s.id]));
+    if (mainMemory) {
+        segments.push({ id:'main-summary', text:mainMemory, ts:0 });
+    }
+    const ids = new Set(segments.map(s => s.id));
+    const groups = new Map();
+    for (const m of record.messages) {
+        if (!m.ppPart || m.role === 'meta') continue;
+        if (!groups.has(m.ppPart)) groups.set(m.ppPart,[]);
+        groups.get(m.ppPart).push(m);
+    }
+    let n = 0;
+    const parts = new Map();
+    for (const p of record.memoryParts || []) {
+        const rows = groups.get(p.id);
+        if (!rows || p.sent) continue;
+        if (byId.has(p.id)) throw new Error('duplicate memory');
+        let id;
+        do { id = 'part-' + (++n); } while (ids.has(id));
+        ids.add(id);
+        byId.set(p.id,id);
+        parts.set(p.id,id);
+        const invalid = (p.count != null && p.count !== rows.length) || rows.some(m => m.socialReview);
+        const review = !!p.review || (p.enabled !== false && invalid);
+        segments.push({ ...p, id, enabled:p.enabled !== false && !review, review });
+    }
+    const messages = record.messages.map(m => {
+        const archivedIn = parts.get(m.ppPart) || (linked && m.archivedIn ? 'main-summary' : m.archivedIn);
+        return archivedIn === m.archivedIn ? m : {...m,archivedIn};
+    });
+    const memoryVolumes = [];
+    for (const v of record.memoryVolumes || []) {
+        if (!Array.isArray(v.ids) || !v.ids.every(id => byId.has(id))) continue;
+        memoryVolumes.push({...v,ids:v.ids.map(id=>byId.get(id))});
+    }
+    return {...record,segments,messages,memoryVolumes};
+}
+
 // Individual exports are portable transcripts. Do not copy settings, chat
 // bindings, local photo paths, payment capabilities or arbitrary extra fields.
 function portableRecord(record) {
     if (!Array.isArray(record?.messages) || !string(record.title).trim()) throw new Error('invalid conversation');
+    const group = record.group && Groups.portable(record.group);
+    const direct = record.direct === true, spectator = record.spectator === true;
+    if (direct && (!group || spectator || group.members.length !== 1)) throw new Error('invalid direct chat');
+    if (spectator && (!group || group.members.length < 2)) throw new Error('invalid observer chat');
+    if (direct || spectator) group.locked = true;
     const segments = (record.segments ?? []).map(s => {
         if (!string(s.id) || !string(s.text).trim()) throw new Error('invalid memory');
         return { id: s.id, text: s.text, ts: time(s.ts), from: time(s.from), to: time(s.to), enabled: s.enabled !== false, review: s.review === true };
@@ -194,7 +262,8 @@ function portableRecord(record) {
     const messages = record.messages.filter(m => m.role !== 'meta').map(m => {
         if (!['char', 'user', 'sticker', 'voice', 'photo'].includes(m.role) || typeof m.text !== 'string') throw new Error('invalid message');
         const row = { role: m.role, ts: time(m.ts), text: m.text };
-        if (!record.group && m.callId) copyFields(m, row);
+        if (string(m.openingContext).trim()) row.openingContext=m.openingContext;
+        if ((!record.group || record.direct) && m.callId) copyFields(m, row);
         if (record.group) {
             if (m.role !== 'user') row.speaker = Groups.cleanName(m.speaker) || '未知成员';
             if (m.role === 'user' && Groups.cleanName(m.recipient)) row.recipient = m.recipient;
@@ -208,29 +277,31 @@ function portableRecord(record) {
         if (['hidden', 'seen', 'local', 'char'].includes(m.recall)) row.recall = m.recall;
         if (m.role === 'user' && m.typedVoice === true) row.typedVoice = true;
         if (m.role === 'user' && m.pending === true) row.pending = true;
+        if (m.socialReview === true) row.socialReview = true;
         if (ids.has(m.archivedIn)) row.archivedIn = m.archivedIn;
         return row;
     });
     recover(messages);
+    const review = new Set(messages.filter(m => m.socialReview).map(m => m.archivedIn));
+    for (const s of segments) if (s.enabled && review.has(s.id)) {
+        s.enabled = false;
+        s.review = true;
+    }
+    const memoryVolumes = portableVolumes(record.memoryVolumes,segments);
     return {
-        ...(record.group ? { group: Groups.portable(record.group) } : {}),
+        ...(memoryVolumes.length ? {memoryVolumes} : {}),
+        ...(record.autoCompress === false ? {autoCompress:false} : {}),
+        ...(string(record.openingScene).trim() && !messages.some(m=>m.openingContext)
+            ? {openingScene: record.openingScene} : {}),
+        ...(group ? {group} : {}), ...(direct ? {direct:true} : spectator ? {spectator:true} : {}),
         title: record.title.trim(), scene: [string(record.scene), string(record.group?.supplement)].filter(Boolean).join('\n'), pinnedMemory: string(record.pinnedMemory),
         updatedAt: time(record.updatedAt), messages, segments,
     };
 }
 
 export function exportThread(record, name, mainMemory = '') {
-    const thread = portableRecord(record);
-    // Once connected, the editable main summary supersedes the original segments.
-    if (record.kind === 'linked' && record.mainChatId && thread.segments.length) {
-        thread.segments = [];
-        for (const m of thread.messages) {
-            if (!m.archivedIn) continue;
-            if (mainMemory) m.archivedIn = 'main-summary';
-            else delete m.archivedIn;
-        }
-    }
-    if (mainMemory) thread.segments.push({ id: 'main-summary', text: mainMemory, ts: 0 });
+    if (!Array.isArray(record?.messages)) throw new Error('invalid conversation');
+    const thread = portableRecord(archiveForExport(record,mainMemory));
     return { type: 'st-pocket-phone-thread', version: 1, character: name, thread };
 }
 

@@ -258,6 +258,7 @@ export function renderPresetEditor({ host, store, bundle, create, openModal, esc
         }
         const i = Number(b.closest('[data-index]').dataset.index);
         const row = rows[i], id = row.identifier, e = prompts.get(id);
+        if (id === 'pp_phone_social' && (b.hasAttribute('data-edit') || b.hasAttribute('data-inspect'))) return automatic(id);
         if (b.hasAttribute('data-inspect')) {
             openModal({title:e.name || id,chatTool:'preset-edit',okLabel:'关闭',
                 bodyHtml:'<div class="pp-pe-preview">'+esc(e.marker ? '由角色卡、世界书或主聊记录填充。' : e.content || '暂无提示词')+'</div>'});

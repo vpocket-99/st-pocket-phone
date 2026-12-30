@@ -13,9 +13,14 @@ function setup(bubbleColors) {
     const theme = { user: '#b7cee3', char: '#ffffff' };
     const classes = new Map();
     const styles = new Map();
+    const minis = new Map(['ios-retro','kakao','win7'].map(id => [id, new Map()]));
     const root = {
         classList: { toggle: (key, on) => classes.set(key, on) },
         style: { setProperty: (key, value) => styles.set(key, value) },
+        querySelectorAll: () => Array.from(minis, ([id, values]) => ({
+            closest: () => ({dataset:{style:id}}),
+            style: { setProperty: (key, value) => values.set(key, value) },
+        })),
     };
     const fields = {};
     const document = {
@@ -38,7 +43,7 @@ function setup(bubbleColors) {
     `)(bubbleTextColor, document, open, () => settings, () => theme);
     api.apply();
     return {
-        ...api, settings, theme, classes, styles,
+        ...api, settings, theme, classes, styles, minis,
         save: () => dialog.onOk(),
         read: role => fields['pp-color-' + role].value,
         pick(role, value) {
@@ -49,6 +54,20 @@ function setup(bubbleColors) {
         reset: role => fields['[data-color-reset="' + role + '"]'].dispatchEvent(new Event('click')),
     };
 }
+
+test('gallery samples use their own bubble or sender overrides and clear stale colours', () => {
+    const phone = setup({version:3, themes:{
+        ink:{version:2,user:'#442211'}, 'ios-retro':{version:2,user:'#112244'},
+        win7:{version:2,char:'#ae3355'},
+    }});
+    assert.equal(phone.minis.get('kakao').get('--pp-picked-user'), '');
+    assert.equal(phone.minis.get('ios-retro').get('--pp-picked-user'), '#112244');
+    assert.equal(phone.minis.get('ios-retro').get('--pp-picked-user-text'), '#fff');
+    assert.equal(phone.minis.get('win7').get('--pp-picked-char'), '#ae3355');
+    delete phone.settings.bubbleColors.themes.win7;
+    phone.apply();
+    assert.equal(phone.minis.get('win7').get('--pp-picked-char'), '');
+});
 
 test('legacy defaults follow the current palette, but deliberately picking mint or white persists', () => {
     const phone = setup({user: '#7ddec0', char: '#ffffff'});

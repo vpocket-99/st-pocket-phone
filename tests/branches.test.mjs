@@ -1,3 +1,4 @@
+import * as TurnPreview from '../turn-preview.js';
 import { linkedMessages } from '../linked-prompt.js';
 import * as Calls from '../calls.js';
 import * as Presets from '../preset-sync.js';
@@ -38,7 +39,7 @@ function setup(t, saved = {}, order = 100001) {
     const summarize = t.mock.fn(async () => '本段摘要');
     const requests = [];
     const world = { getWorldInfoSettings: () => ctx.worldSettings };
-    const deps = { linkedMessages, TavernHost:{ getCharacterCardFields:()=>({}) }, Presets, TavernWorldInfo:world, Calls, ...rules, ...stickers, ...Voice, Groups, Branches, Generation, promptManager, user_avatar: '',
+    const deps = { mountMemberPicker: (_, options) => options, TurnPreview, linkedMessages, TavernHost:{ getCharacterCardFields:()=>({}) }, Presets, TavernWorldInfo:world, Calls, ...rules, ...stickers, ...Voice, Groups, Branches, Generation, promptManager, user_avatar: '',
         power_user: { persona_description: '在读研究生' }, document: doc, window: doc, getContext: () => ctx,
         saveSettings: noop, saveSettingsDebounced: noop, showHomeClock: noop,
         toastr: { success: noop, info: noop, warning: noop, error: noop },
@@ -65,7 +66,15 @@ function setup(t, saved = {}, order = 100001) {
         mainChatExists = (ctx, id) => ctx.files?.includes(id);
         loadThread();
         syncMemoryPage = () => {};
-        return { collectPendingUserTexts, phoneBatch, visit:()=>{phoneVisits=new WeakMap();beginPhoneVisit(activeThread);},
+        return { flushPhoneQueue, changeWindow, checkSharedExperience, openPeerRoom, removeWindow, memberScanBooks, memberScanPlan, identifyGroupMembers, socialPlan, unreadPeeks, showInboxNotice, roomPicker, collectPendingUserTexts, phoneBatch, visit:()=>{phoneVisits=new WeakMap();beginPhoneVisit(activeThread);},
+            findContactRoom, findParticipantRoom, queueUserMessage, openPayForm, callContact, roomUnread, markRoomRead, usesGroupRules,
+            editMember(rec,m) {
+                memberFace = groupVoiceForm = () => '';
+                openModal = options => document.dialog = options;
+                groupMemberEditor(rec,m);
+            },
+            windowPayload, bindMember, getThreadPreview, autoSummarizePhoneMemory, offlineSnapshot, socialWindowOptions, saveSocialWindowOptions,
+            stampSharedExperience, sharedGroupMemory, sharedPersona, buildArchive, usablePhonePart, stageFor, phoneSyncAllowed, reviewArchivedMessage,
             async build(input,end=activeThread.length) {
                 return withPhoneTurnData(phoneDataForTurn(input,end),()=>assembleMessagesFromPhonePreset(new AbortController().signal));
             },
@@ -115,6 +124,62 @@ test('legacy migration preserves the one current binding and isolates formerly d
     fresh.loadThread({ connect: true });
     assert.equal(fresh.currentRecord().id, main.id);
     assert.equal(fresh.listCharacterThreads().length, 4);
+});
+
+function activeSocialGroup(t, options = {}) {
+    const source={id:'group',title:'出游群',mainChatId:'main-a',socialPersona:'name:用户甲',socialRoster:['a','b'],
+        socialEnabled:true,socialCreate:true,...options,group:{members:[
+            {name:'林川',profileId:'a',aliases:[],manual:true},
+            {name:'小满',profileId:'b',aliases:[],manual:true}
+        ],locked:true,translate:false},messages:[{role:'user',text:'我想回去',pending:true,ts:12}]};
+    const threads=[source];
+    const ui=setup(t,{threadStore:{[key]:{activeId:source.id,threads}}});
+    ui.ctx.reply='<think>解析 <social> 示例</think>\n林川：<msg>早点休息。</msg>\n<social>{"target":1,"lines":[{"from":1,"text":"还好吗？","translation":"别带译文"}]}</social>';
+    return {ui,source,threads};
+}
+
+test('enabled group routing stays local, unread, idempotent and expires with a successful reroll',async t=>{
+    const {ui,source,threads}=activeSocialGroup(t);
+    const original=structuredClone(ui.cfg);
+    await ui.generateModelReply(['我想回去']);
+    assert.equal(ui.requests.length,1);
+    assert.match(ui.requests[0].messages.map(m=>m.content).join('\n'),/可选的群外联系/);
+    assert.equal(source.messages.at(-1).text,'早点休息。');
+    assert.equal(threads.length,2);
+    const room=threads[1];
+    assert.equal(room.direct,true);
+    assert.equal(room.unreadCount,1);
+    assert.equal(room.messages[0].text,'还好吗？');
+    assert.equal(room.messages[0].ppLocal,true);
+    assert.equal(room.messages[0].ppQueued,undefined);
+    assert.deepEqual(ui.cfg,original);
+    assert.equal(ui.currentRecord(),source);
+    ui.ctx.reply='林川：<msg>路上小心。</msg>\n<social>{"target":1,"lines":[{"from":1,"text":"重复"}]}</social>';
+    await ui.generateModelReply(['我想回去'],{insertAt:1,replaceCount:1});
+    assert.equal(source.messages.at(-1).text,'路上小心。');
+    assert.doesNotMatch(ui.requests.at(-1).messages.map(m=>m.content).join('\n'),/可选的群外联系/);
+    assert.equal(room.unreadCount,0);
+    assert.equal(room.messages.length,0);
+});
+
+test('read social messages remain available to review after the source reply is deleted',async t=>{
+    const {ui,source,threads}=activeSocialGroup(t);
+    await ui.generateModelReply(['我想回去']);
+    const room=threads[1];
+    room.unreadCount=0;
+    room.messages.push({role:'user',text:'没事。',ts:20});
+    ui.deleteBubbleAt(1);
+    assert.equal(source.messages.length,1);
+    assert.equal(room.messages[0].socialReview,true);
+    assert.equal(room.messages.at(-1).text,'没事。');
+});
+
+test('without consent, only the normal reply arrives even if a model returns a social block',async t=>{
+    const {ui,source,threads}=activeSocialGroup(t,{socialEnabled:false});
+    await ui.generateModelReply(['我想回去']);
+    assert.equal(threads.length,1);
+    assert.equal(source.messages.at(-1).text,'早点休息。');
+    assert.doesNotMatch(ui.requests[0].messages.map(m=>m.content).join('\n'),/可选的群外联系/);
 });
 
 test('multiple pins sort by real SMS time and renaming does not affect the order', t => {
@@ -380,7 +445,7 @@ test('connection failure never falls back to quiet generation against the main c
     assert.equal(rec.messages.at(-2).pending, true);
 });
 
-test('leaving a linked visit writes its SMS once without exporting its pinned notes or any later branch', async t => {
+test('exit writes a linked visit once without exporting its pinned notes or any later branch', async t => {
     const ui = setup(t);
     const main = ui.currentRecord();
     main.pinnedMemory = '只在手机中可见';
@@ -693,6 +758,8 @@ test('private and two linked groups keep independent summaries, pins, imports an
         rec.messages.push({role:'char',speaker:'阿明',text:'周五见',ts:123});
         assert.equal(ui.getPhoneImportState().lastMsgTs,0);
         assert.equal(await ui.prepareThreadChange(),true);
+        assert.equal(ui.getPhoneImportState().lastMsgTs,0);
+        assert.equal(await ui.flushPhoneQueue(),true);
         assert.equal(ui.getPhoneImportState().lastMsgTs,123);
         assert.match(ui.ctx.chat.at(-1).mes, new RegExp(title+'.*\\n<phone>\\n阿明: 周五见'));
         groups.push(rec);
@@ -1021,7 +1088,8 @@ for (const order of [100000,100001]) {
             assert.ok(rows.indexOf('自定义文风')>=0 && rows.indexOf('自定义文风')<rows.indexOf('自定义检查'));
             assert.ok(rows.indexOf('自定义检查')<at);
             assert.deepEqual(request.slice(at,at+floors.length).map(m=>[m.role,m.content]),
-                floors.map(m=>[m.is_user?'user':'assistant',m.mes]));
+                floors.map(m=>[m.is_user?'user':'assistant',m.extra?.pocket_phone_import
+                    ? m.mes.replace(/\n\[Note: The following new dialogue takes place offline .*?\]$/,'') : m.mes]));
             assert.equal(request.at(-1).role,'user');
             assert.ok(rows.at(-1).includes(text));
             const all=rows.join('\n');
@@ -1087,7 +1155,8 @@ test('ordinary main chat returns after compression with its original phone floor
     rec.messages.push({role:'user',text:'新来信',pending:true,ts:60});
     await ui.generateModelReply(['新来信']);
     const rows=ui.requests.at(-1).messages.map(m=>m.content);
-    const at=rows.indexOf(floor.mes);
+    assert.match(floor.mes,/The following new dialogue takes place offline/);
+    const at=rows.indexOf(floor.mes.split('\n[Note: The following new dialogue takes place offline')[0]);
     assert.ok(at>0);
     assert.equal(rows[at+1],'线下经历');
     assert.equal(rows.join('\n').split('本段摘要').length,2);
@@ -1341,4 +1410,1676 @@ test('deleting one bubble from a saved summary restores the rest of the batch on
     assert.doesNotMatch(prompt,/来信第1轮|本段摘要/);
     assert.equal(prompt.match(/来信第\d+轮|第\d+次回复/g).length,35);
     assert.deepEqual(ui.ctx.chat,saved);
+});
+
+for(const order of [100000,100001]) for(const transport of ['st','custom']) {
+    test('linked group opening, actual transport preview and reroll '+order+' '+transport,async t=>{
+        const ui=setup(t,{realTimeAwareness:true},order);
+        const rec=ui.currentRecord();
+        ui.settings.apiMode=transport;
+        ui.settings.characterOverrides[key]={groupProfiles:[{name:'甲',id:'actor',language:'ja'},{name:'乙',language:'en'}]};
+        rec.group={members:[{name:'甲',aliases:['阿甲'],manual:true},{name:'乙',aliases:[],manual:true}],locked:true,language:'简体中文'};
+        rec.scene='下班以后\n【仅角色先发时】问候{{user}}';
+        rec.connected=true;
+        ui.ctx.chat.push({mes:'其他窗口写回',extra:{pocket_phone_import:true,pocket_phone_thread:'other'}});
+        ui.ctx.reply='阿甲：<msg>お疲れ</msg><i18n>辛苦了</i18n>';
+        const original=structuredClone(ui.cfg);
+        await ui.generateModelReply([],{branchOpening:true});
+        assert.equal(ui.requests.length,1);
+        assert.equal(rec.messages.length,1);
+        assert.equal(rec.messages[0].speakerId,'actor');
+        assert.equal(rec.messages[0].text,'お疲れ<i18n>辛苦了</i18n>');
+        const request=ui.requests[0].messages, sent=request.map(x=>x.content).join('\n');
+        assert.match(sent,/主聊短信/);
+        assert.match(sent,/下班以后/);
+        assert.match(sent,/甲（日语）、乙（英语）/);
+        assert.match(request.at(-1).content,/群聊主动开场.*\n问候用户甲/);
+        assert.doesNotMatch(sent,/其他窗口写回|本轮发出的短信|<UserInput>|正在手机上私聊/);
+        const snapshot=TurnPreview.latest(rec.messages);
+        assert.equal(snapshot.raw,ui.ctx.reply);
+        assert.equal(snapshot.state,'已完成');
+        assert.deepEqual(snapshot.messages.map(({role,content})=>({role,content})),request);
+        assert.ok(snapshot.checks.find(c=>c.title==='群聊翻译').ok);
+        assert.doesNotMatch(JSON.stringify(ui.settings),/阿甲：<msg>お疲れ/);
+        await ui.generateModelReply([],{branchOpening:true});
+        assert.equal(ui.requests.length,1);
+        ui.ctx.reply='乙：<msg>Hey<i18n>嗨</i18n></msg>';
+        await ui.rerollBubbleAt(0);
+        assert.equal(ui.requests.length,2);
+        assert.equal(TurnPreview.latest(rec.messages).raw,ui.ctx.reply);
+        assert.equal(rec.messages.length,1);
+        assert.equal(rec.messages[0].speaker,'乙');
+        assert.deepEqual(ui.cfg,original);
+        const other=ui.createNewThread({title:'另一个窗口',scene:'其他'});
+        assert.equal(TurnPreview.latest(other.messages),undefined);
+        ui.switchToThread(rec);
+        assert.equal(TurnPreview.latest(rec.messages).raw,ui.ctx.reply);
+    });
+}
+
+test('older private-only presets gain group rules only in the request, removed slots stay removed',async t=>{
+    const ui=setup(t);
+    const rec=ui.currentRecord();
+    rec.group={members:[{name:'甲',aliases:[],manual:true,language:'ja'}],language:'en'};
+    for(const v of ['v1','v1.1','v1.2']){
+        const original=JSON.parse(readFileSync(new URL('../预设/口袋小手机预设-'+v+'.json',import.meta.url)));
+        if(v==='v1.2') for(const g of original.prompt_order)g.order=g.order.filter(r=>r.identifier!=='pp_group_translation');
+        const record=ui.settings.phonePresets[ui.settings.phonePresetName];
+        record.settings=structuredClone(original);
+        const txt=(await ui.build('@甲 在吗')).map(r=>r.content).join('\n');
+        assert.match(txt,/群聊格式/);
+        assert.match(txt,/甲 · 日语/);
+        if(v==='v1.2')assert.doesNotMatch(txt,/【群聊翻译】/);
+        else assert.match(txt,/【群聊翻译】/);
+        assert.deepEqual(record.settings,original);
+    }
+});
+
+test('private raw reply remains separate from the decoded SMS and failed group replies can be inspected',async t=>{
+    const ui=setup(t);
+    const rec=ui.currentRecord();
+    rec.messages.push({role:'user',text:'早',pending:true});
+    ui.ctx.reply='  <msg>Good morning<i18n>早上好</i18n></msg>\n';
+    await ui.generateModelReply(['早']);
+    assert.equal(TurnPreview.latest(rec.messages).raw,ui.ctx.reply);
+    assert.equal(rec.messages.at(-1).text,'Good morning<i18n>早上好</i18n>');
+    const room=ui.createNewThread({title:'锁定',scene:''});
+    room.group={members:[{name:'甲',aliases:[]}],locked:true};
+    ui.ctx.reply='乙：<msg>未加入</msg>';
+    await ui.generateModelReply([],{branchOpening:true});
+    const trace=TurnPreview.latest(room.messages);
+    assert.equal(trace.raw,ui.ctx.reply);
+    assert.equal(trace.state,'未完成');
+    assert.equal(room.messages.at(-1).replyFailed,true);
+    assert.notEqual(TurnPreview.latest(rec.messages).raw,trace.raw);
+});
+
+test('moving an incorrect speaker to an existing profile retains the destination photo and language', t => {
+    const ui = setup(t), rec = ui.currentRecord();
+    const m = {name:'林川',profileId:'one',aliases:[],language:'fr',manual:true};
+    rec.group = {members:[m]};
+    rec.messages.push({role:'char',speaker:m.name,speakerId:'one',text:'早',ts:20});
+    const src = {name:'林川',id:'one',language:'ja',avatarDataUrl:Symbol('one')};
+    const dest = {name:'阿洛',id:'two',language:'en',avatarDataUrl:Symbol('two')};
+    const expected = {...dest};
+    ui.settings.characterOverrides[key] = {groupProfiles:[src,dest]};
+    const get = ui.doc.getElementById;
+    const langs = [src.language,'fr'].map(value => ({querySelector:()=>({value})}));
+    const fields = {
+        'pp-person-name':{value:'阿洛'},'pp-person-alias':{value:''},'pp-person-picture':{},
+        'pp-clear-picture':{},'pp-person-file':{},
+        'pp-modal-body':{querySelectorAll:s=>s==='.pp-group-lang'?langs:[],querySelector:()=>({querySelectorAll:()=>[]})},
+    };
+    ui.doc.getElementById = id => fields[id] || get(id);
+    ui.editMember(rec,m);
+    assert.match(ui.doc.dialog.bodyHtml,/pp-person-dm/);
+    ui.doc.dialog.onOk();
+    assert.deepEqual(dest,expected);
+    assert.equal(m.profileId,'two');
+    assert.equal(rec.messages[0].speakerId,'two');
+    assert.equal(rec.messages[0].speaker,'阿洛');
+    assert.equal(m.language,'');
+    assert.deepEqual(m.aliases,['林川']);
+});
+
+test('turn preview copies only message text and masks credentials and binary attachments', () => {
+    const thread = [];
+    const msg = {role:'user', content:[{type:'text',text:'去看电影 Bearer example-secret'},
+        {type:'image_url',image_url:{url:'omitted-binary'}}], headers:{private:'private-headers'}};
+    const trace = TurnPreview.start(thread,{audit:{},smsTail:[]},[msg],'林川');
+    trace.sent([msg]);
+    trace.append('Bearer '); trace.append('example-secret\n<msg>好</msg>'); trace.finish('已完成');
+    const snapshot = TurnPreview.latest(thread);
+    assert.doesNotMatch(JSON.stringify(snapshot),/example-secret|omitted-binary|private-headers/);
+    assert.match(TurnPreview.promptText(snapshot),/去看电影.*已隐藏凭据.*\n.*已省略附件/);
+    assert.match(snapshot.raw,/<msg>好<\/msg>/);
+    assert.equal(JSON.stringify(thread),'[]');
+});
+
+test('preview distinguishes missing scanner, empty book list, scanned with no matches and hits', async t => {
+    const ui=setup(t);
+    const rec=ui.currentRecord();
+    ui.ctx.getTokenCountAsync=async()=>10;
+    ui.ctx.worldSettings={world_info_depth:10};
+    ui.ctx.chatMetadata={timedWorldInfo:{sticky:{},cooldown:{}}};
+    const send = async text => {
+        rec.messages.push({role:'user',text,pending:true,ts:Date.now()});
+        await ui.generateModelReply([text]);
+        const trace=TurnPreview.latest(rec.messages);
+        return Object.fromEntries(trace.checks.map(r=>[r.title,r.value]));
+    };
+    const off=await send('早上好');
+    assert.equal(off['角色性格'],'预设已关闭');
+    assert.equal(off['世界书扫描'],'未扫描');
+    ui.world.getSortedEntries=async()=>[];
+    ui.cfg.prompt_order.find(g=>g.character_id===100001).order.find(r=>r.identifier==='charPersonality').enabled=true;
+    const empty=await send('中午好');
+    assert.equal(empty['世界书扫描'],'无可扫描条目');
+    assert.equal(empty['角色性格'],'角色卡未填写');
+    ui.world.getSortedEntries=async()=>[{uid:1,world:'test',key:['汽水'],position:0,order:100,hash:23,decorators:[],content:'气泡饮料'}];
+    assert.equal((await send('晚上好'))['世界书扫描'],'未命中');
+    assert.equal((await send('喝汽水吗'))['世界书扫描'],'命中 1 条');
+    assert.match(TurnPreview.promptText(TurnPreview.latest(rec.messages)),/气泡饮料/);
+});
+
+function sharedChatFixture(t,order=100001) {
+    const ui=setup(t,{},order);
+    const target=ui.currentRecord();
+    const persona=ui.sharedPersona();
+    Object.assign(target,{readGroup:true,sharePersona:persona,contactId:'Lin'});
+    const source={id:'g',title:'出游群',shareGroup:'grant',sharePersona:persona,mainChatId:'main-a',
+        messages:[],group:{locked:true,members:[{name:'林川',profileId:'Lin'},{name:'小满',profileId:'X'}]}};
+    ui.settings.threadStore[key].threads.push(source);
+    function send(text,props={}) {
+        const m={role:'char',speaker:'林川',speakerId:'Lin',text,ts:source.messages.length+1,...props};
+        ui.stampSharedExperience(source,m);
+        source.messages.push(m);
+        return m;
+    }
+    const read=()=>ui.sharedGroupMemory(target,target.messages.length).join('\n');
+    return {ui,source,target,send,read};
+}
+
+test('group sharing requires two opt-ins, current identity, host, and speaker IDs present at delivery',t=>{
+    const {ui,target,source,send,read}=sharedChatFixture(t);
+    source.shareGroup='';
+    send('开启前');
+    source.shareGroup='starts-now';
+    send('缺席时的暗号');
+    source.group.members.push({name:'小北',profileId:'North'});
+    send('小北也知道的消息');
+    target.contactId='North';
+    assert.match(read(),/小北也知道的消息/);
+    assert.doesNotMatch(read(),/开启前|缺席时的暗号/);
+    source.group.members.pop();
+    send('离场后的通知');
+    assert.doesNotMatch(read(),/离场后/);
+    target.contactId='different-id';
+    assert.equal(read(),'');
+    target.contactId='Lin';
+    assert.match(read(),/缺席时的暗号/);
+    assert.doesNotMatch(read(),/开启前/);
+    target.readGroup=false;
+    assert.equal(read(),'');
+    target.readGroup=true;
+    ui.ctx.name1='另一个身份';
+    assert.equal(read(),'');
+    ui.ctx.name1='用户甲';
+    source.mainChatId='other';
+    assert.equal(read(),'');
+    source.mainChatId='main-a';
+    source.shareGroup='new-grant';
+    assert.equal(read(),'');
+    send('重开后');
+    assert.match(read(),/重开后/);
+    assert.doesNotMatch(read(),/缺席时的暗号/);
+    target.messages.push({role:'char',text:'回放',ts:3});
+    assert.deepEqual(ui.sharedGroupMemory(target,0),[]);
+});
+
+test('group sharing respects visible edited copies, repeated lines, removed floors, summaries and deliberate silence',t=>{
+    const {ui,source,target,send,read}=sharedChatFixture(t);
+    send('南门',{ppFloor:'batch'});
+    send('南门',{ppFloor:'batch'});
+    const row={extra:{pocket_phone_import:true,pocket_phone_batch:'batch',pocket_phone_thread:source.id,
+        pocket_phone_import_mode:'raw'},mes:'<phone>\n林川: 北门\n林川: 南门\n</phone>'};
+    ui.ctx.chat.push(row);
+    assert.match(read(),/北门[\s\S]*南门/);
+    assert.equal(read().match(/南门/g).length,1);
+    row.is_system=true;
+    assert.equal(read(),'');
+    ui.ctx.chat.pop();
+    assert.equal(read(),'');
+    source.memoryParts=[{id:'one',text:'只用这份群聊摘要',count:1,version:Branches.Archive.version('林川: 被压缩的那一句')}];
+    const m=send('被压缩的那一句',{ppPart:'one'});
+    assert.match(read(),/只用这份群聊摘要/);
+    assert.doesNotMatch(read(),/被压缩|北门|南门/);
+    source.memoryParts[0].enabled=false;
+    assert.equal(read(),'');
+    source.memoryParts[0].review=true;
+    assert.match(read(),/被压缩/);
+    m.recall='char';
+    assert.equal(read(),'');
+    send('用户撤回',{role:'user',recall:'seen'});
+    assert.equal(read(),'');
+    send('公开群消息');
+    ui.settings.smsHistoryCount=0;
+    assert.equal(read(),'');
+    ui.settings.smsHistoryCount='all';
+    target.group={locked:true,members:[{name:'同名',profileId:'Lin'},{name:'新人',profileId:'new'}]};
+    assert.equal(read(),'');
+    target.group.members.pop();
+    assert.match(read(),/公开群消息/);
+    target.group.locked=false;
+    assert.equal(read(),'');
+    target.group.locked=true;
+    for (const prop of ['spectator','direct']) {
+        source[prop]=true;
+        assert.equal(read(),'');
+        delete source[prop];
+    }
+    source.kind='branch';
+    assert.equal(read(),'');
+    delete source.kind;
+    target.kind='branch';
+    assert.equal(read(),'');
+});
+
+for (const order of [100000,100001]) test('group excerpts use only the memory slot when room is left, order '+order,async t=>{
+    const {ui,send,target}=sharedChatFixture(t,order);
+    send('群里刚刚确认周日四点',{thinking:'思考区内容',heart:'心声内容'});
+    const home=ui.phoneDataForTurn('定了吗',0);
+    assert.doesNotMatch([home.phoneMemory,home.phoneHistory,...home.scanHistory.map(r=>r.text)].join('\n'),/刚刚确认/);
+    assert.match(home.sharedMemory.join(''),/刚刚确认/);
+    ui.ctx.getTokenCountAsync=async text=>text.length;
+    ui.cfg.openai_max_context=120000;
+    const prompt=async()=> (await ui.build('本次提问')).map(m=>m.content).join('\n');
+    const body=await prompt();
+    assert.equal(body.split('群里刚刚确认周日四点').length,2);
+    assert.doesNotMatch(body,/思考区内容|心声内容/);
+    assert.equal(ui.getPhoneMemorySummary(),'');
+    assert.equal(target.messages.length,0);
+    assert.equal(ui.phoneBatch().messages.length,0);
+    ui.ctx.getTokenCountAsync=async text=>text.includes('刚刚确认') ? 999999 : 1;
+    const reduced=await prompt();
+    assert.doesNotMatch(reduced,/刚刚确认/);
+    assert.match(reduced,/本次提问/);
+    ui.ctx.getTokenCountAsync=async()=>1;
+    ui.cfg.prompt_order.find(g=>g.character_id===order).order.find(p=>p.identifier==='sms_summary').enabled=false;
+    assert.doesNotMatch(await prompt(),/刚刚确认/);
+});
+
+test('group sharing validates the entire saved summary and falls back to edited visible lines',t=>{
+    const {ui,source,target,send,read}=sharedChatFixture(t);
+    const rows=['群里提议周六','改约周日'].map((text,i)=>{
+        const id='batch-'+i;
+        send(text,{ppPart:'earlier',ppFloor:id});
+        return {mes:'<phone>\n林川: '+text+'\n</phone>', extra:{pocket_phone_import:true,
+            pocket_phone_thread:source.id,pocket_phone_import_mode:'raw',pocket_phone_batch:id}};
+    });
+    ui.ctx.chat.push(...rows);
+    source.memoryParts=[{id:'earlier',text:'时间已定，周日出发',count:2,floors:['batch-0','batch-1'],
+        version:Branches.Archive.version(rows.map(r=>r.mes).join('\n'))}];
+    assert.match(read(),/时间已定/);
+    assert.doesNotMatch(read(),/周六|改约周日/);
+    rows[1].mes=rows[1].mes.replace('改约周日','后来取消了');
+    assert.match(read(),/后来取消了/);
+    assert.doesNotMatch(read(),/时间已定|改约周日/);
+    rows[1].is_system=true;
+    assert.doesNotMatch(read(),/后来取消了|时间已定|改约周日/);
+    const data=ui.phoneDataForTurn('何时',target.messages.length);
+    assert.doesNotMatch(data.phoneMemory,/周六|改约周日/);
+});
+
+test('a grant revoked during prompt assembly cancels the shared turn before transport',async t=>{
+    const {ui,source,send,target}=sharedChatFixture(t);
+    send('保密内容');
+    ui.ctx.getTokenCountAsync=async text=>{
+        if(text.includes('保密内容')) delete source.shareGroup;
+        return 1;
+    };
+    target.messages.push({role:'user',text:'说了吗',ts:20,pending:true});
+    await ui.generateModelReply(['说了吗']);
+    assert.equal(ui.requests.length,0);
+    assert.equal(target.messages[0].pending,true);
+    assert.doesNotMatch(JSON.stringify(target),/保密内容/);
+});
+function memberDialog(names) {
+    return {locked:true,translate:false,members:names.map((name,i)=>({name,aliases:[],manual:true,profileId:'peer-'+i,language:'ja'}))};
+}
+
+for (const order of [100000,100001]) {
+    test('member direct chat uses the selected person, private protocol, language and calls '+order, async t=>{
+        const ui=setup(t,{},order);
+        const rec=ui.currentRecord();
+        Object.assign(rec,{title:'私聊名',direct:true,group:memberDialog(['小林']),scene:'秘密基地'});
+        const original=structuredClone(ui.cfg);
+        rec.messages.push({role:'user',text:'早呀',pending:true,ts:10});
+        ui.ctx.reply='<msg>おはよう<i18n>早上好</i18n></msg>';
+        await ui.generateModelReply(['早呀']);
+        const prompt=ui.requests[0].messages.map(m=>m.content).join('\n');
+        assert.match(prompt,/当前只扮演"小林"/);
+        assert.match(prompt,/秘密基地/);
+        assert.match(prompt,/日本語/);
+        assert.doesNotMatch(prompt,/【群聊翻译】|姓名：<msg>/);
+        assert.equal(rec.messages.at(-1).speaker,'小林');
+        assert.equal(rec.messages.at(-1).speakerId,'peer-0');
+        assert.equal(rec.messages.at(-1).text,'おはよう');
+        assert.equal(ui.callContact({name:'小季',key}).name,'小林');
+        ui.ctx.reply='<通话>到家啦</通话>';
+        const result=await ui.requestCallTurn({kind:'talk',input:'到了吗',historyEnd:2},new AbortController().signal);
+        assert.equal(result.text,'到家啦');
+        assert.match(JSON.stringify(ui.requests.at(-1)),/小林/);
+        assert.deepEqual(ui.cfg,original);
+    });
+}
+
+test('observer can continue and reroll but cannot type, call, pay, import or impersonate another role',async t=>{
+    const ui=setup(t);
+    const rec=ui.currentRecord();
+    Object.assign(rec,{title:'旁观',spectator:true,group:memberDialog(['小林','小树'])});
+    ui.visit();
+    const wallet=structuredClone(ui.settings.wallet);
+    ui.queueUserMessage({text:'冒充玩家'});
+    ui.openPayForm('transfer');
+    assert.deepEqual(ui.settings.wallet,wallet);
+    await ui.generateModelReply(['不应发送']);
+    await assert.rejects(ui.requestCallTurn({kind:'talk',input:'测试'},new AbortController().signal),/旁观/);
+    assert.equal(ui.requests.length,0);
+    assert.equal(rec.messages.length,0);
+    ui.ctx.reply='小林：<转账>10 车费</转账>\n小杰：<msg>不在名单里</msg>\n小树：<msg>你来啦</msg>';
+    await ui.generateModelReply([],{observe:true});
+    assert.equal(rec.messages.length,1);
+    assert.equal(rec.messages[0].speaker,'小树');
+    assert.equal(rec.messages[0].text,'你来啦');
+    assert.equal(rec.messages[0].payment,undefined);
+    assert.match(JSON.stringify(ui.requests.at(-1)),/旁观模式/);
+    assert.equal(ui.requests.at(-1).messages.at(-1).role,'user');
+    assert.doesNotMatch(ui.requests.at(-1).messages.map(m=>m.content).join(''),/<UserInput>\s*<\/UserInput>/);
+    ui.ctx.reply='小林：<msg>好久不见</msg>';
+    await ui.rerollBubbleAt(0);
+    assert.equal(rec.messages.length,1);
+    assert.equal(rec.messages[0].text,'好久不见');
+    assert.equal((await ui.manual()).skipped,true);
+    assert.equal(ui.ctx.saveChat.mock.callCount(),0);
+    const loaded=Branches.importThread(Branches.exportThread(rec,'角色卡'),'copy');
+    assert.equal(loaded.spectator,true);
+    assert.equal(loaded.kind,'branch');
+    assert.equal(loaded.group.locked,true);
+    const prev=ui.doc.getElementById;
+    const nodes={'pp-person-name':{value:'小林'},'pp-merge':{value:'小树'},'pp-person-alias':{value:''},'pp-person-picture':{},'pp-clear-picture':{},'pp-person-file':{},'pp-modal-body':{querySelectorAll:()=>[]}};
+    ui.doc.getElementById = id=>nodes[id] || prev(id);
+    ui.editMember(rec,rec.group.members[0]);
+    assert.equal(ui.doc.dialog.onOk(),false);
+    assert.equal(rec.group.members.length,2);
+    loaded.group.members.pop();
+    assert.throws(()=>Branches.exportThread(loaded,'角色卡'),/invalid observer/);
+});
+
+test('direct chats never resolve to a one-person group or another host, and portable roles cannot overlap',t=>{
+    const ui=setup(t);
+    const main=ui.currentRecord();
+    const rooms=ui.settings.threadStore[key].threads;
+    const ordinary={id:'only',mainChatId:'main-a',title:'一人群',messages:[],group:memberDialog(['小林'])};
+    rooms.push(ordinary,{...ordinary,id:'other',direct:true,mainChatId:'main-b'});
+    assert.equal(ui.findContactRoom(key,'main-a','peer-0'),undefined);
+    assert.equal(ui.usesGroupRules(ordinary),true);
+    main.contactId='peer-0';
+    assert.equal(ui.findContactRoom(key,'main-a','peer-0'),main);
+    const dm={...ordinary,direct:true,unreadCount:2};
+    assert.equal(ui.roomUnread(dm),2);
+    assert.equal(ui.usesGroupRules(dm),false);
+    const file=Branches.exportThread(dm,'角色卡');
+    const copy=Branches.importThread(file,'copy');
+    assert.equal(copy.direct,true);
+    assert.equal(ui.roomUnread(copy),0);
+    file.thread.spectator=true;
+    assert.throws(()=>Branches.importThread(file,'bad'),/invalid direct/);
+});
+
+function archiveFixture(t) {
+    const ui=setup(t), rec=ui.currentRecord();
+    ui.ctx.chat.length=0;
+    ui.visit();
+    const add=(n,local=false)=>{
+        for(let i=0;i<n;i++) {
+            const id=rec.messages.length+1;
+            rec.messages.push({role:id%2?'user':'char',text:'《短信'+id+'》',ts:id,...(local?{ppLocal:true}:{ppQueued:true})});
+        }
+    };
+    const read=(end=rec.messages.length)=>{
+        const d=ui.phoneDataForTurn('然后呢',end);
+        return [d.phoneMemory,...d.mainHistory.map(m=>m.mes),...d.smsBefore.values(),d.phoneHistory].join('\n');
+    };
+    return {ui,rec,add,read};
+}
+
+test('archive · exactly six already summarized, tail of thirty, hand edits and hidden host row', async t=>{
+    const {ui,rec,add,read}=archiveFixture(t);
+    add(36);
+    await ui.buildArchive(rec,'part');
+    assert.equal(rec.memoryParts[0].count,6);
+    assert.equal(ui.phoneBatch().messages.length,36);
+    assert.equal(ui.phoneBatch().reuse.count,6);
+    assert.equal((read().match(/本段摘要/g)||[]).length,1);
+    assert.doesNotMatch(read(),/《短信6》/);
+    assert.equal((read().match(/《短信/g)||[]).length,30);
+    assert.equal((await ui.manual()).ok,true);
+    assert.equal(ui.summarize.mock.callCount(),1);
+    const row=ui.ctx.chat[0];
+    assert.equal(row.mes.match(/《短信/g).length,30);
+    assert.match(row.mes,/本段摘要[\s\S]*《短信7》/);
+    assert.equal(read().match(/本段摘要/g).length,1);
+    row.mes=row.mes.replace('《短信36》','改后的最后一句');
+    assert.match(read(),/改后的最后一句/);
+    assert.doesNotMatch(read(),/《短信36》/);
+    row.is_system=true;
+    assert.doesNotMatch(read(),/本段摘要|《短信|改后的最后一句/);
+    await ui.manual();
+    assert.equal(ui.ctx.chat.length,1);
+});
+test('archive · 100 visits of 12, complete raw floors folded only on phone, changes reopen sources',async t=>{
+    const {ui,rec,add,read}=archiveFixture(t);
+    ui.ctx.getTokenCountAsync=async text=>text.length;
+    for(let i=0;i<100;i++){
+        ui.visit();
+        add(12);
+        await ui.manual();
+        if(i===14) ui.ctx.chat.push({mes:'线下买票',send_date:200});
+    }
+    const before=structuredClone(ui.ctx.chat);
+    assert.equal(ui.summarize.mock.callCount(),0);
+    await ui.buildArchive(rec,'part');
+    assert.equal(rec.memoryParts[0].floors.length,97);
+    assert.equal(ui.summarize.mock.callCount(),1);
+    assert.doesNotMatch(ui.summarize.mock.calls[0].arguments[0],/线下买票|《短信1165》/);
+    assert.equal((read().match(/《短信/g)||[]).length,36);
+    assert.equal((read().match(/本段摘要/g)||[]).length,1);
+    assert.match(read(),/线下买票/);
+    assert.deepEqual(ui.ctx.chat,before);
+    assert.equal(ui.phoneBatch().messages.length,0);
+    assert.equal(rec.messages.length,1200);
+    const reopen=setup(t,structuredClone(ui.settings));
+    reopen.ctx.chat=structuredClone(ui.ctx.chat);
+    const actual=reopen.phoneDataForTurn('再问',1200).mainHistory.map(r=>r.mes).join('\n');
+    assert.equal(actual.match(/《短信/g).length,36);
+    ui.ctx.chat[0].mes=ui.ctx.chat[0].mes.replace('《短信1》','修改过的开头');
+    assert.match(read(),/修改过的开头/);
+    assert.doesNotMatch(read(),/本段摘要|《短信1》/);
+    ui.ctx.chat[1].is_system=true;
+    assert.doesNotMatch(read(),/《短信13》/);
+    assert.match(read(),/《短信25》/);
+});
+test('archive · local-only segment never written when sync resumes, new private arrival stays local',async t=>{
+    const {ui,rec,add,read}=archiveFixture(t);
+    add(80,true);
+    await ui.buildArchive(rec,'part');
+    assert.equal(rec.memoryParts[0].count,50);
+    assert.match(read(),/本段摘要/);
+    assert.doesNotMatch(read(),/《短信1》/);
+    add(6);
+    rec.messages.push({role:'char',text:'自动来信',ts:90,ppLocal:true,socialOrigin:'test'});
+    await ui.manual();
+    assert.doesNotMatch(ui.ctx.chat[0].mes,/本段摘要|《短信80》|自动来信/);
+    assert.equal(ui.ctx.chat[0].mes.match(/《短信/g).length,6);
+    assert.equal(read().match(/《短信81》/g).length,1);
+    rec.messages.at(-1).socialReview=true;
+    assert.doesNotMatch(read(),/自动来信/);
+});
+test('archive · stage is reversible and never exposed when its member is muted, edited or in the future',async t=>{
+    const ui=setup(t), rec=ui.createNewThread({title:'测试支线'});
+    rec.segments=Array.from({length:6},(_,i)=>({id:'s'+i,text:'片段'+i}));
+    for(const s of rec.segments) rec.messages.push({text:s.text,role:'char',archivedIn:s.id});
+    await ui.buildArchive(rec,'stage');
+    assert.equal(rec.memoryVolumes[0].ids.length,4);
+    assert.equal(Branches.memoryText(rec),'本段摘要\n\n片段4\n\n片段5');
+    assert.equal(Branches.memoryText(rec,2),'片段0\n\n片段1');
+    assert.equal(ui.stageFor(rec),undefined);
+    rec.segments[0].enabled=false;
+    assert.doesNotMatch(Branches.memoryText(rec),/本段摘要|片段0/);
+    rec.segments[0].enabled=true;
+    rec.segments[0].text='手改';
+    assert.match(Branches.memoryText(rec),/手改[\s\S]*片段3/);
+    assert.doesNotMatch(Branches.memoryText(rec),/本段摘要/);
+});
+test('archive · model failure or edit in flight leaves no links and no missing rows',async t=>{
+    const {ui,rec,add,read}=archiveFixture(t);
+    add(36);
+    ui.summarize.mock.mockImplementationOnce(async()=>{throw Error('offline')});
+    await ui.buildArchive(rec,'part');
+    assert.equal(rec.memoryParts,undefined);
+    const wait=Promise.withResolvers();
+    ui.summarize.mock.mockImplementationOnce(()=>wait.promise);
+    const first=ui.buildArchive(rec,'part');
+    await new Promise(resolve=>setImmediate(resolve));
+    rec.messages[0].text='改后的首句';
+    wait.resolve('已过时');
+    await first;
+    assert.equal(rec.memoryParts,undefined);
+    assert.match(read(),/改后的首句/);
+    assert.equal(ui.phoneBatch().messages.length,36);
+});
+
+test('archive · prepare once with original button, refresh, send, then export exact coverage',async t=>{
+    const {ui,rec,add,read}=archiveFixture(t);
+    add(36);
+    await ui.autoSummarizePhoneMemory();
+    assert.ok(rec.preparedPart);
+    assert.equal(read().match(/《短信/g).length,30);
+    assert.equal(read().match(/本段摘要/g).length,1);
+    ui.visit();
+    assert.equal((await ui.manual()).ok,true);
+    assert.equal(ui.summarize.mock.callCount(),1);
+    const copy=Branches.importThread(ui.windowPayload(rec),'copy');
+    assert.equal(copy.messages.length,36);
+    assert.equal(copy.messages.filter(m=>m.archivedIn).length,6);
+    assert.equal(Branches.memoryText(copy),'本段摘要');
+    assert.equal(rec.preparedPart,undefined);
+});
+
+test('archive · four confirmed batches, replace first two summaries only, preserve each tail',async t=>{
+    const {ui,rec,add,read}=archiveFixture(t);
+    for(let i=1;i<=4;i++) {
+        ui.visit();
+        add(36);
+        ui.summarize.mock.mockImplementationOnce(async()=> '第'+i+'份摘要');
+        assert.equal((await ui.manual()).ok,true);
+    }
+    const before=structuredClone(ui.ctx.chat);
+    await ui.buildArchive(rec,'stage');
+    assert.deepEqual(ui.ctx.chat,before);
+    assert.equal(read().match(/《短信/g).length,120);
+    assert.doesNotMatch(read(),/第[12]份摘要/);
+    assert.match(read(),/本段摘要[\s\S]*第3份摘要[\s\S]*第4份摘要/);
+    const copy=Branches.importThread(ui.windowPayload(rec),'copy');
+    assert.equal(Branches.memoryText(copy),'本段摘要\n\n第3份摘要\n\n第4份摘要');
+    ui.ctx.chat[0].mes=ui.ctx.chat[0].mes.replace('第1份摘要','后来已更正');
+    assert.doesNotMatch(read(),/本段摘要|第1份摘要/);
+    assert.match(read(),/后来已更正[\s\S]*第2份摘要/);
+});
+
+test('archive · failed acknowledgement followed by retry reuses one floor and one prepared summary',async t=>{
+    const {ui,rec,add,read}=archiveFixture(t);
+    add(36);
+    await ui.buildArchive(rec,'part');
+    ui.ctx.getRequestHeaders=()=>({});
+    ui.ctx.readBack=[];
+    assert.equal((await ui.manual()).ok,false);
+    assert.equal(ui.phoneBatch().messages.length,36);
+    assert.equal(ui.ctx.chat.length,1);
+    delete ui.ctx.readBack;
+    assert.equal((await ui.manual()).ok,true);
+    assert.equal(ui.ctx.chat.length,1);
+    assert.equal(ui.phoneBatch().messages.length,0);
+    assert.equal(read().match(/本段摘要/g).length,1);
+    assert.equal(read().match(/《短信/g).length,30);
+    assert.equal(ui.summarize.mock.callCount(),1);
+});
+
+test('archive · large offline backlog processed in complete bounded chunks, with no gaps',async t=>{
+    const {ui,rec,add,read}=archiveFixture(t);
+    add(2500,true);
+    await ui.buildArchive(rec,'part');
+    assert.equal(rec.memoryParts[0].count,1200);
+    assert.equal(read().match(/《短信/g).length,1300);
+    await ui.buildArchive(rec,'part');
+    await ui.buildArchive(rec,'part');
+    assert.deepEqual(rec.memoryParts.map(s=>s.count),[1200,1200,70]);
+    assert.equal(read().match(/《短信/g).length,30);
+    assert.equal(rec.messages.length,2500);
+    assert.equal(ui.phoneBatch().messages.length,0);
+});
+
+test('bound private contact keeps identity on independent export, unread preview and review stay private', t=>{
+    const {ui,rec}=archiveFixture(t);
+    const m=ui.bindMember({members:[]},'林川',true);
+    rec.contactId=m.profileId;
+    rec.messages.push({role:'char',text:'个人密信',ts:3,socialReview:true});
+    rec.unreadCount=1;
+    assert.equal(ui.getThreadPreview({threads:[rec]}),'有新消息');
+    const copy=Branches.importThread(ui.windowPayload(rec),'copy');
+    assert.equal(copy.direct,true);
+    assert.equal(copy.group.members[0].name,'林川');
+    assert.equal(copy.messages[0].speaker,'林川');
+    assert.equal(rec.messages[0].speaker,undefined);
+    assert.equal(copy.contactId,undefined);
+    assert.doesNotMatch(ui.offlineSnapshot(copy,false).inner,/个人密信/);
+    assert.match(ui.socialWindowOptions(copy),/pp-social-keep/);
+    const old=ui.doc.getElementById;
+    ui.doc.getElementById=id=>id==='pp-social-keep'?{checked:true}:old(id);
+    ui.saveSocialWindowOptions(copy);
+    assert.match(ui.offlineSnapshot(copy,false).inner,/个人密信/);
+    assert.equal(copy.socialReceive,undefined);
+});
+
+test('archive · hidden or commented host batch blocks even a pending summary before acknowledgement',async t=>{
+    const {ui,rec,add,read}=archiveFixture(t);
+    add(36);
+    await ui.buildArchive(rec,'part');
+    for(const m of rec.messages) m.ppQueued='saved';
+    const row={mes:'<phone>\n本层可见内容\n</phone>',is_system:true,extra:{
+        pocket_phone_import:true,pocket_phone_batch:'saved',pocket_phone_thread:rec.id,pocket_phone_import_mode:'raw'}};
+    ui.ctx.chat.push(row);
+    assert.doesNotMatch(read(),/本层可见内容|本段摘要|《短信/);
+    row.is_system=false;
+    row.extra.type='comment';
+    assert.doesNotMatch(read(),/本层可见内容|本段摘要|《短信/);
+    row.extra.type='narrator';
+    assert.match(read(),/本层可见内容/);
+    assert.doesNotMatch(read(),/本段摘要|《短信/);
+});
+
+test('archive · manual prepared summary is private even if all source rows are granted',async t=>{
+    const {ui,source,send,read}=sharedChatFixture(t);
+    ui.switchToThread(source);
+    ui.visit();
+    ui.setPhoneMemorySummary('未授权的旧资料');
+    for(let i=1;i<=36;i++) send('新消息'+i,{ppQueued:true});
+    ui.summarize.mock.mockImplementationOnce(async()=> '含未授权的旧资料');
+    await ui.autoSummarizePhoneMemory();
+    assert.ok(source.preparedPart);
+    assert.match(read(),/新消息36/);
+    assert.doesNotMatch(read(),/未授权/);
+    await ui.manual();
+    assert.doesNotMatch(read(),/未授权/);
+});
+
+test('archive · muted group part cannot reappear in a cross-window summary after writeback',async t=>{
+    const {ui,source,send,read}=sharedChatFixture(t);
+    ui.switchToThread(source);
+    ui.visit();
+    for(let i=1;i<=36;i++) send('新消息'+i,{ppQueued:true});
+    await ui.buildArchive(source,'part');
+    assert.match(read(),/本段摘要/);
+    source.memoryParts[0].enabled=false;
+    assert.doesNotMatch(read(),/本段摘要/);
+    assert.equal((await ui.manual()).ok,true);
+    assert.match(read(),/新消息36/);
+    assert.doesNotMatch(read(),/本段摘要/);
+});
+
+test('archive · short follow-up stays verbatim without a second paid summary, portable cut is exact',async t=>{
+    const {ui,rec,add,read}=archiveFixture(t);
+    add(36);
+    await ui.buildArchive(rec,'part');
+    add(4);
+    ui.ctx.getTokenCountAsync=async text=>text.length;
+    await ui.manual();
+    assert.equal(ui.summarize.mock.callCount(),1);
+    assert.equal(ui.ctx.chat[0].extra.pocket_phone_prefix_count,6);
+    assert.equal(ui.ctx.chat[0].mes.match(/《短信/g).length,34);
+    assert.equal(read().match(/《短信/g).length,34);
+    assert.equal(Branches.importThread(ui.windowPayload(rec),'copy').messages.filter(m=>m.archivedIn).length,6);
+});
+
+test('archive · 2,500 queued bubbles are partitioned once by range before a single atomic write',async t=>{
+    const {ui,rec,add,read}=archiveFixture(t);
+    add(2500);
+    let next=1;
+    ui.summarize.mock.mockImplementation(async text=>{
+        for(const m of text.matchAll(/《短信(\d+)》/g)) assert.equal(Number(m[1]),next++);
+        return '已整理到第'+(next-1)+'条';
+    });
+    assert.equal((await ui.manual()).ok,true);
+    assert.equal(ui.summarize.mock.callCount(),3);
+    assert.equal(next,2471);
+    assert.equal(ui.ctx.chat.length,1);
+    assert.equal(ui.ctx.chat[0].extra.pocket_phone_prefix_count,2470);
+    assert.equal(read().match(/《短信/g).length,30);
+    assert.equal(read().match(/已整理到第/g).length,3);
+    assert.equal(rec.messages.filter(m=>m.ppFloor).length,2500);
+});
+
+test('archive · failure on second chunk keeps all originals pending and writes no partial host row',async t=>{
+    const {ui,rec,add}=archiveFixture(t);
+    add(2500);
+    ui.summarize.mock.mockImplementationOnce(async()=> '第一段');
+    ui.summarize.mock.mockImplementationOnce(async()=>{throw Error('offline')});
+    assert.equal((await ui.manual()).ok,false);
+    assert.equal(ui.ctx.chat.length,0);
+    assert.equal(ui.phoneBatch().messages.length,2500);
+    assert.equal(rec.messages.filter(m=>m.ppFloor || m.ppPart).length,0);
+});
+
+test('ordinary append after opening a 50,000 message thread does not revisit all older roles',t=>{
+    const {ui,rec}=archiveFixture(t);
+    let reads=0;
+    for(let i=0;i<50000;i++) rec.messages.push({get role(){reads++;return 'user'},text:'旧',ts:i+1,ppLocal:true});
+    ui.visit();
+    reads=0;
+    rec.messages.push({role:'char',text:'继续',ts:50001});
+    ui.persistThread();
+    assert.equal(reads,0);
+    assert.equal(rec.messages.at(-1).ppQueued,true);
+});
+
+test('archive · merged floor remains available when the model budget drops intervening history',async t=>{
+    const {ui,rec,add}=archiveFixture(t);
+    ui.ctx.getTokenCountAsync=async()=>1;
+    for(let i=0;i<5;i++){
+        add(12);
+        await ui.manual();
+        ui.visit();
+    }
+    await ui.buildArchive(rec,'part');
+    ui.ctx.getTokenCountAsync=async text=>text.includes('《短信25》')?99999999:1;
+    const prompt=(await ui.build('本次提问')).map(m=>m.content).join('\n');
+    assert.doesNotMatch(prompt,/《短信25》/);
+    assert.equal(prompt.match(/本段摘要/g).length,1);
+    assert.match(prompt,/《短信60》/);
+});
+test('archive · reroll before a new member joined keeps original audience without renewing a grant',t=>{
+    const {ui,source,send,read}=sharedChatFixture(t);
+    const previous=send('最初约定');
+    source.shareGroup='newer';
+    source.group.members.push({name:'小北',profileId:'N'});
+    for (const member of source.group.members) member.aliases=[];
+    const next={text:'新版约定',role:'char',speaker:'林川',speakerId:'Lin',ts:1};
+    ui.stampSharedExperience(source,next,previous);
+    source.messages.splice(0,1,next);
+    assert.equal(next.ppAudience,previous.ppAudience);
+    assert.equal(read(),'');
+    ui.switchToThread(source);
+    assert.doesNotMatch(ui.phoneDataForTurn('你好',1).phoneHistory,/新版约定/);
+});
+
+function assertOpeningHistory(text, scene) {
+    assert.equal(text.split(scene).length, 2);
+    assert.equal(text.split('【开场背景】').length, 2);
+    assert.doesNotMatch(text, /【开场情景设定】/);
+}
+
+for (const branch of [false, true]) for (const mode of ['direct', 'group', 'spectator']) {
+    test('openingScene survives failure and becomes history on the first bubble · ' + (branch ? 'branch ' : 'linked ') + mode, async t => {
+        const ui = setup(t);
+        const rec = branch ? ui.createNewThread({ title: '独立窗口', scene: '长期背景' }) : ui.currentRecord();
+        const direct = mode === 'direct', spectator = mode === 'spectator';
+        const scene = '钟楼刚敲过七下，门口放着一把蓝伞';
+        Object.assign(rec, { direct, spectator, openingScene: scene,
+            group: memberDialog(direct ? ['小林'] : ['小林', '小树']) });
+        const first = () => ui.generateModelReply([], spectator ? { observe: true } : { branchOpening: true });
+        const sent = () => ui.requests.at(-1).messages.map(m => m.content).join('\n');
+        ui.ctx.reply = (direct ? '' : '小林：') + '<msg>你到了吗</msg>';
+        ui.ctx.down = true;
+        await first();
+        assert.equal(rec.openingScene, scene);
+        const failedAttempts = ui.requests.length;
+        assert.ok(failedAttempts > 0);
+        assert.equal(sent().split(scene).length, 2);
+        ui.clearReplyFailures();
+        assert.deepEqual(rec.messages, []);
+
+        ui.ctx.down = false;
+        await first();
+        assert.equal(ui.requests.length, failedAttempts + 1);
+        assert.equal(sent().split(scene).length, 2);
+        assert.match(sent(), /【开场情景设定】/);
+        assert.deepEqual(rec.messages.map(m => [m.role, m.text]), [['char', '你到了吗']]);
+        assert.equal(rec.messages[0].openingContext, scene);
+        assert.equal(Object.hasOwn(rec, 'openingScene'), false);
+
+        if (spectator) await first();
+        else {
+            rec.messages.push({ role: 'user', text: '到了', pending: true, ts: Date.now() });
+            await ui.generateModelReply(['到了']);
+        }
+        assert.equal(ui.requests.length, failedAttempts + 2);
+        assertOpeningHistory(sent(), scene);
+        assert.equal(rec.messages.filter(m => m.openingContext).length, 1);
+        assert.equal(rec.messages.length, spectator ? 2 : 3);
+        if (branch) assert.match(sent(), /长期背景/);
+    });
+}
+
+test('openingScene also applies when the user sends the first text', async t => {
+    const ui = setup(t);
+    const rec = ui.currentRecord();
+    const scene = '咖啡店今天提前打烊';
+    Object.assign(rec, { direct: true, group: memberDialog(['小林']), openingScene: scene });
+    rec.messages.push({ role: 'user', text: '还在吗', pending: true, ts: Date.now() });
+    await ui.generateModelReply(['还在吗']);
+    const sent = ui.requests[0].messages.map(m => m.content).join('\n');
+    assert.equal(sent.split(scene).length, 2);
+    assert.match(sent, /<UserInput>\s*还在吗\s*<\/UserInput>/);
+    assert.deepEqual(rec.messages.map(m => m.text), ['还在吗', '支线回复']);
+    assert.deepEqual(rec.messages.map(m => m.openingContext), [scene, undefined]);
+    assert.equal(Object.hasOwn(rec, 'openingScene'), false);
+    rec.messages.push({ role: 'user', text: '明天见', pending: true, ts: Date.now() });
+    await ui.generateModelReply(['明天见']);
+    assertOpeningHistory(ui.requests.at(-1).messages.map(m => m.content).join('\n'), scene);
+    assert.equal(rec.messages.length, 4);
+});
+
+test('openingScene · direct chat follows global sync and reopens with a single copy of the background', async t => {
+    const { ui, rec, read } = archiveFixture(t);
+    const scene = '火车刚过站，窗边有一张旧车票';
+    Object.assign(rec, { direct: true, group: memberDialog(['小林']), openingScene: scene });
+    assert.equal(ui.phoneSyncAllowed(), true);
+    ui.ctx.getTokenCountAsync = async text => text.length;
+    await ui.generateModelReply([], { branchOpening: true });
+    assert.equal(ui.phoneBatch().messages.length, 1);
+    assert.equal(await ui.prepareThreadChange(), true);
+    assert.equal(ui.ctx.chat.length, 0);
+    assert.equal(await ui.flushPhoneQueue(),true);
+    assert.equal(ui.ctx.chat.length, 1);
+    assertOpeningHistory(ui.ctx.chat[0].mes, scene);
+    assertOpeningHistory(read(), scene);
+    assert.equal(ui.phoneBatch().messages.length, 0);
+
+    const reopened = setup(t, structuredClone(ui.settings));
+    reopened.ctx.chat = structuredClone(ui.ctx.chat);
+    assert.equal(reopened.currentRecord().messages[0].openingContext, scene);
+    assertOpeningHistory((await reopened.build('到哪了')).map(m => m.content).join('\n'), scene);
+    assert.equal(await reopened.prepareThreadChange(), true);
+    assert.equal(reopened.ctx.chat.length, 1);
+});
+
+for (const globalSync of [true, false]) {
+    test('openingScene · direct chat respects explicit or global opt-out · global=' + globalSync, async t => {
+        const { ui, rec } = archiveFixture(t);
+        ui.settings.syncMainChat = globalSync;
+        Object.assign(rec, { direct: true, group: memberDialog(['小林']), openingScene: '刚到图书馆' });
+        if (globalSync) rec.syncMain = false;
+        assert.equal(ui.phoneSyncAllowed(), false);
+        await ui.generateModelReply([], { branchOpening: true });
+        assert.equal(await ui.prepareThreadChange(), true);
+        assert.equal(ui.ctx.chat.length, 0);
+        assert.equal(rec.messages[0].openingContext, '刚到图书馆');
+        assert.equal(rec.messages[0].ppLocal, true);
+    });
+}
+
+test('openingScene · portable direct chat retains the first user bubble and its background through compression', async t => {
+    const { ui, rec } = archiveFixture(t);
+    const scene = '修琴师在收拾工具箱。\n桌上还放着一张旧乐谱。';
+    Object.assign(rec, { direct: true, group: memberDialog(['小林']), openingScene: scene });
+    ui.queueUserMessage({ text: '今天能取琴吗' });
+    await ui.generateModelReply(['今天能取琴吗']);
+    const copy = Branches.importThread(JSON.parse(JSON.stringify(ui.windowPayload(rec))), 'copy');
+    assert.equal(copy.messages.length, 2);
+    assert.deepEqual(copy.messages.map(m => m.openingContext), [scene, undefined]);
+    assert.equal(copy.openingScene, undefined);
+    ui.settings.threadStore[key].threads.push(copy);
+    ui.switchToThread(copy);
+    assertOpeningHistory(ui.phoneDataForTurn('还有多久', 2).phoneHistory, scene);
+    assertOpeningHistory(ui.offlineSnapshot(copy, false).inner, scene);
+    rounds(copy, 2, 17);
+    ui.summarize.mock.mockImplementationOnce(async () => '修琴师收好工具，桌上留有旧乐谱');
+    await ui.compressBranch(copy);
+    assert.equal(ui.summarize.mock.callCount(), 1);
+    assertOpeningHistory(ui.summarize.mock.calls[0].arguments[0], scene);
+    const data = ui.phoneDataForTurn('继续', copy.messages.length);
+    assert.match(data.phoneMemory, /桌上留有旧乐谱/);
+    assert.doesNotMatch(data.phoneHistory, /【开场背景】|今天能取琴吗/);
+    assert.equal(copy.messages[0].openingContext, scene);
+    assert.equal(copy.messages.length, 34);
+});
+
+test('openingScene · linked archive hands the opening to the summary once, preserving its source on export', async t => {
+    const { ui, rec, add, read } = archiveFixture(t);
+    Object.assign(rec, { direct: true, group: memberDialog(['小林']) });
+    add(36);
+    const scene = '渡轮临时改靠西码头';
+    rec.messages[0].openingContext = scene;
+    ui.summarize.mock.mockImplementationOnce(async () => '改在西码头会合');
+    await ui.buildArchive(rec, 'part');
+    assertOpeningHistory(ui.summarize.mock.calls[0].arguments[0], scene);
+    assert.equal((await ui.manual()).ok, true);
+    assert.equal(ui.summarize.mock.callCount(), 1);
+    for (const text of [read(), ui.ctx.chat[0].mes]) {
+        assert.equal(text.split('改在西码头会合').length, 2);
+        assert.ok(!text.includes(scene));
+    }
+    const copy = Branches.importThread(ui.windowPayload(rec), 'copy');
+    assert.equal(copy.messages[0].openingContext, scene);
+    assert.ok(copy.messages[0].archivedIn);
+    assert.equal(Branches.memoryText(copy), '改在西码头会合');
+});
+
+test('openingScene · retry after a failed user-first bundle anchors only its earliest SMS', async t => {
+    const ui = setup(t), rec = ui.currentRecord();
+    const scene = '乐队正在后台调音';
+    Object.assign(rec, { group: memberDialog(['小林', '小树']), openingScene: scene });
+    const inputs = ['小林', '准备好了吗'];
+    for (const text of inputs) ui.queueUserMessage({ text });
+    ui.ctx.down = true;
+    await ui.generateModelReply(inputs);
+    ui.clearReplyFailures();
+    assert.equal(rec.openingScene, scene);
+    assert.deepEqual(rec.messages.map(m => m.openingContext), [undefined, undefined]);
+    ui.ctx.down = false;
+    ui.ctx.reply = '小林：<msg>马上好</msg>';
+    await ui.generateModelReply(inputs);
+    assert.deepEqual(rec.messages.map(m => m.text), [...inputs, '马上好']);
+    assert.deepEqual(rec.messages.map(m => m.openingContext), [scene, undefined, undefined]);
+    assert.equal(Object.hasOwn(rec, 'openingScene'), false);
+    assertOpeningHistory(ui.phoneDataForTurn('好的', 3).phoneHistory, scene);
+});
+
+test('private social arrival queues only when read, labels the host audience and stays out of the group',async t=>{
+    const {ui,source,threads}=activeSocialGroup(t);
+    await ui.generateModelReply(['我想回去']);
+    const room=threads[1];
+    assert.equal(room.messages[0].ppLocal,true);
+    assert.equal(room.messages[0].ppOnRead,true);
+    ui.switchToThread(room);
+    ui.markRoomRead();
+    assert.equal(room.messages[0].ppQueued,true);
+    const prior=ui.ctx.chat.length;
+    assert.equal(await ui.prepareThreadChange(),true);
+    assert.equal(ui.ctx.chat.length,prior);
+    assert.equal(await ui.flushPhoneQueue(),true);
+    const floor=ui.ctx.chat.at(-1);
+    assert.match(floor.mes,/线上私聊 · 用户甲 ↔ 林川.*仅双方知情/);
+    assert.match(floor.mes,/还好吗/);
+    ui.switchToThread(source);
+    assert.doesNotMatch(ui.phoneDataForTurn('好',source.messages.length).mainHistory.map(r=>r.mes).join(''),/还好吗/);
+});
+
+test('opening context stays outside quotes shared with another window before and after import',async t=>{
+    const {ui,source,send,read}=sharedChatFixture(t);
+    ui.switchToThread(source);
+    ui.visit();
+    send('我们到门口了',{openingContext:'场外设定，隐含动机',ppQueued:true});
+    send('你呢',{ppQueued:true});
+    assert.match(read(),/我们到门口了/);
+    assert.doesNotMatch(read(),/场外设定/);
+    await ui.manual();
+    assert.match(ui.ctx.chat.at(-1).mes,/当时在场为用户甲、林川、小满/);
+    assert.match(ui.ctx.chat.at(-1).mes,/【开场背景】场外设定/);
+    assert.match(read(),/我们到门口了/);
+    assert.doesNotMatch(read(),/场外设定/);
+});
+
+test('new group offers contacts without preselecting or including the player', t=>{
+    const ui=setup(t);
+    const members=[];
+    ui.currentRecord().group={members};
+    assert.deepEqual(ui.roomPicker().saved,[]);
+    members.push({name:'用户甲',aliases:[],profileId:'me'});
+    assert.deepEqual(ui.roomPicker().saved,[]);
+    members.push({name:'林川',aliases:[],profileId:'lin'});
+    const picker=ui.roomPicker();
+    assert.ok(!picker.selectSaved);
+    assert.deepEqual(picker.saved.map(m=>m.profileId),['lin']);
+    members.push({name:'小满',aliases:[],profileId:'man'});
+    assert.equal(ui.roomPicker().saved.length,2);
+    assert.ok(!ui.roomPicker([]).selectSaved);
+});
+
+for (const branch of [false, true]) {
+    test('participant picker reuses only the exact audience in the same ' + (branch ? 'source branch' : 'main chat'), t => {
+        const ui = setup(t);
+        const rooms = ui.settings.threadStore[key].threads;
+        const source = { id: 'a', messages: [], group: memberDialog(['林川', '小满', '小北']),
+            ...(branch ? { kind: 'branch', mainChatId: '' } : { mainChatId: 'main-a' }) };
+        rooms.push(source);
+        const [lin, man, bei] = source.group.members;
+        const scope = branch ? { kind: 'branch', peerSourceId: 'a', mainChatId: '' } : { mainChatId: 'main-a' };
+        const other = branch ? { ...scope, peerSourceId: 'b' } : { mainChatId: 'main-b' };
+        const wrongKind = branch ? { mainChatId: 'main-a', peerSourceId: 'a' }
+            : { kind: 'branch', mainChatId: '', peerSourceId: 'a' };
+        const find = (members, spectator) => ui.findParticipantRoom(key, source, members, spectator);
+        for (const spectator of [false, true]) {
+            const members = spectator ? [lin, man] : [lin];
+            const type = spectator ? { spectator: true } : { direct: true };
+            const add = (id, people, where = scope, flags = type) => {
+                const room = { id: id + '-' + spectator, messages: [], ...where, ...flags,
+                    group: { members: structuredClone(people), locked: true } };
+                rooms.push(room);
+                return room;
+            };
+            add('ordinary', members, scope, {});
+            add('other', members, other);
+            add('wrong-kind', members, wrongKind);
+            add('namesake', [{ ...lin, profileId: 'different-person' }, ...members.slice(1)]);
+            add('extra', [...members, bei]);
+            if (branch) add('unrelated', members, { kind: 'branch', mainChatId: '' });
+            assert.equal(find(members, spectator), undefined);
+            const expected = add('exact', members.map(m => ({ ...m, name: m.name + '旧称' })).reverse());
+            assert.equal(find(members, spectator), expected);
+            assert.equal(find([bei], false), undefined);
+            if (spectator) {
+                assert.equal(find([man, lin], true), expected);
+                assert.equal(find([lin, bei], true), undefined);
+            }
+        }
+    });
+}
+
+test('untouched linked group gets preset social rules by default, routes before peeking and retires all recipients', async t=>{
+    const {ui,source,threads}=activeSocialGroup(t,{socialEnabled:undefined,socialCreate:undefined,socialPersona:undefined,socialRoster:undefined});
+    assert.match(ui.socialWindowOptions(source),/pp-social-out" checked/);
+    assert.match(ui.socialWindowOptions(source),/pp-social-create" checked/);
+    const original=structuredClone(ui.cfg);
+    ui.ctx.reply='林川：<msg>早点休息。</msg>\n<social>'+JSON.stringify([
+        {members:['林川'],player:true,lines:[{from:'林川',text:'回去了吗？'}]},
+        {members:['小满','林川'],player:false,lines:[{from:'小满',text:'你去问问。'},{from:'林川',text:'好。'}]},
+        {members:['林川','小满'],player:false,lines:[{from:'林川',text:'不应重复'}]},
+    ])+'</social>';
+    await ui.generateModelReply(['我想回去']);
+    assert.equal(ui.requests.length,1);
+    const prompt=ui.requests[0].messages.map(m=>m.content).join('\n');
+    assert.equal(prompt.split('【人物往来 · 公开与私下】').length,2);
+    assert.equal(prompt.split('【可选的群外联系】').length,2);
+    assert.equal(prompt.split('自主社交是已启用的附加内容').length,2);
+    assert.match(prompt,/<social><\/social>/);
+    assert.match(prompt,/<私聊 对象="林川">/);
+    assert.match(prompt,/<互聊 成员="林川、小满">/);
+    assert.doesNotMatch(prompt,/JSON数组|"player"|"members"|"lines"/);
+    assert.equal(source.socialCreate,true);
+    assert.equal(threads.length,3);
+    const [,dm,peek]=threads;
+    assert.equal(dm.messages[0].text,'回去了吗？');
+    assert.equal(peek.spectator,true);
+    assert.equal(peek.unreadCount,2);
+    assert.equal(peek.syncMain,false);
+    assert.equal(ui.currentRecord(),source);
+    assert.deepEqual(ui.cfg,original);
+    ui.deleteBubbleAt(1);
+    assert.equal(dm.messages.length,0);
+    assert.equal(peek.messages.length,0);
+});
+
+test('the editable social entry replaces default prose, and turning it off suppresses both rules and dispatch', async t=>{
+    const {ui,threads}=activeSocialGroup(t);
+    const preset=ui.settings.phonePresets['📱 sample'];
+    Groups.social.saveEntry(preset,true,'自定义私下联系测试');
+    ui.ctx.reply='林川：<msg>好的</msg>\n<social>[]</social>';
+    await ui.generateModelReply(['我想回去']);
+    const body=ui.requests[0].messages.map(m=>m.content).join('\n');
+    assert.match(body,/自定义私下联系测试/);
+    assert.doesNotMatch(body,/【人物往来 · 公开与私下】/);
+    assert.equal(threads.length,1);
+    Groups.social.saveEntry(preset,false,'自定义私下联系测试');
+    threads[0].messages.push({role:'user',text:'下一轮',pending:true,ts:999});
+    ui.ctx.reply='林川：<msg>回来了</msg>\n<social>[{"members":["林川"],"player":true,"lines":[{"from":"林川","text":"额外消息"}]}]</social>';
+    await ui.generateModelReply(['下一轮']);
+    assert.equal(ui.requests.length,2);
+    assert.doesNotMatch(ui.requests[1].messages.map(m=>m.content).join('\n'),/自定义私下联系测试|<social>|自主社交是已启用/);
+    assert.equal(threads.length,1);
+    assert.equal(threads[0].messages.at(-1).text,'回来了');
+});
+
+test('a linked direct message can prompt its own actor to contact a peer in the same save',async t=>{
+    const {ui,source,threads}=activeSocialGroup(t);
+    source.messages=[];
+    const dm={id:'dm',mainChatId:'main-a',direct:true,group:{members:[structuredClone(source.group.members[0])],translate:true},
+        messages:[{role:'user',text:'有空吗',pending:true,ts:12}]};
+    threads.push(dm);
+    ui.switchToThread(dm);
+    ui.ctx.reply='<msg>马上</msg>\n<social>[{"members":["小满","林川"],"player":false,"lines":[{"from":"林川","text":"Hi<i18n>嗨</i18n>"}]}]</social>';
+    await ui.generateModelReply(['有空吗']);
+    assert.equal(ui.requests.length,1);
+    assert.equal(threads.length,3);
+    assert.equal(dm.messages.at(-1).text,'马上');
+    assert.equal(threads[2].messages[0].text,'Hi<i18n>嗨</i18n>');
+    assert.equal(threads[2].spectator,true);
+    assert.equal(threads[2].unreadCount,1);
+    assert.equal(source.messages.length,0);
+});
+
+test('omitting the optional entry for context space also drops the group reminder and retains the normal message',async t=>{
+    const {ui,threads,source}=activeSocialGroup(t);
+    ui.ctx.getTokenCountAsync=async text=>text.includes('【可选的群外联系】')?99999999:100;
+    await ui.generateModelReply(['我想回去']);
+    assert.equal(ui.requests.length,1);
+    assert.doesNotMatch(ui.requests[0].messages.map(m=>m.content).join('\n'),/人物往来|<social>|自主社交是已启用/);
+    assert.equal(threads.length,1);
+    assert.equal(source.messages.at(-1).text,'早点休息。');
+});
+
+test('private inbox, reopen, send and acknowledgement all respect the receiving identity', async t=>{
+    const {ui,source,threads}=activeSocialGroup(t);
+    ui.settings.syncMainChat=true;
+    await ui.generateModelReply(['我想回去']);
+    const dm=threads[1];
+    assert.equal(dm.messages[0].ppOnRead,true);
+    ui.ctx.name1='用户乙';
+    assert.equal(ui.findParticipantRoom(key,source,[source.group.members[0]],false),undefined);
+    assert.equal(ui.switchToThread(dm),false);
+    assert.ok(!ui.listCharacterThreads().includes(dm));
+    ui.ctx.name1='用户甲';
+    assert.ok(ui.switchToThread(dm));
+    ui.ctx.name1='用户乙';
+    ui.markRoomRead();
+    assert.equal(dm.unreadCount,1);
+    assert.equal((await ui.manual()).ok,false);
+    assert.throws(()=>ui.phoneDataForTurn('消息',1),/身份/);
+    ui.ctx.name1='用户甲';
+    ui.markRoomRead();
+    assert.ok((await ui.manual()).ok);
+    assert.match(ui.ctx.chat.at(-1).mes,/用户甲 ↔ 林川/);
+});
+
+test('different owners of a bound main contact never reuse main summaries or delivery cursors', t=>{
+    const ui=setup(t),old=ui.currentRecord();
+    Object.assign(old,{contactId:'p1',socialPersona:'name:用户甲'});
+    ui.setPhoneMemorySummary('甲的旧记忆');
+    ui.getPhoneImportState().lastMsgTs=17;
+    ui.ctx.name1='用户乙';
+    ui.loadThread({connect:true});
+    assert.notEqual(ui.currentRecord(),old);
+    assert.equal(ui.getPhoneMemorySummary(),'');
+    assert.equal(ui.getPhoneImportState().lastMsgTs,0);
+    ui.setPhoneMemorySummary('乙的新记忆');
+    ui.ctx.name1='用户甲';
+    ui.loadThread({connect:true});
+    assert.equal(ui.getPhoneMemorySummary(),'甲的旧记忆');
+    assert.equal(ui.getPhoneImportState().lastMsgTs,17);
+});
+
+test('late join across 90 bubbles keeps separate audiences, eligible raw tail and no hidden duplicates',async t=>{
+    const {ui,rec,add,read}=archiveFixture(t);
+    rec.group=memberDialog(['甲一','乙二']);
+    for(let i=1;i<=90;i++){
+        if(i===41) rec.group.members.push({name:'新成员',aliases:[],profileId:'new'});
+        add(1);
+        ui.stampSharedExperience(rec,rec.messages.at(-1));
+    }
+    assert.ok((await ui.manual()).ok);
+    assert.equal(ui.ctx.chat.length,2);
+    assert.doesNotMatch(ui.ctx.chat[0].mes,/新成员/);
+    assert.match(ui.ctx.chat[1].mes,/新成员/);
+    const text=read();
+    assert.equal((text.match(/本段摘要/g)||[]).length,1);
+    for(let i=1;i<=90;i++)assert.equal(text.split('《短信'+i+'》').length-1,Number(i>60));
+    await ui.manual();
+    assert.equal(ui.ctx.chat.length,2);
+    assert.equal(rec.messages.length,90);
+});
+
+test('legacy mixed floor only recovers exact visible lines and respects host hiding or deletion',t=>{
+    const {ui,rec,read}=archiveFixture(t);
+    rec.group=memberDialog(['林川','小满']);
+    for(const text of ['旧口令','新集合点']){
+        if(rec.messages.length)rec.group.members.push({name:'小北',profileId:'new'});
+        const m={role:'char',speaker:'林川',speakerId:'peer-0',text,ts:10,ppFloor:'mixed'};
+        ui.stampSharedExperience(rec,m);
+        rec.messages.push(m);
+    }
+    const row={mes:'<phone>\n林川: 旧口令\n林川: 新集合点\n</phone>',extra:{pocket_phone_import:true,
+        pocket_phone_batch:'mixed',pocket_phone_thread:rec.id,pocket_phone_count:2,pocket_phone_import_mode:'raw'}};
+    ui.ctx.chat.push(row);
+    assert.match(read(),/新集合点/);
+    assert.doesNotMatch(read(),/旧口令/);
+    row.is_system=true;
+    assert.doesNotMatch(read(),/旧口令|新集合点/);
+    row.is_system=false;
+    row.mes=row.mes.replace('新集合点','手改的新地点');
+    assert.doesNotMatch(read(),/旧口令|新集合点/);
+    ui.ctx.chat.length=0;
+    assert.doesNotMatch(read(),/旧口令|新集合点/);
+});
+
+test('failed save followed by local deletion rebuilds in place, without resurrecting a removed line',async t=>{
+    const {ui,rec,read,add}=archiveFixture(t);
+    add(2);
+    ui.ctx.getRequestHeaders=()=>({});
+    ui.ctx.saveChat.mock.mockImplementationOnce(async()=>false);
+    assert.equal((await ui.manual()).ok,false);
+    ui.deleteBubbleAt(0);
+    assert.doesNotMatch(read(),/《短信1》/);
+    assert.match(read(),/《短信2》/);
+    assert.ok((await ui.manual()).ok);
+    assert.equal(rec.pendingReceipt,undefined);
+    assert.equal(ui.ctx.chat.length,1);
+    assert.doesNotMatch(ui.ctx.chat[0].mes,/《短信1》/);
+    assert.equal(read().split('《短信2》').length,2);
+});
+
+test('readback with matching IDs but empty or concurrently edited text does not commit or overwrite',async t=>{
+    const {ui,add}=archiveFixture(t);
+    add(2);
+    ui.ctx.getRequestHeaders=()=>({});
+    ui.ctx.saveChat.mock.mockImplementationOnce(async()=>{
+        ui.ctx.readBack=structuredClone(ui.ctx.chat);
+        ui.ctx.readBack[0].mes='';
+        return true;
+    });
+    assert.equal((await ui.manual()).ok,false);
+    assert.equal(ui.phoneBatch().messages.length,2);
+    ui.ctx.readBack[0].mes='酒馆里刚改的字';
+    assert.equal((await ui.manual()).ok,false);
+    assert.equal(ui.ctx.saveChat.mock.callCount(),1);
+    assert.equal(ui.phoneBatch().messages.length,2);
+});
+
+test('opening draft round-trips before the first turn, and never replays over committed background',t=>{
+    const ui=setup(t),rec=ui.currentRecord();
+    Object.assign(rec,{group:memberDialog(['小林','小树']),openingScene:'第一次见面'});
+    const copy=()=>Branches.importThread(ui.windowPayload(rec),'copy');
+    assert.equal(copy().openingScene,'第一次见面');
+    rec.messages.push({role:'char',text:'早',speaker:'小林',ts:12,openingContext:'第一次见面'});
+    assert.equal(copy().openingScene,undefined);
+    assert.equal(copy().messages[0].openingContext,'第一次见面');
+});
+
+test('large groups keep a bounded route list and rotate private slots across turns',t=>{
+    const ui=setup(t),r=ui.currentRecord();
+    r.group=memberDialog(Array.from({length:18},(_,i)=>'成员'+i));
+    const singles=new Set();
+    for(let i=0;i<18;i++){
+        r.messages.push({role:'user',text:'下一轮',ts:i+1});
+        const plan=ui.socialPlan(r);
+        assert.equal(plan.routes.length,16);
+        assert.equal(new Set(plan.routes.flatMap(route=>route.actors.map(m=>m.profileId))).size,18);
+        for(const route of plan.routes)if(route.actors.length===1)singles.add(route.actors[0].profileId);
+        assert.equal(plan.prompt,ui.socialPlan(r).prompt);
+    }
+    assert.equal(singles.size,18);
+});
+
+test('same-story member picker, unique aliases, and duplicate destinations',t=>{
+    const ui=setup(t),rec=ui.currentRecord(),bag=ui.settings.threadStore[key];
+    rec.group=memberDialog(['林川','小满']);
+    rec.group.members[0].aliases=['川哥'];
+    ui.bindMember(rec.group,'林川',true);
+    bag.threads.push({id:'outside',mainChatId:'main-b',messages:[],group:memberDialog(['外档人员'])});
+    assert.deepEqual(ui.roomPicker().saved.map(m=>m.name).sort(),['林川','小满'].sort());
+    assert.equal(ui.bindMember({members:[]},'川哥',true).profileId,'peer-0');
+    for (const id of ['a','b']) bag.threads.push({id,mainChatId:rec.mainChatId,direct:true,messages:[],group:memberDialog(['林川'])});
+    assert.equal(ui.findParticipantRoom(key,rec,[rec.group.members[0]],false),undefined);
+});
+
+test('rich side conversations share one request, keep per-room cards and sync only actual read SMS', async t=>{
+    const {ui,source,threads}=activeSocialGroup(t);
+    ui.settings.stickerPacks=[{name:'测试包',items:[{meaning:'撑伞',url:'https://example.test/umbrella.png'}]}];
+    ui.ctx.reply=[
+        '<thinking>群里在告别。</thinking>','<心理话>林川：还有人没走。</心理话>','林川：<msg>路上小心</msg>',
+        '<social>','<私聊 对象="林川">','<thinking>私下等她。</thinking>','<心理话>想一起走。</心理话>',
+        '<表情>撑伞</表情>','<ima>车站口的伞</ima>','<voice>我等你</voice>','<msg>别走远</msg>','</私聊>',
+        '<互聊 成员="林川、小满">','<心理话>小满：放心了。</心理话>','小满：<msg>伞带了吗</msg>','林川：<voice>带了</voice>','</互聊>','</social>'
+    ].join('\n');
+    await ui.generateModelReply(['我想回去']);
+    assert.equal(ui.requests.length,1);
+    assert.equal(threads.length,3);
+    const [,dm,pair]=threads;
+    assert.equal(source.messages.length,2);
+    assert.equal(source.messages[1].thinking,'群里在告别。');
+    assert.equal(source.messages[1].heart,'林川：还有人没走。');
+    assert.deepEqual(dm.messages.map(m=>m.role),['sticker','photo','voice','char']);
+    assert.equal(dm.messages[0].stickerUrl,'https://example.test/umbrella.png');
+    assert.equal(dm.unreadCount,4);
+    assert.equal(pair.unreadCount,2);
+    assert.equal(pair.messages[0].heart,'小满：放心了。');
+    assert.equal(dm.messages[0].heart,'想一起走。');
+    assert.equal(dm.messages[0].thinking,'私下等她。');
+    assert.equal(pair.messages[1].speakerId,'a');
+    assert.equal(pair.messages[1].role,'voice');
+    assert.ok(pair.messages.every(m=>m.ppLocal && !m.ppOnRead));
+    assert.ok(dm.messages.every(m=>m.ppOnRead && m.ppLocal && m.socialOrigin===source.messages[1].replyGroupId));
+    ui.switchToThread(dm);
+    assert.match(ui.renderThinkChrome(dm.messages[0]),/心理话/);
+    assert.match(ui.renderBubbleInnerHtml(dm.messages[0]),/umbrella\.png/);
+    ui.markRoomRead();
+    const prior=ui.ctx.chat.length;
+    assert.equal(await ui.prepareThreadChange(),true);
+    assert.equal(ui.ctx.chat.length,prior);
+    assert.equal(await ui.flushPhoneQueue(),true);
+    const floor=ui.ctx.chat.at(-1).mes;
+    assert.match(floor,/线上私聊 · 用户甲 ↔ 林川.*仅双方知情/);
+    for(const s of ['[表情] 撑伞','[照片] 车站口的伞','[语音] 我等你','别走远'])assert.ok(floor.includes(s),floor);
+    assert.doesNotMatch(floor,/想一起走|私下等她|放心了|伞带了吗|<social>|<私聊|umbrella/);
+    ui.switchToThread(source);
+    assert.doesNotMatch(ui.phoneDataForTurn('好',source.messages.length).mainHistory.map(r=>r.mes).join(''),/车站口的伞|我等你|别走远/);
+});
+
+test('peer-only arrivals leave a peek shortcut only in the source room and never show a private banner', async t=>{
+    const {ui,source,threads}=activeSocialGroup(t);
+    ui.ctx.reply='林川：<msg>明天见</msg>\n<social><互聊 成员="林川、小满">林川：<msg>你带相机吗</msg></互聊></social>';
+    await ui.generateModelReply(['我想回去']);
+    const pair = threads[1];
+    assert.equal(pair.spectator,true);
+    assert.deepEqual(ui.unreadPeeks(source),[pair]);
+    assert.deepEqual(ui.unreadPeeks({...source,id:'other',messages:[]}),[]);
+    assert.deepEqual(ui.unreadPeeks({...source,mainChatId:'other'}),[]);
+    assert.deepEqual(ui.unreadPeeks(pair),[]);
+    ui.ctx.name1='用户乙';
+    assert.deepEqual(ui.unreadPeeks(source),[]);
+    ui.ctx.name1='用户甲';
+    const original=ui.doc.getElementById;
+    ui.doc.getElementById=id=>{
+        assert.notEqual(id,'pp-inbox-alerts');
+        return original(id);
+    };
+    ui.showInboxNotice(source,pair);
+    ui.doc.getElementById=original;
+    assert.equal(pair.unreadCount,1);
+    ui.switchToThread(pair);
+    ui.markRoomRead();
+    assert.deepEqual(ui.unreadPeeks(source),[]);
+    assert.equal(ui.requests.length,1);
+});
+
+test('empty group learns names only from signed bubbles in one opening, not from thoughts or the user', async t=>{
+    const ui=setup(t);
+    const rec=ui.currentRecord();
+    rec.group={members:[],fromSignatures:true,locked:false,translate:false};
+    ui.ctx.reply='<thinking>路人：不会出场</thinking>\n用户甲：<msg>忽略我</msg>\n旁白：<msg>说明</msg>\n林川：<msg>小满也在吗</msg>\n小满：<msg>在呢</msg>';
+    await ui.generateModelReply([],{branchOpening:true});
+    assert.equal(ui.requests.length,1);
+    assert.match(JSON.stringify(ui.requests[0].messages),/角色本名署名/);
+    assert.deepEqual(rec.group.members.map(m=>m.name),['林川','小满']);
+    assert.ok(rec.group.members.every(m=>m.profileId));
+    assert.deepEqual(rec.messages.map(m=>m.speaker),['林川','小满']);
+    assert.equal(Groups.portable(rec.group).fromSignatures,true);
+});
+
+test('member preview reads only card books, including untriggered entries, ignoring disabled, unrelated and excluded ones',async t=>{
+    const ui=setup(t);
+    ui.ctx.characters[0].data={extensions:{world:'本卡'}};
+    ui.ctx.worldSettings={world_info:{charLore:[{name:'card',extraBooks:['附加','本卡']},{name:'other',extraBooks:['另一张卡']}] }};
+    const read=[];
+    ui.ctx.loadWorldInfo=async name=>{
+        read.push(name);
+        return {entries:[
+            {comment:'可选',key:['生僻名'],content:name+'剧情'},
+            {content:'已禁用',disable:true},{content:'不触发',characterFilter:{names:['card'],isExclude:true}},
+            {content:'另一人',characterFilter:{tags:['其他标签']}},{content:'@@dont_activate\n隐藏资料'},
+        ]};
+    };
+    const books=await ui.memberScanBooks();
+    assert.deepEqual(read,['本卡','附加']);
+    assert.deepEqual(books.flatMap(b=>b.entries.map(e=>e.data.content)),['本卡剧情','附加剧情']);
+    assert.equal(ui.requests.length,0);
+    ui.ctx.loadWorldInfo=async()=>null;
+    await assert.rejects(ui.memberScanBooks);
+    assert.equal(ui.requests.length,0);
+});
+
+test('preview respects unchecked sources, isolated chats and history limits and sends only the preview on consent',async t=>{
+    const ui=setup(t);
+    ui.ctx.chat=[...Array.from({length:14},(_,i)=>({mes:'楼层'+i})), {mes:'丢弃前缀'+'好'.repeat(1200)},
+        {is_system:true,mes:'系统'}, {mes:'写回',extra:{pocket_phone_import:true}}, {mes:'备注',extra:{type:'comment'}}];
+    const plan=ui.roomPicker([],()=> '出游群').preview({world:[{keys:['林川'],content:'林川和小满'}]});
+    const body=JSON.parse(plan.messages[1].content);
+    assert.equal(plan.model,'test');
+    assert.equal(plan.historyCount,12);
+    assert.equal(body.description,'一名修琴师');
+    assert.equal(body.scenario,'主线剧情');
+    assert.ok(body.history.startsWith('楼层3\n'));
+    assert.doesNotMatch(body.history,/丢弃前缀|系统|写回|备注/);
+    assert.equal(body.world[0].content,'林川和小满');
+    const noCard=ui.memberScanPlan(true,'出游群',{persona:false,recent:false});
+    assert.deepEqual(JSON.parse(noCard.messages[1].content),{user:'用户甲',scene:'出游群'});
+    const separate=ui.memberScanPlan(false,'新群');
+    assert.doesNotMatch(separate.messages[1].content,/history|scenario|主线剧情|world/);
+    assert.equal(ui.requests.length,0);
+    ui.ctx.reply='[{"name":"林川"}]';
+    assert.equal(await ui.identifyGroupMembers(new AbortController().signal,plan),ui.ctx.reply);
+    assert.equal(ui.requests.length,1);
+    assert.deepEqual(ui.requests[0].messages,plan.messages);
+    assert.equal(ui.requests[0].model,plan.model);
+});
+
+test('avatar opens a silent private chat and reuses the same contact without copying the group remark',async t=>{
+    const {ui,source,threads}=activeSocialGroup(t);
+    source.messages.length=0;
+    const m=source.group.members[0];
+    m.remark='我的本地备注';
+    m.language='ja';
+    m.aliases=['小林'];
+    await ui.openPeerRoom(source,[m]);
+    const peer=ui.currentRecord();
+    assert.ok(peer.direct);
+    assert.equal(peer.group.members[0].profileId,m.profileId);
+    assert.equal(peer.group.members[0].language,'ja');
+    assert.equal(peer.group.members[0].remark,undefined);
+    assert.deepEqual(peer.sessionSources,[source.id]);
+    assert.deepEqual(peer.messages,[]);
+    ui.switchToThread(source);
+    await ui.openPeerRoom(source,[m]);
+    assert.equal(ui.currentRecord(),peer);
+    assert.equal(threads.length,2);
+    assert.equal(ui.requests.length,0);
+});
+
+test('window removal preserves children, clears dangling links and does not flush pending messages',t=>{
+    const {ui,source,threads}=activeSocialGroup(t);
+    const peer={id:'d',direct:true,group:{members:[source.group.members[0]],summary:'保留摘要'},
+        mainChatId:'main-a',listParentId:source.id,sessionSources:[source.id,'keep'],messages:[{role:'char',text:'保留私聊'}]};
+    threads.push(peer);
+    const bag=ui.settings.threadStore[key];
+    bag.homeRoomId=bag.homeRootId=source.id;
+    const chat=structuredClone(ui.ctx.chat);
+    assert.equal(ui.removeWindow(source),true);
+    assert.equal(ui.removeWindow(source),false);
+    assert.equal(ui.currentRecord(),undefined);
+    assert.equal(bag.homeRoomId,undefined);
+    assert.equal(bag.homeRootId,undefined);
+    assert.deepEqual(threads,[peer]);
+    assert.equal(peer.listParentId,undefined);
+    assert.deepEqual(peer.sessionSources,['keep']);
+    assert.equal(peer.messages[0].text,'保留私聊');
+    assert.equal(peer.group.summary,'保留摘要');
+    assert.deepEqual(ui.ctx.chat,chat);
+    assert.equal(ui.ctx.saveChat.mock.callCount(),0);
+    assert.equal(ui.requests.length,0);
+});
+
+test('deleting a single side window never deletes a second delivery or crosses persona boundaries',t=>{
+    const {ui,source,threads}=activeSocialGroup(t);
+    const child={id:'d',mainChatId:'main-a',direct:true,ownerPersona:'name:不同用户',group:{members:[]},messages:[]};
+    threads.push(child);
+    source.messages[0].socialChild=[{id:'d',origin:'private'},{id:'watch',origin:'other'}];
+    assert.equal(ui.removeWindow(child),false);
+    child.ownerPersona=ui.sharedPersona();
+    assert.equal(ui.removeWindow(child),true);
+    assert.equal(ui.currentRecord(),source);
+    assert.deepEqual(source.messages[0].socialChild,{id:'watch',origin:'other'});
+});
+
+test('deleting the last linked phone window removes only its local summary and leaves main floors untouched',t=>{
+    const ui=setup(t);
+    const main=ui.currentRecord();
+    main.messages.push({role:'char',text:'仅在手机'});
+    ui.setPhoneMemorySummary('旧窗口摘要');
+    const ov=ui.settings.characterOverrides[key];
+    ov.memoryByChat.other='其他摘要';
+    ov.importStateByChat={'main-a':{lastMsgTs:2},other:{lastMsgTs:3}};
+    const before=structuredClone(ui.ctx.chat);
+    assert.ok(ui.removeWindow(main));
+    assert.deepEqual(ov.memoryByChat,{other:'其他摘要'});
+    assert.deepEqual(ov.importStateByChat,{other:{lastMsgTs:3}});
+    assert.deepEqual(ui.ctx.chat,before);
+    ui.loadThread({connect:true});
+    assert.notEqual(ui.currentRecord().id,main.id);
+    assert.ok(ui.currentRecord().separateMain);
+    assert.equal(ui.getPhoneMemorySummary(),'');
+    assert.deepEqual(ui.currentRecord().messages,[]);
+});
+
+async function linkedPrivateVisit(t) {
+    const {ui,source,threads}=activeSocialGroup(t);
+    source.messages.length=0;
+    ui.ctx.getTokenCountAsync=async text=>text.length;
+    const add=(text,ts,extra={})=>{
+        const m={role:'user',text,ts,...extra};
+        ui.stampSharedExperience(ui.currentRecord(),m);
+        ui.currentRecord().messages.push(m);
+        ui.persistThread();
+        return m;
+    };
+    add('出发前集合',21,{role:'char',speaker:'林川',speakerId:'a'});
+    const go=async rec=>{
+        await ui.resumeWindow(rec);
+        assert.equal(ui.currentRecord(),rec);
+    };
+    await ui.openPeerRoom(source,[source.group.members[0]]);
+    const dm=ui.currentRecord();
+    assert.ok(dm.direct);
+    assert.equal(ui.ctx.chat.length,1);
+    assert.equal(ui.ctx.saveChat.mock.callCount(),0);
+    return {ui,source,dm,threads,go,add};
+}
+
+test('return to group retains role-only private context before and after a single chronological flush',async t=>{
+    const {ui,source,dm,add,go}=await linkedPrivateVisit(t);
+    add('小门等你',22,{role:'char',speaker:'林川',speakerId:'a',socialOrigin:'a',heart:'不给看想法'});
+    add('带上票',23,{role:'voice',speaker:'林川',speakerId:'a',socialOrigin:'b',thinking:'不给看推理'});
+    add('我答应了',24);
+    add('未接电话提示',25,{role:'char',callId:'missed1',status:'missed'});
+    await go(source);
+    assert.equal(ui.ctx.saveChat.mock.callCount(),0);
+    assert.equal(ui.ctx.chat.length,1);
+    const check=async()=>{
+        const data=ui.phoneDataForTurn('等多久',source.messages.length);
+        const publicData=JSON.stringify([data.mainHistory,data.scanHistory,data.sharedMemory,data.phoneHistory,data.phoneMemory,data.smsTail]);
+        assert.doesNotMatch(publicData,/小门等你|我答应了|带上票|未接电话提示/);
+        const sent=await ui.build('等多久');
+        const text=sent.map(m=>m.content).join('\n');
+        assert.equal(text.split('出发前集合').length,2);
+        assert.equal(text.split('小门等你').length,2);
+        assert.match(text,/仅林川与用户甲知情的私聊[\s\S]*小满未参与[\s\S]*小门等你[\s\S]*带上票[\s\S]*我答应了[\s\S]*未接电话提示[\s\S]*等多久/);
+        assert.doesNotMatch(text,/不给看想法|不给看推理|以下回到线下/);
+        assert.equal(sent.at(-1).role,'user');
+    };
+    await check();
+    add('群里新进展',26);
+    await go(dm);
+    assert.equal(ui.ctx.chat.length,1);
+    assert.doesNotMatch((await ui.build('私聊新话题')).map(m=>m.content).join('\n'),/出发前集合|群里新进展/);
+    await go(source);
+    assert.equal(ui.ctx.chat.length,1);
+    await ui.closePhone();
+    const rows=ui.ctx.chat.slice(1);
+    assert.deepEqual(rows.map(r=>r.extra.pocket_phone_thread),[source.id,dm.id,source.id]);
+    assert.deepEqual(rows.map(r=>r.extra.pocket_phone_count),[1,4,1]);
+    assert.match(rows[1].mes,/仅双方知情[\s\S]*小门等你[\s\S]*我答应了[\s\S]*以下回到线下/);
+    assert.doesNotMatch(rows[0].mes+rows[2].mes,/小门等你|我答应了/);
+    assert.equal(ui.currentRecord(),source);
+    await check();
+    await ui.closePhone();
+    assert.equal(ui.ctx.chat.length,4);
+    assert.equal(ui.requests.length,0);
+});
+
+test('same-time interleaving and interrupted exit retry stay ordered without duplicate delivery',async t=>{
+    const {ui,source,dm,add,go}=await linkedPrivateVisit(t);
+    add('第二段',21);
+    await go(source);
+    add('第三段',21);
+    await go(dm);
+    add('第四段',21);
+    ui.ctx.saveChat.mock.mockImplementationOnce(async()=>true);
+    ui.ctx.saveChat.mock.mockImplementationOnce(async()=>false,1);
+    assert.equal(await ui.flushPhoneQueue(),false);
+    assert.equal(ui.ctx.chat.length,3);
+    assert.equal(ui.currentRecord(),dm);
+    const retry=setup(t,structuredClone(ui.settings));
+    retry.ctx.chat=structuredClone(ui.ctx.chat);
+    assert.equal(await retry.flushPhoneQueue(),true);
+    const rows=retry.ctx.chat.slice(1);
+    assert.deepEqual(rows.map(r=>r.extra.pocket_phone_thread),[source.id,dm.id,source.id,dm.id]);
+    assert.deepEqual(rows.map(r=>r.mes.split('<phone>\n')[1].split('\n')[0].split(': ').at(-1)),['出发前集合','第二段','第三段','第四段']);
+    assert.equal(retry.ctx.chat.length,5);
+});
+
+test('personal snippets stay scoped to the original group, member, persona, host and visible messages',async t=>{
+    const {ui,source,dm,threads,add,go}=await linkedPrivateVisit(t);
+    const line=add('旧约定密语',25);
+    add('撤回不能看',26,{recall:'hidden'});
+    add('待核对不能看',27,{socialReview:true});
+    add('未读不能看',28,{role:'char',ppOnRead:true,ppLocal:true});
+    dm.unreadCount=1;
+    await go(source);
+    const read=()=>ui.phoneDataForTurn('下一条',ui.currentRecord().messages.length).memberMemories.join('\n');
+    assert.match(read(),/旧约定密语/);
+    assert.doesNotMatch(read(),/不能看/);
+    const initial=ui.phoneDataForTurn('下一条',source.messages.length);
+    dm.rememberPrivate=false;
+    assert.equal(read(),'');
+    assert.throws(()=>ui.checkSharedExperience({...initial,memberUsed:1}),/记忆已变化/);
+    delete dm.rememberPrivate;
+    source.rememberPrivate=false;assert.equal(read(),'');delete source.rememberPrivate;
+    dm.ownerPersona='name:别人';assert.equal(read(),'');dm.ownerPersona=ui.sharedPersona();
+    dm.mainChatId='other';assert.equal(read(),'');dm.mainChatId=source.mainChatId;
+    source.group.members[0].profileId='changed';assert.equal(read(),'');source.group.members[0].profileId='a';
+    assert.deepEqual(ui.phoneDataForTurn('重生成',0).memberMemories,[]);
+    const sibling={...structuredClone(source),id:'sibling',messages:[]};
+    threads.push(sibling);
+    dm.sessionSources.push(sibling.id);
+    await go(sibling);
+    assert.equal(read(),'');
+    await go(dm);
+    ui.markRoomRead();
+    add('另一个群的约定',31);
+    await go(sibling);
+    assert.match(read(),/另一个群的约定/);
+    assert.doesNotMatch(read(),/旧约定密语/);
+    await go(source);
+    assert.match(read(),/旧约定密语/);
+    assert.doesNotMatch(read(),/另一个群的约定/);
+    delete line.ppPrivate;
+    assert.doesNotMatch(read(),/旧约定密语|另一个群的约定/);
+    assert.match(read(),/未读不能看/);
+});
+
+test('old private rooms with a single parent follow Tavern edits, hidden and removed private floors',async t=>{
+    const {ui,source,add,go,dm}=await linkedPrivateVisit(t);
+    const m=add('原先私下约定',24);
+    delete m.ppPrivate;
+    await go(source);
+    const read=()=>ui.phoneDataForTurn('下一条',source.messages.length).memberMemories.join('\n');
+    assert.match(read(),/原先私下约定/);
+    await ui.flushPhoneQueue();
+    const row=ui.ctx.chat.find(r=>r.extra?.pocket_phone_thread===dm.id);
+    assert.match(read(),/原先私下约定/);
+    row.mes=row.mes.replace('原先私下约定','改后的新约定');
+    assert.match(read(),/改后的新约定/);
+    assert.doesNotMatch(read(),/原先私下约定/);
+    row.is_system=true;assert.equal(read(),'');
+    row.is_system=false;ui.ctx.chat.splice(ui.ctx.chat.indexOf(row),1);
+    assert.equal(read(),'');
+});
+
+test('a folded DM keeps its verified summary and 30 original bubbles, never in the public group transcript',async t=>{
+    const {ui,source,add,go,dm}=await linkedPrivateVisit(t);
+    ui.ctx.getTokenCountAsync=async()=>10001;
+    for(let i=1;i<=38;i++)add('单聊第'+i+'句',30+i);
+    await go(source);
+    assert.equal(ui.summarize.mock.callCount(),0);
+    await ui.closePhone();
+    assert.equal(ui.summarize.mock.callCount(),1);
+    const floor=ui.ctx.chat.find(r=>r.extra?.pocket_phone_thread===dm.id);
+    assert.equal(floor.extra.pocket_phone_import_mode,'memory');
+    const data=ui.phoneDataForTurn('回来了',1);
+    assert.match(data.memberMemories[0],/本段摘要[\s\S]*单聊第9句[\s\S]*单聊第38句/);
+    assert.doesNotMatch(data.memberMemories[0],/单聊第8句/);
+    assert.doesNotMatch(JSON.stringify(data.mainHistory),/单聊第|本段摘要/);
+    assert.equal(data.phoneMemory,'');
+    assert.doesNotMatch(JSON.stringify(ui.windowPayload(source)),/单聊第/);
+});
+
+test('switches while sync is off stay local and exit from another branch drains only eligible host queues',async t=>{
+    const {ui,dm,add,go,source}=await linkedPrivateVisit(t);
+    dm.syncMain=false;
+    add('仅留本地',24);
+    await go(source);
+    assert.equal(ui.ctx.chat.length,1);
+    const branch=ui.createNewThread({title:'独立',scene:'另一条时间线'});
+    branch.messages.push({role:'char',text:'支线内容',ts:25});
+    await ui.closePhone();
+    assert.equal(ui.ctx.chat.length,2);
+    assert.match(ui.ctx.chat[1].mes,/出发前集合/);
+    assert.doesNotMatch(ui.ctx.chat[1].mes,/仅留本地|支线内容/);
+    assert.equal(ui.currentRecord(),branch);
+});
+
+test('private excerpt reaches the outbound group turn once and gives way to local history under token pressure',async t=>{
+    const {ui,source,add,go}=await linkedPrivateVisit(t);
+    add('约好去小门',23);
+    await go(source);
+    ui.ctx.getTokenCountAsync=async text=>text.includes('约好去小门') ? 9999999 : text.length;
+    const reduced=(await ui.build('还差谁')).map(m=>m.content).join('\n');
+    assert.match(reduced,/出发前集合/);
+    assert.doesNotMatch(reduced,/约好去小门/);
+    ui.ctx.getTokenCountAsync=async text=>text.length;
+    ui.queueUserMessage({text:'还差谁'});
+    ui.ctx.reply='林川：<msg>都齐了。</msg>';
+    await ui.generateModelReply(['还差谁']);
+    assert.equal(ui.requests.length,1);
+    const sent=ui.requests[0].messages.map(m=>m.content).join('\n');
+    assert.equal(sent.split('约好去小门').length,2);
+    assert.match(sent,/出发前集合[\s\S]*仅林川与用户甲知情[\s\S]*约好去小门[\s\S]*还差谁/);
+    assert.equal(ui.ctx.chat.length,1);
+    assert.doesNotMatch(JSON.stringify(source.messages),/约好去小门/);
+});
+
+test('verified local private segment stays attached to the same 30 originals after writeback without a second summary',async t=>{
+    const {ui,source,dm,add,go}=await linkedPrivateVisit(t);
+    for(let i=1;i<=38;i++)add('单聊第'+i+'句',30+i);
+    await ui.buildArchive(dm,'part');
+    assert.equal(ui.summarize.mock.callCount(),1);
+    await go(source);
+    const excerpt=()=>ui.phoneDataForTurn('回来了',1).memberMemories.join('\n');
+    const before=excerpt();
+    assert.match(before,/本段摘要[\s\S]*单聊第9句[\s\S]*单聊第38句/);
+    assert.doesNotMatch(before,/单聊第8句/);
+    await ui.closePhone();
+    assert.equal(ui.summarize.mock.callCount(),1);
+    assert.equal(excerpt(),before);
+    dm.memoryParts[0].enabled=false;
+    assert.doesNotMatch(excerpt(),/本段摘要/);
 });

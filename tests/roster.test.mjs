@@ -49,7 +49,7 @@ function setup() {
         openModal = data => { modal = data; };
         mountPresetEditor = () => events.push('preset');
         refreshSmsUi = () => events.push('sms');
-        return { handleMoreAction, listCharacterRosterEntries, renderCharacterRoster, previewRosterAvatar, getModal: () => modal,
+        return { sessionView, conversationRow, rememberSideRoom, showSmsAvatars, handleMoreAction, listCharacterRosterEntries, renderCharacterRoster, previewRosterAvatar, getModal: () => modal,
             showView, currentRecord, openPhoneChatForCharacter, onChatContextChanged, prefs: getSettings(), events };
     `)(...Object.values(deps));
     app.prefs.characterRoster = { [key]: { name: 'old', nickname: ' 小苹果 ', lastAt: 1 } };
@@ -125,18 +125,18 @@ test('backing out of preset selection restores the window chooser', async () => 
     assert.ok(!ui.events.includes('preset'));
 });
 
-test('selecting a character opens the most recent SMS, regardless of pins, activeId or trailing notices', async () => {
+test('preview and opening target the selected session even when an unrelated branch is newer', async () => {
     const ui = setup();
     const main = { id:'a', mainChatId:'main', title:'主聊', pinned:true, updatedAt:999,
         messages:[{ role:'user', ts:10, text:'旧短信' }, { role:'meta', ts:888, text:'通知' }] };
     const branch = { id:'b', kind:'branch', title:'独立', messages:[{ role:'char', ts:20, text:'最新短信' }] };
     ui.prefs.threadStore[key] = { activeId:'a', threads:[main, branch] };
-    assert.equal(ui.listCharacterRosterEntries()[0].preview, '最新短信');
+    assert.equal(ui.listCharacterRosterEntries()[0].preview, '旧短信');
     await ui.openPhoneChatForCharacter(key);
     ui.onChatContextChanged();
     assert.equal(ui.root.dataset.screen, 'sms');
-    assert.equal(ui.currentRecord(), branch);
-    assert.equal(ui.prefs.threadStore[key].activeId, 'b');
+    assert.equal(ui.currentRecord(), main);
+    assert.equal(ui.prefs.threadStore[key].activeId, 'a');
     main.messages.push({ role:'user', ts:30, text:'主聊更新' });
     await ui.openPhoneChatForCharacter(key);
     assert.equal(ui.currentRecord(), main);
@@ -227,4 +227,65 @@ test('no preset shortcut in the header, both SMS subpages retain their back arro
     const header = phoneNavigation().split('</header>')[0];
     assert.doesNotMatch(header, /pp-sms-preset|data-tab="preset"/);
     assert.ok(header.includes(penIcon('back')));
+});
+
+test('only the current group, member DMs and mutual chats are in recent conversations',()=>{
+    const ui=setup();
+    const make = (id,extra={})=>({id,title:id,mainChatId:'main',group:{members:[{name:'甲'},{name:'乙'}]},messages:[],...extra});
+    const group=make('group'), other=make('different');
+    const dm=make('dm',{direct:true,unreadCount:2,sessionSources:['group']});
+    const peek=make('peek',{spectator:true,title:'甲、乙',messages:[{role:'char',text:'测试',socialOrigin:'ref',ts:3}]});
+    group.messages.push({role:'char',text:'群内',ts:2,socialChild:[{id:'peek',origin:'ref'}]});
+    const loose=make('unassigned',{spectator:true});
+    const foreign=make('foreign',{mainChatId:'other',direct:true,sessionSources:['group']});
+    const bag=ui.prefs.threadStore[key]={activeId:'dm',threads:[group,dm,peek,loose,other,foreign]};
+    const session=ui.sessionView(key,bag,'main');
+    assert.equal(session.main,group);
+    assert.deepEqual(session.children.map(r=>r.id),['dm','peek']);
+    const row=ui.conversationRow({key,name:'测试',session});
+    assert.match(row.open,/data-pw-room="group"/);
+    assert.match(row.toggle,/aria-expanded="true"/);
+    assert.match(row.panel,/角色互聊/);
+    assert.match(row.panel,/甲和乙的私聊/);
+    assert.doesNotMatch(row.panel,/different|foreign|unassigned|data-pw-create/);
+    assert.equal(ui.conversationRow({key,name:'测试',session},true).panel,'');
+    loose.listParentId='group';
+    assert.ok(ui.sessionView(key,bag,'main').children.includes(loose));
+    loose.listParentId='';
+    assert.ok(!ui.sessionView(key,bag,'main').children.includes(loose));
+    bag.activeId='different';
+    assert.deepEqual(ui.sessionView(key,bag,'main').children,[]);
+});
+
+test('one shared legacy private conversation remains a single record under either contributing session',()=>{
+    const ui=setup(), threads=[];
+    const dm={id:'dm',mainChatId:'main',direct:true,group:{members:[{name:'甲'}]},messages:[]};
+    for (const id of ['one','two']) {
+        const source={id,mainChatId:'main',group:{members:[]},messages:[{role:'char',text:'联系',socialChild:{id:'dm',origin:id}}]};
+        dm.messages.push({role:'char',text:'已联系',socialOrigin:id});
+        threads.push(source);
+    }
+    const bag={threads:[...threads,dm],activeId:'dm'};
+    const original=JSON.stringify(bag.threads);
+    for(const source of threads) {
+        bag.homeRootId=source.id;
+        const view=ui.sessionView(key,bag,'main');
+        assert.equal(view.main,source);
+        assert.deepEqual(view.children,[dm]);
+    }
+    assert.equal(JSON.stringify(bag.threads),original);
+});
+
+test('KakaoTalk avatar choice is separate from other themes and old main chat settings',()=>{
+    const ui=setup();
+    ui.prefs.avatarDisplayMode='both';
+    ui.root.dataset.skin='kakao';
+    assert.equal(ui.showSmsAvatars(),false);
+    ui.prefs.talkAvatars=true;
+    assert.equal(ui.showSmsAvatars(),true);
+    ui.root.dataset.skin='ios';
+    ui.prefs.avatarDisplayMode='none';
+    assert.equal(ui.showSmsAvatars(),false);
+    ui.root.dataset.skin='kakao';
+    assert.equal(ui.showSmsAvatars(),true);
 });
