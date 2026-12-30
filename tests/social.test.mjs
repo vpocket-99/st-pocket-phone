@@ -61,7 +61,7 @@ test('automatic room creation is opt-in and does not circumvent a muted existing
     assert.equal(choices.routes[0].actors[0].profileId,'b');
     const observer=Social.createRoom(choices.routes[1],source,user,'target');
     assert.equal(observer.spectator,true);
-    assert.equal(observer.syncMain,false);
+    assert.notEqual(observer.syncMain,false);
     assert.equal(observer.group.locked,true);
     assert.equal(observer.id,'target');
     assert.equal(plan(source,observer).routes.filter(r=>r.actors.length===2).length,1);

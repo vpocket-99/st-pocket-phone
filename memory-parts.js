@@ -20,7 +20,7 @@ export function timelineRows(row) {
     const body = row.mes || '';
     if (!Array.isArray(parts) || !parts.length || !body.startsWith(timelineStart) || !body.endsWith(timelineEnd)) return [];
     const text = body.slice(timelineStart.length, -timelineEnd.length);
-    const blocks = text.split(/\n\n(?=【线上(?:群聊|私聊) · )/);
+    const blocks = text.split(/\n\n(?=【线上(?:群聊|私聊|互聊) · )/);
     if (blocks.length !== parts.length || parts.some((p,i)=>!p?.thread || !p.batch || !p.head ||
         !blocks[i].startsWith(p.head+'\n'))) return [];
     return parts.map((p,i)=>{

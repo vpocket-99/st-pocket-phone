@@ -9043,7 +9043,7 @@ body.pocket-phone-open dialog[open] {
 }
 @keyframes pp-inbox-enter { from { opacity:0; transform:translateY(-28px); } to {opacity:1;transform:none;} }
 
-/* Observer mode uses a compact pair of controls over the chat wallpaper. */
+/* Observer controls replace the message composer. */
 #pocket-phone-root #pw-observer, #pocket-phone-root .pw-watching #pocket-phone-composer { display:none!important; }
 #pocket-phone-root .pw-watching #pw-observer {
     display:flex!important; flex:none; gap:9px; align-items:center; align-self:center;
@@ -9057,9 +9057,10 @@ body.pocket-phone-open dialog[open] {
     cursor:pointer; color:var(--pw-ink); background:var(--pw-fill);
     border:1px solid #0000000a; box-shadow:0 2px 6px #0b132410;
 }
-#pocket-phone-root #pw-observer #pw-switch {
+#pocket-phone-root #pw-observer :is(#pw-switch,#pw-memory) {
     flex:none; color:var(--pp-text); background:color-mix(in srgb,var(--pw-paper) 92%,transparent); font-weight:500;
 }
+#pocket-phone-root #pw-observer #pw-memory { width:44px; padding:0; }
 #pocket-phone-root #pw-observer #pw-watch { flex:1; }
 #pocket-phone-root #pw-observer #pw-watch.is-stopping { color:#b42a3c; background:#fff0ef; }
 #pocket-phone-root :is(.pw-child,.pw-toggle,.pw-notice button,#pw-observer button):active { opacity:.69; }

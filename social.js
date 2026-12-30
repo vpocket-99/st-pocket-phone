@@ -343,7 +343,7 @@ export function createRoom(route,source,user,id) {
     const members = route.actors.map(({name,profileId,language})=>({name,profileId,language,manual:true,aliases:[]}));
     return {
         id, title:members.map(m=>m.name).join('、').slice(0,64), renamed:true,
-        connected:true, mainChatId:source.mainChatId, messages:[], scene:'', ...(members.length>1 ? {syncMain:false} : {}),
+        connected:true, mainChatId:source.mainChatId, messages:[], scene:'',
         direct:members.length===1, spectator:members.length>1, socialReceive:true,
         socialPersona:persona(user), socialRoster:members.map(m=>m.profileId),
         group:{members,locked:true,translate:route.translate,language:source.group?.language || ''}

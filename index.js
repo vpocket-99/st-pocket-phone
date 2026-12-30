@@ -44,7 +44,7 @@ import { mountMemberPicker } from './member-picker.js';
 const MODULE_NAME = 'st-pocket-phone';
 const EXTENSION_FOLDER = `scripts/extensions/third-party/${MODULE_NAME}`;
 /** 升级 UI 结构时递增，确保旧 DOM 被重建 */
-const PP_UI_VERSION = '131';
+const PP_UI_VERSION = '132';
 const PP_EXPORT_VERSION = 2;
 /** 导入/压缩触发阈值默认值（可在总结记忆页改） */
 const DEFAULT_MEMORY_TOKEN_LIMIT = 10000;
@@ -460,6 +460,27 @@ function chatScopeId(chatId = getMainChatId(), room = currentRecord()) {
     return id.trim() ? id : '__none__';
 }
 
+// Keep this marker with the threads so restoring a backup preserves opt-outs.
+function migrateSocialWriteback(store, sync) {
+    for (const rec of store.threads) {
+        if (!rec.mainChatId || rec.kind === 'branch') continue;
+        // Linked observers used to have a hard-coded false and no switch.
+        // Enable future deliveries without publishing old local history.
+        if (rec.spectator && rec.connected && rec.group?.locked && rec.syncMain === false) delete rec.syncMain;
+        if (!(rec.direct || rec.contactId) || !roomUnread(rec)) continue;
+        for (const m of rec.messages.slice(-rec.unreadCount)) {
+            if (!m?.ppOnRead) continue;
+            delete m.ppOnRead;
+            if (sync && rec.syncMain !== false && m.ppLocal && !m.ppFloor && !m.ppQueued) {
+                delete m.ppLocal;
+                m.ppQueued = true;
+            }
+        }
+    }
+    store.socialWritebackMigrated = true;
+    saveSettingsDebounced();
+}
+
 function ensureThreadStore(charKey = threadKey()) {
     const s = getSettings();
     if (!s.threadStore || typeof s.threadStore !== 'object') s.threadStore = {};
@@ -492,6 +513,7 @@ function ensureThreadStore(charKey = threadKey()) {
             t.segments ??= [];
         } else t.mainChatId ||= '';
     }
+    if (!bag.socialWritebackMigrated) migrateSocialWriteback(bag,s.syncMainChat);
     return bag;
 }
 
@@ -1074,16 +1096,6 @@ function roomType(t) {
 function markRoomRead() {
     const room = currentRecord();
     if (room && ownsRoom(room) && !document.hidden && roomUnread(room)) {
-        // An unread social delivery stays local. Only a new delivery made
-        // while sync was on can join this window's queue when first read.
-        for (const msg of room.messages.slice(-room.unreadCount)) {
-            if (!msg.ppOnRead) continue;
-            delete msg.ppOnRead;
-            if (phoneSyncAllowed(room) && msg.ppLocal && !msg.ppFloor && !msg.socialReview) {
-                delete msg.ppLocal;
-                queueDelivery(msg);
-            }
-        }
         room.unreadCount = 0;
         saveSettingsDebounced();
     }
@@ -1663,6 +1675,7 @@ function ensureUi() {
                     </div>
                     <div id="pw-observer" role="group" aria-label="旁观操作">
                         <button id="pw-switch" type="button" title="窗口管理" aria-label="窗口管理">${roomGlyph('windows')}<span>窗口</span></button>
+                        <button id="pw-memory" type="button" title="记忆管理" aria-label="记忆管理"><i class="fa-solid fa-book-open" aria-hidden="true"></i></button>
                         <button type="button" id="pw-watch">${roomGlyph('dm')}<span>继续聊天</span></button>
                     </div>
                     <div class="pocket-phone-composer" id="pocket-phone-composer">
@@ -3693,9 +3706,9 @@ function requestClosePhone() {
     const s = getSettings();
     if (s.skipExitConfirm) return void closePhone();
     const note = !currentRecord() ? '退出后将回到酒馆主对话。'
-        : currentRecord().spectator ? '旁观记录只保留在小手机中。'
+        : currentBranch() && currentRecord().spectator ? '旁观支线仅保留在小手机中。'
         : currentBranch() ? '要接着这段支线聊，选「到线下互动」将短信写入新主对话。仅退出会保留独立支线，原主对话不变。' : phoneSyncAllowed()
-        ? '退出时，已开启同步的群聊和私聊会按时间合并成一条消息填回主对话，并注明各段的知情人。已写回的内容不会重复导入。'
+        ? '退出时，已开启同步的群聊、私聊和角色互聊会按时间合并成一条消息填回主对话，并注明各段的知情范围。未读来信也会写回，保留未读标记。'
         : '当前窗口已关闭自动导入，短信保留在小手机里。';
     const other = !phoneSyncAllowed() && getSettings().syncMainChat && getSettings().threadStore?.[boundCharacterKey]?.threads.some(r =>
         r.mainChatId === getMainChatId() && phoneSyncAllowed(r) && (r.pendingReceipt || r.messages.some(m=>m.ppQueued)));
@@ -5125,17 +5138,17 @@ function getMemoryTokenLimit() {
     return Number.isFinite(n) && n >= 500 ? Math.round(n) : DEFAULT_MEMORY_TOKEN_LIMIT;
 }
 
-function defaultMemoryPrompt() {
-    if (usesGroupRules()) return Groups.rules.memory;
+function defaultMemoryPrompt(rec = currentRecord()) {
+    if (usesGroupRules(rec)) return Groups.rules.memory;
     const selected = activePhoneRecord()?.settings;
     return String(selected?.extensions?.[MODULE_NAME]?.memoryPrompt
         || bundledPhonePreset?.extensions?.[MODULE_NAME]?.memoryPrompt || '').trim();
 }
 
-function getMemorySummaryPrompt() {
-    if (usesGroupRules()) return currentRecord().group.memoryPrompt || Groups.rules.memory;
-    if (directContact() && currentRecord().group.memoryPrompt) return currentRecord().group.memoryPrompt;
-    return String(getSettings().memorySummaryPrompt || '').trim() || defaultMemoryPrompt();
+function getMemorySummaryPrompt(rec = currentRecord()) {
+    if (rec?.group?.memoryPrompt) return rec.group.memoryPrompt;
+    if (usesGroupRules(rec)) return Groups.rules.memory;
+    return String(getSettings().memorySummaryPrompt || '').trim() || defaultMemoryPrompt(rec);
 }
 
 // Keep old numeric preferences intact on disk. Only an explicit zero opts out.
@@ -5284,7 +5297,7 @@ function memoryScope() {
 }
 
 function phoneSyncAllowed(rec = currentRecord()) {
-    return !!rec && ownsRoom(rec) && rec.kind !== 'branch' && !rec.spectator && !!getSettings().syncMainChat
+    return !!rec && ownsRoom(rec) && rec.kind !== 'branch' && !!getSettings().syncMainChat
         && rec.syncMain !== false;
 }
 
@@ -5297,11 +5310,12 @@ function archiveText(messages, rec = currentRecord()) {
 function roomVisibility(rec) {
     if (!rec) return ()=>true;
     if (!ownsRoom(rec)) return ()=>false;
-    const members=sharedSource(rec) ? sharedMemberIds(rec) : [];
+    const scoped = sharedSource(rec) || (rec.spectator && rec.mainChatId && rec.kind !== 'branch');
+    const members=scoped ? sharedMemberIds(rec) : [];
     const persona=members.length ? sharedPersona() : '';
     return m=>{
         if (m.socialReview) return false;
-        if (!m.ppAudience || !sharedSource(rec)) return true;
+        if (!m.ppAudience || !scoped) return true;
         const a=rec.ppAudiences?.[m.ppAudience];
         return !!a && !!members.length && a.persona===persona && members.every(id=>a.people.includes(id));
     };
@@ -5641,10 +5655,6 @@ async function updateMemoryStatus() {
     const current=currentRecord();
     const archive=current && linkedPartCandidates(current);
     const ready=archive?.map(b=>({local:'仅本地',pending:'待写回',floor:'已写回'})[b.kind]+'可整理 '+b.messages.length+' 条').join(' · ');
-    if (current?.spectator) {
-        status.textContent=ready || '仅保留在旁观窗口，保留最近 30 条原文';
-        return;
-    }
     const action = batch.reuse.count ? '已有可复用的分段，保留最近原文'
         : !batch.messages.length ? '暂无新增短信'
         : !batch.prefix ? '没有更早的气泡，全部保留原文'
@@ -5746,7 +5756,7 @@ function bindMemoryPageEvents(root) {
     };
     field('pp-window-sync').onchange = e => {
         const rec=currentRecord();
-        if (!rec || currentBranch() || rec.spectator) return;
+        if (!rec || currentBranch()) return;
         rec.syncMain=e.target.checked;
         persistSettingsNow();
     };
@@ -5814,7 +5824,7 @@ function bindMemoryPageEvents(root) {
         saveMemoryPageForm();
         // Legacy versions did not keep per-message delivery status. Never
         // automatically publish these older messages during an upgrade.
-        if (!currentBranch() && currentRecord() && !currentRecord().spectator && sameChat()) {
+        if (!currentBranch() && currentRecord() && sameChat()) {
             const prior = phoneVisits.get(activeThread)?.prior;
             const since = Math.max(mainChatTimeline().importedUntil,getPhoneImportState().lastMsgTs || 0);
             const older = activeThread.filter(m => (prior?.has(m) || m.ppLocal) && isSms(m) && !m.socialReview && !m.ppFloor && !m.ppQueued
@@ -5875,11 +5885,10 @@ async function syncMemoryPage() {
     const rec = currentRecord();
     const branch = currentBranch();
     field('pp-memory-window').textContent = (branch ? '独立支线 · ' : '连接主聊 · ') + (rec?.title || '');
-    field('pp-main-archive').hidden = !!branch || !!rec?.spectator;
+    field('pp-main-archive').hidden = !!branch;
     field('pp-branch-archive').hidden = !rec;
     field('pp-linked-archive').hidden = !!branch;
-    field('pp-memory-compress').hidden = !!rec?.spectator && !branch;
-    field('pp-window-sync-label').hidden = !!branch || !!rec?.spectator;
+    field('pp-window-sync-label').hidden = !!branch;
     field('pp-window-sync').checked = rec?.syncMain!==false;
     if(rec) {
         renderSegments(rec);
@@ -6479,7 +6488,7 @@ function newGroupDialog() {
             const social = !choice && !direct && !spectator && field('pp-new-social').checked;
             const rec = { id: newLocalId('th'), group, title, scene, messages:[], updatedAt: Date.now(), renamed: true,
                 ...(openingScene ? {openingScene} : {}),
-                ...(direct ? {direct:true} : spectator ? {spectator:true, syncMain:false} : {}),
+                ...(direct ? {direct:true} : spectator ? {spectator:true} : {}),
                 ...(choice ? { kind: 'branch', segments: [], mainChatId: '' } : { connected: true, mainChatId: host }) };
             void changeWindow(() => {
                 for (const m of members) bindMember(group,m.name,true);
@@ -6603,7 +6612,7 @@ function openPeerRoom(source, actors, { first=false, title=peerTitle(actors) }={
             id:newLocalId('th'), title:title.slice(0,64), sessionSources:[source.id], renamed:true,
             messages:[], scene:'', updatedAt:Date.now(),
             group:{members, locked:true, language:source.group.language || '', translate:source.group.translate !== false},
-            ...(spectator ? {spectator:true, syncMain:false} : {direct:true}),
+            ...(spectator ? {spectator:true} : {direct:true}),
             ...(source.kind === 'branch' ? {kind:'branch', peerSourceId:source.id, mainChatId:'', segments:[]}
                 : {connected:true, mainChatId:source.mainChatId}),
         };
@@ -7165,7 +7174,7 @@ function socialWindowOptions(rec) {
         <label class="pp-pin-choice"><input type="checkbox" id="pp-social-create" ${settings.socialCreate ? 'checked':''}> 允许为本群成员新建私聊或两人旁观</label>
         <p class="pp-help">${Groups.social.enabled(activePhoneRecord()) ? '你在群里发短信时，成员可能私信你或私下互聊。' : '当前预设的自主社交已关闭，请先在预设中开启。'}随本轮回复一起生成，不另请求模型。关闭接收的窗口会跳过。身份或名单变更后需重新确认。</p>` : `
         <label class="pp-pin-choice"><input type="checkbox" id="pp-social-in" ${settings.socialReceive ? 'checked':''}> ${rec.spectator ? '接收角色之间的消息' : '本窗参与自主社交并接收消息'}</label>
-        <p class="pp-help">需使用相同的成员身份。原主私聊请先绑定联系人。未读来信先保留在本窗。私聊读后跟随本窗写回设置，旁观不写回。</p>
+        <p class="pp-help">需使用相同的成员身份。原主私聊请先绑定联系人。私聊和角色互聊跟随接收窗口的写回设置，写回不改变未读状态。</p>
         ${previous}
         ${keep}`;
 }
@@ -7224,9 +7233,11 @@ async function deliverSocial(plan, raw, origin, users, replies, stickers, isCurr
     if (!result) return noteSocial(plan.preset,'格式错误或可选目标已变化，未分发');
     if (!result.items.length) return noteSocial(plan.preset,result.skipped ? '成员或消息格式不符，未分发' : '本轮没有其他联系');
     const children = [];
+    let after = lastSmsAt(plan.source);
     for (const {route,messages} of result.items) {
         for (const msg of messages) if (msg.role==='sticker') attachSticker(msg,stickers);
-        const dest = appendSocial(plan,route,messages,origin);
+        const dest = appendSocial(plan,route,messages,origin,after);
+        after = dest.updatedAt;
         children.push({id:dest.id,origin});
     }
     for (const m of [...users,...replies]) m.socialChild = children.length === 1 ? children[0] : children;
@@ -7343,7 +7354,7 @@ function renderInboxNotice(box) {
     expire();
 }
 
-function appendSocial(plan,route,messages,origin) {
+function appendSocial(plan,route,messages,origin,after) {
     const dest = route.target || Groups.social.createRoom(route,plan.source,getActiveUserInfo(),newLocalId('th'));
     rememberSideRoom(plan.source,dest);
     if (!route.target && dest.spectator) dest.title = peerTitle(route.actors);
@@ -7353,13 +7364,17 @@ function appendSocial(plan,route,messages,origin) {
         for (const m of messages) m.ppPrivate = privateOrigin(dest,originGroup);
     }
     const replyGroupId = newReplyGroupId();
-    let ts = Math.max(lastSmsAt(dest),Date.now()-1);
-    for (const m of messages) Object.assign(m,{replyGroupId,ts:++ts,socialOrigin:origin});
-    if (!route.target) ensureThreadStore().threads.push(dest);
-    if (phoneSyncAllowed(dest)) for (const m of messages) {
-        m.ppOnRead=true;
-        stampDeliveryOrder(m);
+    let ts = Math.max(after,lastSmsAt(dest),Date.now()-1);
+    const sync = phoneSyncAllowed(dest);
+    for (const m of messages) {
+        Object.assign(m,{replyGroupId,ts:++ts,socialOrigin:origin});
+        if (dest.spectator) stampSharedExperience(dest,m);
+        if (sync) {
+            delete m.ppLocal;
+            queueDelivery(m);
+        }
     }
+    if (!route.target) ensureThreadStore().threads.push(dest);
     dest.messages.push(...messages);
     dest.updatedAt = ts;
     dest.unreadCount = (Number(dest.unreadCount)||0)+messages.length;
@@ -7383,9 +7398,10 @@ function retireSocial(msg) {
     if (!old.length || old.every(m=>m.socialReview)) return;
     const unread = dest.unreadCount ? dest.messages.slice(-dest.unreadCount) : [];
     const retract = dest.unreadCount >= old.length && old.every(m=>unread.includes(m) &&
-        !m.socialEdited && !m.ppFloor && !m.archivedIn && !m.ppQueued);
+        !m.socialEdited && !m.ppFloor && !m.archivedIn && !m.ppPart && (!m.ppQueued || m.ppQueued===true));
     for (const m of old) {
         if (retract) {
+            delete m.ppQueued;
             (dest.socialRetired ??= []).push(m);
             dest.messages.splice(dest.messages.indexOf(m),1);
             continue;
@@ -7437,7 +7453,7 @@ function stampSharedExperience(rec, msg, replacing) {
         }
         return;
     }
-    if (!sharedSource(rec)) return;
+    if (!sharedSource(rec) && !(rec?.spectator && rec.mainChatId && rec.kind !== 'branch')) return;
     if (replacing) {
         // Never newly authorize an older turn through a reroll.
         // The original audience remains a visibility boundary even after
@@ -7448,14 +7464,14 @@ function stampSharedExperience(rec, msg, replacing) {
     const people = sharedMemberIds(rec);
     if (!people.length) return;
     const persona = sharedPersona();
-    const grant = rec.sharePersona === persona && rec.shareGroup || '';
+    const grant = !rec.spectator && rec.sharePersona === persona && rec.shareGroup || '';
     const roster = rec.ppAudiences ??= {};
     const previous = roster[rec.ppAudienceId];
     if (!previous?.names || previous.persona !== persona || previous.grant !== grant
         || previous.people.length !== people.length || people.some((id,i) => previous.people[i] !== id)) {
         rec.ppAudienceId = newLocalId('audience');
         roster[rec.ppAudienceId] = { persona, people, grant,
-            names:rec.group.members.map(m=>m.name), user:getActiveUserInfo().name };
+            names:rec.group.members.map(m=>m.name), user:rec.spectator ? '' : getActiveUserInfo().name };
     }
     msg.ppAudience = rec.ppAudienceId;
 }
@@ -7557,7 +7573,7 @@ function memberPrivateMemory(target, historyEnd) {
             const origin=m.ppPrivate;
             if (Object.hasOwn(m,'ppPrivate') ? !origin || origin.peer!==id || origin.group!==target.id || origin.owner!==persona : !legacy) return false;
             if (m.speakerId && m.speakerId!==id) return false;
-            if (!isSms(m) || m.recall || m.pending || m.socialReview || m.ppOnRead || hidden.has(m)) return false;
+            if (!isSms(m) || m.recall || m.pending || m.socialReview || hidden.has(m)) return false;
             const part=parts.get(m.ppPart);
             return !m.ppPart || (part && (part.review || part.enabled!==false));
         };
@@ -7935,6 +7951,7 @@ function bindThreadPage(root) {
         if (currentRecord()?.spectator && sameChat()) void generateModelReply([], {observe:true});
     };
     field('pw-switch').onclick = openThreadSwitcher;
+    field('pw-memory').onclick = openMemoryPage;
     field('pp-thread-connect').onclick = () => {
         if (!getMainChatId()) return;
         const linked = findThreadByMainChat(threadKey(), getMainChatId());
@@ -10328,7 +10345,7 @@ function setPhoneMemorySummary(text, key = boundCharacterKey || threadKey(), cha
 function onlineHistory(history, before) {
     return history.map(row => {
         if (!row.extra?.pocket_phone_import) return row;
-        const mes = row.mes.replace(/(<\/phone>)\r?\n(?:【群聊结束，以下回到线下】|【私聊结束，以下回到线下，保留双方知情范围】|\[Note: The following new dialogue takes place offline in real life between [^\r\n]*\.\])\s*$/, '$1');
+        const mes = row.mes.replace(/(<\/phone>)\r?\n(?:【(?:群聊|互聊)结束，以下回到线下】|【私聊结束，以下回到线下，保留双方知情范围】|\[Note: The following new dialogue takes place offline in real life between [^\r\n]*\.\])\s*$/, '$1');
         if (mes===row.mes) return row;
         const copy = {...row,mes};
         if (before.has(row)) {
@@ -10430,19 +10447,20 @@ async function generateViaMemoryModel(prompt) {
 }
 
 function buildMemoryCompressAsk(transcript, prevSummary, rec = currentRecord()) {
-    const template = getMemorySummaryPrompt();
+    const template = getMemorySummaryPrompt(rec);
     if (!template) throw new Error('未加载压缩模板，请在记忆管理中填写压缩提示词');
     const vars = {
         user: getActiveUserInfo().name, char: phonePeer(rec) || getActiveCharacter()?.name || '',
         phoneHistory: transcript, phoneMemory: prevSummary || '',
     };
-    const prompt=template.replace(/{{(user|char|phoneHistory|phoneMemory)}}/g, (_, key) => vars[key]);
+    let prompt=template.replace(/{{(user|char|phoneHistory|phoneMemory)}}/g, (_, key) => vars[key]);
+    if (rec?.spectator) prompt+='\n这是角色之间的私下互聊。玩家未参与，按原发言人总结，不要把任何发言或知情权归给玩家或其他人。';
     return transcript.includes('【开场背景】') ? prompt+'\n把影响后续的开场背景作为情境保留，不把背景归为任何人的发言。' : prompt;
 }
 
 async function autoSummarizePhoneMemory() {
     const rec=currentRecord();
-    if (!rec || rec.spectator || partJobs.has(rec) || phoneImports.has(memoryScope())) return;
+    if (!rec || partJobs.has(rec) || phoneImports.has(memoryScope())) return;
     const job=Promise.resolve().then(()=>rec===currentRecord() && preparePhoneSummary())
         .finally(()=>partJobs.delete(rec));
     partJobs.set(rec,job);
@@ -10456,7 +10474,7 @@ async function preparePhoneSummary() {
         return;
     }
     if (boundCharacterKey !== ch.key) loadThread();
-    if (currentBranch() || currentRecord()?.spectator) return;
+    if (currentBranch()) return;
     saveMemoryPageForm();
 
     const scope = getMainChatId();
@@ -11130,7 +11148,7 @@ function pendingPhoneMessages(room,since) {
     const visit = phoneVisits.get(room.messages);
     const identity = room.ppAudiences && sharedPersona();
     return room.messages.filter(m => (since!=null || m.ppQueued) && (!m.ppAudience || room.ppAudiences?.[m.ppAudience]?.persona===identity)
-        && !(room.socialReceive===true && m.pending) && isSms(m) && !m.socialReview && !m.ppLocal && !m.ppFloor
+        && isSms(m) && !m.socialReview && !m.ppLocal && !m.ppFloor
         && (m.ppQueued || (visit ? !visit.prior.has(m) : since!=null && (!since || Number(m.ts || 0)>since))));
 }
 
@@ -11182,14 +11200,20 @@ function phoneKnowledge(rec, messages, userName, charName) {
     const label=name=>String(name || '').replace(/[\r\n<>]/g,' ').replaceAll('{{','{\u200b{');
     if (rec?.direct || rec?.contactId) {
         const peer=label(phonePeer(rec) || rec.title || charName);
-        return '【线上私聊 · '+label(userName)+' ↔ '+peer+'】仅双方知情。其他角色在被告知前不知道这段私聊，不得据此行动或接话。';
+        const unread = roomUnread(rec) && new Set(rec.messages.slice(-rec.unreadCount));
+        return '【线上私聊 · '+label(userName)+' ↔ '+peer+'】仅双方知情。其他角色在被告知前不知道这段私聊，不得据此行动或接话。'
+            +(unread && messages.some(m=>unread.has(m)) ? '本段含写回时尚未读到的来信，不能假定玩家已读或已回复。' : '');
     }
     if (!rec?.group) return '';
     const lists=new Map();
     for (const m of messages) {
         if (!m.ppAudience || lists.has(m.ppAudience)) continue;
         const a=rec.ppAudiences?.[m.ppAudience];
-        if (a?.names) lists.set(m.ppAudience,[a.user,...a.names].filter(Boolean).map(label).join('、'));
+        if (a?.names) lists.set(m.ppAudience,[rec.spectator ? '' : a.user,...a.names].filter(Boolean).map(label).join('、'));
+    }
+    if (rec.spectator) {
+        const actors = lists.size===1 ? [...lists.values()][0] : rec.group.members.map(m=>label(m.name)).join('、');
+        return '【线上互聊 · '+actors+'】仅当时参与互聊的角色知情。玩家未参与，玩家和其他角色在被告知前不知情，不得据此行动或接话。';
     }
     const names=lists.size===1 ? [...lists.values()][0]
         : lists.size ? '' : [...new Set([userName,...messages.map(m=>m.speaker)].filter(Boolean))].map(label).join('、');
@@ -11203,7 +11227,7 @@ function wrapPhoneBlockForMainChat(innerBody, messages=currentRecord()?.messages
     const charName = phonePeer(rec) || ch?.name || 'Char';
     const userName = user.name || 'User';
     const head = phoneKnowledge(rec,messages,userName,charName) || `[Note: The following dialogue occurred as an online phone conversation between ${charName} and ${userName}.]`;
-    const foot = rec?.direct || rec?.contactId ? '【私聊结束，以下回到线下，保留双方知情范围】' : rec?.group ? '【群聊结束，以下回到线下】' : `[Note: The following new dialogue takes place offline in real life between ${charName} and ${userName}.]`;
+    const foot = rec?.spectator ? '【互聊结束，以下回到线下】' : rec?.direct || rec?.contactId ? '【私聊结束，以下回到线下，保留双方知情范围】' : rec?.group ? '【群聊结束，以下回到线下】' : `[Note: The following new dialogue takes place offline in real life between ${charName} and ${userName}.]`;
     const body = String(innerBody || '').trim() || '(empty)';
     return `${head}\n<phone>\n${body}\n</phone>\n${foot}`;
 }
@@ -11463,10 +11487,6 @@ const phoneImports = new Map();
 
 async function importPhoneThreadToMainChat({auto=false, silent=false, force=false} = {}) {
     const rec = currentRecord();
-    if (rec?.spectator) {
-        if (!auto) toastr.info('旁观记录仅保留在小手机内');
-        return {ok:true,skipped:true};
-    }
     if (!getActiveCharacter() || !rec || currentBranch() || !getMainChatId() || !sameChat()) {
         if (!auto) toastr?.warning?.('只有当前主对话绑定的短信可以写回');
         return {ok:false,reason:'unlinked'};
