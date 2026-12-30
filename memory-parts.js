@@ -2,6 +2,57 @@
 // rows, or copies another window's context into a stored summary.
 export const floorId = row => row.extra?.pocket_phone_batch;
 export const floorMode = row => row.extra?.pocket_phone_import_mode;
+
+// One Tavern message can contain several independently scoped excerpts. Keep
+// only the boundaries and delivery metadata in extra, never a second copy of
+// the text. An edit in Tavern must be reflected on the next phone turn.
+const timelineStart = '【小手机聊天记录】\n<phone>\n';
+const timelineEnd = '\n</phone>\n【小手机聊天结束，以下回到线下。各段仅限当时的参与者知情。】';
+
+export function timelineBody(parts) {
+    return timelineStart + parts.map(p=>p.head+'\n'+p.inner).join('\n\n') + timelineEnd;
+}
+
+// Project the physical row back into per-room batches for prompts, edits,
+// exports and archive coverage. Never expose an ambiguous body to any room.
+export function timelineRows(row) {
+    const parts = row.extra.pocket_phone_segments;
+    const body = row.mes || '';
+    if (!Array.isArray(parts) || !parts.length || !body.startsWith(timelineStart) || !body.endsWith(timelineEnd)) return [];
+    const text = body.slice(timelineStart.length, -timelineEnd.length);
+    const blocks = text.split(/\n\n(?=【线上(?:群聊|私聊) · )/);
+    if (blocks.length !== parts.length || parts.some((p,i)=>!p?.thread || !p.batch || !p.head ||
+        !blocks[i].startsWith(p.head+'\n'))) return [];
+    return parts.map((p,i)=>{
+        const mes = p.head+'\n<phone>\n'+blocks[i].slice(p.head.length+1)+'\n</phone>';
+        return {name:row.name, send_date:row.send_date, is_user:row.is_user, is_system:row.is_system, mes, extra:{
+            type:row.extra.type, pocket_phone:true, pocket_phone_import:true,
+            pocket_phone_thread:p.thread, pocket_phone_batch:p.batch, pocket_phone_until:p.until,
+            pocket_phone_count:p.count, pocket_phone_prefix_count:p.prefix,
+            pocket_phone_import_mode:p.prefix ? 'memory' : 'raw',
+            pocket_phone_private_summary:p.privateSummary, pocket_phone_share_summary:p.shareSummary,
+        }};
+    });
+}
+
+// Preserve each return to a room. Adjacent arrivals from the same peer can
+// share a heading, but a change of group audience must always start a new one.
+export function deliveryRuns(queues) {
+    const timeline = [];
+    for (const q of queues) for (const m of q.messages) timeline.push({q,m});
+    timeline.sort((a,b)=>(a.m.ts||0)-(b.m.ts||0) || (a.m.ppOrder||0)-(b.m.ppOrder||0));
+    const runs = [];
+    for (const {q,m} of timeline) {
+        let run = runs.at(-1);
+        if (run?.q!==q || run.messages[0].ppAudience!==m.ppAudience) {
+            run = {q, messages:[], prefix:0};
+            runs.push(run);
+            q.runs.push(run);
+        }
+        run.messages.push(m);
+    }
+    return runs;
+}
 const summaryPattern = /【短信摘要】\n([\s\S]*?)(?=\n\n【最近短信原文】\n|\n<\/phone>)/;
 const memoryBody = row => floorMode(row) === 'memory' ? row.mes.match(summaryPattern)?.[1] : '';
 const excerpt = row => row.mes.match(/<phone>\n([\s\S]*?)\n<\/phone>/)?.[1];
@@ -84,11 +135,11 @@ export function chunkEnd(live,end,render) {
 
 // Separate the three lanes. A private local fragment must never become part
 // of a summary about to be written. Never split an existing host floor.
-export function candidates({sources:src, pending, local, rows, tailStart, render}) {
+export function candidates({sources:src, pending, local, rows, tailStart, pendingCut=tailStart, render}) {
     const groups = [];
     for (const [kind,list] of [['pending',pending],['local',local]]) {
         const live = list.filter(m=>!m.ppPart && !m.socialReview && !m.archivedIn);
-        const end = tailStart(live);
+        const end = kind==='pending' ? pendingCut(live) : tailStart(live);
         if (!end) continue;
         const first = live[0];
         let n = 0;

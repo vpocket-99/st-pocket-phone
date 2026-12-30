@@ -42,8 +42,51 @@ function setup(t, chat=[], settings={}) {
             close:closePhone, auto:()=>importPhoneThreadToMainChat({auto:true}),
             manual:()=>importPhoneThreadToMainChat({force:true})};
     `)(...Object.values(deps));
-    return {...api, ctx, chat, root, btn, emit, settings, summarize:deps.summarize};
+    return {...api, ctx, chat, root, btn, emit, settings, doc, summarize:deps.summarize};
 }
+
+test('exit paints a live status before processing, locks controls and recovers after a failed save',async t=>{
+    const ui=setup(t);
+    const overlay={hidden:true}, step={}, device={inert:false}, frames=[];
+    const find=ui.doc.getElementById;
+    ui.doc.getElementById=id=>id==='pp-writeback'?overlay:id==='pp-writeback-step'?step:find(id);
+    ui.doc.requestAnimationFrame=fn=>frames.push(fn);
+    ui.doc.confirm=t.mock.fn(()=>false);
+    ui.root.querySelector=()=>device;
+    const done=Promise.withResolvers(), save=Promise.withResolvers();
+    ui.summarize.mock.mockImplementationOnce(()=>done.promise);
+    ui.ctx.getTokenCountAsync.mock.mockImplementation(async()=>12000);
+    ui.ctx.saveChat.mock.mockImplementationOnce(()=>save.promise);
+    rounds(ui,7);
+    const first=ui.close();
+    assert.equal(overlay.hidden,false);
+    assert.match(step.textContent,/整理/);
+    assert.equal(device.inert,true);
+    await ui.close();
+    await flush();
+    assert.equal(ui.ctx.getTokenCountAsync.mock.callCount(),0);
+    frames.shift()();
+    frames.shift()();
+    await flush();
+    assert.match(step.textContent,/压缩/);
+    done.resolve('这次的摘要');
+    await flush();
+    assert.match(step.textContent,/保存/);
+    assert.equal(ui.chat.length,1);
+    save.resolve(false);
+    await first;
+    assert.equal(ui.doc.confirm.mock.callCount(),1);
+    assert.equal(overlay.hidden,true);
+    assert.equal(device.inert,false);
+    assert.equal(ui.state.lastMsgTs,0);
+    delete ui.doc.requestAnimationFrame;
+    await ui.close();
+    assert.equal(ui.chat.length,1);
+    assert.equal(ui.summarize.mock.callCount(),1);
+    assert.equal(ui.state.lastMsgTs,35);
+    assert.equal(overlay.hidden,true);
+    assert.equal(device.inert,false);
+});
 
 test('closing repeatedly while counting tokens or saving emits and writes exactly one wrapped phone round',async t=>{
     const ui=setup(t);

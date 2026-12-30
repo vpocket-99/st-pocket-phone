@@ -290,6 +290,48 @@ body.pocket-phone-open #pocket-phone-fab { display: none !important; }
     border-radius: inherit;
 }
 
+#pocket-phone-root #pp-writeback:not([hidden]) {
+    position: absolute;
+    inset: 0;
+    z-index: 2147483001;
+    display: grid;
+    place-items: center;
+    border-radius: inherit;
+    background: rgb(15 19 24 / 42%);
+    touch-action: none;
+    cursor: progress;
+}
+#pocket-phone-root .pp-writeback-panel {
+    display: grid;
+    justify-items: center;
+    gap: 8px;
+    width: min(76%, 270px);
+    padding: 26px 16px 22px;
+    box-sizing: border-box;
+    border-radius: 20px;
+    background: var(--pp-panel);
+    color: var(--pp-text);
+    text-align: center;
+    box-shadow: 0 10px 36px rgb(0 0 0 / 16%);
+}
+#pocket-phone-root #pp-writeback-step {
+    font-size: var(--pp-fs-sm);
+    color: var(--pp-muted);
+}
+#pocket-phone-root .pp-writeback-spinner {
+    width: 30px;
+    height: 30px;
+    margin-bottom: 6px;
+    border: 3px solid var(--pp-preset-accent-soft, var(--pp-border));
+    border-top-color: var(--pp-preset-accent, var(--line-accent, var(--pp-text)));
+    border-radius: 50%;
+    animation: pp-writeback-spin .85s linear infinite;
+}
+@keyframes pp-writeback-spin { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: reduce) {
+    #pocket-phone-root .pp-writeback-spinner { animation: none; }
+}
+
 .pocket-phone-device {
     position: relative;
     width: 100%;

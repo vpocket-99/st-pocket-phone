@@ -44,7 +44,7 @@ import { mountMemberPicker } from './member-picker.js';
 const MODULE_NAME = 'st-pocket-phone';
 const EXTENSION_FOLDER = `scripts/extensions/third-party/${MODULE_NAME}`;
 /** 升级 UI 结构时递增，确保旧 DOM 被重建 */
-const PP_UI_VERSION = '129';
+const PP_UI_VERSION = '131';
 const PP_EXPORT_VERSION = 2;
 /** 导入/压缩触发阈值默认值（可在总结记忆页改） */
 const DEFAULT_MEMORY_TOKEN_LIMIT = 10000;
@@ -2160,6 +2160,13 @@ function ensureUi() {
                 <input type="file" id="pp-import-file" accept="application/json,.json" hidden />
             </div>
         </div>
+        <div id="pp-writeback" role="status" aria-live="polite" aria-atomic="true" hidden>
+            <div class="pp-writeback-panel">
+                <span class="pp-writeback-spinner" aria-hidden="true"></span>
+                <strong>正在写回主对话</strong>
+                <span id="pp-writeback-step"></span>
+            </div>
+        </div>
     `;
     // 酒馆提示词编辑器的自动补全依赖最近的 body 或 dialog 来定位。
     document.body.appendChild(root);
@@ -3688,7 +3695,7 @@ function requestClosePhone() {
     const note = !currentRecord() ? '退出后将回到酒馆主对话。'
         : currentRecord().spectator ? '旁观记录只保留在小手机中。'
         : currentBranch() ? '要接着这段支线聊，选「到线下互动」将短信写入新主对话。仅退出会保留独立支线，原主对话不变。' : phoneSyncAllowed()
-        ? '切换窗口只在本机保存。退出时将已开启同步的群聊和私聊按时间填回主对话，注明各自知情人。已写回的内容不会重复导入。'
+        ? '退出时，已开启同步的群聊和私聊会按时间合并成一条消息填回主对话，并注明各段的知情人。已写回的内容不会重复导入。'
         : '当前窗口已关闭自动导入，短信保留在小手机里。';
     const other = !phoneSyncAllowed() && getSettings().syncMainChat && getSettings().threadStore?.[boundCharacterKey]?.threads.some(r =>
         r.mainChatId === getMainChatId() && phoneSyncAllowed(r) && (r.pendingReceipt || r.messages.some(m=>m.ppQueued)));
@@ -3710,16 +3717,30 @@ function requestClosePhone() {
     document.querySelector('#pp-modal .pp-modal-actions [data-modal-close]')?.focus();
 }
 
+function phoneWriteStatus(text) {
+    if (!closingPhone) return;
+    const overlay = document.getElementById('pp-writeback');
+    if (!overlay) return;
+    overlay.hidden = !text;
+    const step = document.getElementById('pp-writeback-step');
+    if (step) step.textContent = text || '';
+}
+
 async function closePhone() {
     const root = document.getElementById('pocket-phone-root');
     if (!root || closingPhone || root.inert) return;
+    // The live status remains available to screen readers while the controls
+    // behind it are locked. The overlay also catches repeated taps.
+    const device = root.querySelector?.('.pocket-phone-device') || root;
     closingPhone = true;
-    root.inert = true;
+    device.inert = true;
     try {
+        if (getSettings().syncMainChat && sameChat()) phoneWriteStatus('正在整理聊天记录…');
         await finishClosingPhone();
     } finally {
+        phoneWriteStatus('');
         closingPhone = false;
-        root.inert = false;
+        device.inert = false;
     }
 }
 
@@ -3734,74 +3755,23 @@ function queueDelivery(m) {
     m.ppQueued = true;
 }
 
-// Keep the per-room ledger, but interleave pending bubbles before deciding
-// which consecutive messages can share a host floor. Never cross an audience.
-function exitRanges(rooms, current) {
-    const timeline = [], recovery = [];
-    for (const rec of rooms) {
-        const since = rec===current ? getPhoneImportState().lastMsgTs : undefined;
-        const pending = pendingPhoneMessages(rec,since);
-        const receipt = rec.pendingReceipt;
-        if (receipt) recovery.push({rec, range:new Set(pending.filter(m=>m.ppQueued===receipt.id))});
-        for (const m of pending) {
-            if (receipt && m.ppQueued===receipt.id) continue;
-            if (!m.ppQueued) queueDelivery(m);
-            timeline.push({rec,m});
-        }
-    }
-    timeline.sort((a,b)=>(a.m.ts||0)-(b.m.ts||0) || (a.m.ppOrder||0)-(b.m.ppOrder||0));
-    const ranges = [];
-    for (let i=0; i<timeline.length;) {
-        const {rec,m} = timeline[i];
-        let end=i+1;
-        while (end<timeline.length && timeline[end].rec===rec && timeline[end].m.ppAudience===m.ppAudience) end++;
-        // Short private runs are verbatim and can be filtered line by line
-        // after a recall. Never summarize different social origins together.
-        const separate = end-i>30 || !(rec.direct || rec.contactId);
-        while (i<end) {
-            const start=i++;
-            while (i<end && (!separate || sameDeliveryRange(timeline[i].m,timeline[start].m))) i++;
-            ranges.push({rec,range:new Set(timeline.slice(start,i).map(x=>x.m))});
-        }
-    }
-    return recovery.concat(ranges);
-}
-
-// Temporary bindings never mark a room read or change the selected window.
+// Reserve every participating room together. No temporary window switches:
+// character names, memory and delivery cursors are taken from each room.
 async function flushPhoneQueue() {
     const host = getMainChatId(), key = threadKey(), owner = sharedPersona();
     if (!host || !sameChat() || !getSettings().syncMainChat) return true;
-    const original = activeThread, originalHost = boundChatId;
     const room = currentRecord(), bag = ensureThreadStore(key);
-    const valid = () => host === getMainChatId() && key === threadKey() && owner === sharedPersona()
-        && getSettings().syncMainChat && getSettings().threadStore?.[key]===bag;
     const rooms = bag.threads.filter(r => r.mainChatId === host && phoneSyncAllowed(r) &&
         (r === room || r.pendingReceipt || r.messages.some(m=>m.ppQueued)));
+    if (!rooms.length) return true;
     for (const rec of rooms) {
         const writing = phoneImports.get(JSON.stringify([key,host,rec.id]));
         if (writing && !(await writing).ok) return false;
-        if (partJobs.has(rec)) await partJobs.get(rec);
     }
-    if (!valid() || activeThread !== original) return false;
-    const ranges = exitRanges(rooms, room);
-    if (ranges.length) persistSettingsNow();
-    for (const {rec,range} of ranges) {
-        if (!valid() || activeThread !== original || !bag.threads.includes(rec) || !phoneSyncAllowed(rec)) return false;
-        if (rec !== room && !phoneVisits.has(rec.messages)) beginPhoneVisit(rec.messages);
-        try {
-            activeThread = rec.messages;
-            boundChatId = host;
-            const result = await importPhoneThreadToMainChat({auto:true,silent:true,range});
-            if (!result.ok || !valid()) return false;
-        } finally {
-            if (activeThread === rec.messages && boundCharacterKey === key) {
-                activeThread = original;
-                boundChatId = originalHost;
-            }
-        }
-    }
-    if (ranges.length) toastr?.success?.('已按时间顺序写回主对话');
-    return true;
+    if (host !== getMainChatId() || key !== threadKey() || owner !== sharedPersona() || room !== currentRecord()) return false;
+    const result = await writePhoneRooms(rooms,{auto:true,silent:true});
+    if (result.ok && !result.skipped) toastr?.success?.('已按时间顺序写回主对话一条消息');
+    return result.ok;
 }
 
 async function finishClosingPhone() {
@@ -3825,7 +3795,10 @@ async function finishClosingPhone() {
     closeModal();
 
     const saved = await flushPhoneQueue();
-    if (!saved && !window.confirm('有对话尚未写回。短信仍保留在小手机里。确定暂不写回并退出？取消可留在这里重试。')) return;
+    if (!saved) {
+        phoneWriteStatus('');
+        if (!window.confirm('未能确认写回成功，聊天记录已保留。点「取消」留在小手机，再点关闭即可重试。点「确定」先退出，下次再试。')) return;
+    }
 
     exitPhonePresetSession();
     showHomeClock(null, false);
@@ -5315,8 +5288,8 @@ function phoneSyncAllowed(rec = currentRecord()) {
         && rec.syncMain !== false;
 }
 
-function archiveText(messages) {
-    return phoneTranscript(messages.map(visibleImportMessage));
+function archiveText(messages, rec = currentRecord()) {
+    return phoneTranscript(messages.map(visibleImportMessage), undefined, phonePeer(rec) || getActiveCharacter()?.name || '角色');
 }
 
 // The caller may only project the exact audience of a recorded turn.
@@ -5347,7 +5320,7 @@ function hiddenRoomBatches(rec) {
 
 function visibleArchiveRows(rec) {
     const excluded=hiddenRoomBatches(rec);
-    return (getContext().chat || []).filter(r=>isOwnPhoneFloor(r,rec) && !r.is_system && !excluded.has(floorKey(r))
+    return phoneHistoryRows().filter(r=>isOwnPhoneFloor(r,rec) && !r.is_system && !excluded.has(floorKey(r))
         && r.extra?.type!=='comment' && r.mes?.trim()).map(r=>({...r,mes:revisedFloor(r,rec)}));
 }
 
@@ -5355,7 +5328,7 @@ function visibleArchiveRows(rec) {
 // rows as delivered for deduplication, but never make them readable.
 function archiveSources(rec,rows) {
     const src=Branches.Archive.sources(rec.messages,rows);
-    if(rec.mainChatId===getMainChatId()) for(const row of getContext().chat || []) {
+    if(rec.mainChatId===getMainChatId()) for(const row of phoneHistoryRows()) {
         const id=row.extra?.pocket_phone_batch;
         if(id && isOwnPhoneFloor(row,rec) && !src.floors.has(id)) src.floors.set(id,null);
     }
@@ -5373,7 +5346,7 @@ function linkedPartCandidates(rec) {
     const visible=roomVisibility(rec);
     const local = rec.messages.filter(m=>visible(m) && m.ppLocal && !m.ppFloor && !m.ppQueued && isSms(m));
     return Branches.Archive.candidates({sources:src,rows,pending:batch.messages.filter(m=>visible(m) && !src.floors.has(m.ppQueued)),
-        local,tailStart:phoneTailStart,render:archiveText});
+        local,tailStart:phoneTailStart,pendingCut:pendingArchiveCut,render:archiveText});
 }
 
 function linkedArchiveProjection(rec, history, end) {
@@ -7161,7 +7134,7 @@ function windowPayload(rec) {
         const members=src.byFloor.get(batch);
         if (!members?.length || row.extra.pocket_phone_import_mode!=='memory') continue;
         const cut=row.extra.pocket_phone_prefix_count ?? phoneTailStart(members);
-        const summary=row.mes.match(/【短信摘要】\n([\s\S]*?)(?=\n\n【最近短信原文】\n)/)?.[1];
+        const summary=savedPhoneSummary(row);
         if (!cut || cut>members.length || !summary || row.extra.pocket_phone_count && row.extra.pocket_phone_count!==members.length) continue;
         const text=row===latest && !committed && !rec.preparedPart && memory && matchesMemory(summary,state) ? memory : summary;
         const part={id:'host/'+batch,text,count:cut,ts:Number(row.extra.pocket_phone_until)||0};
@@ -7571,7 +7544,7 @@ function memberPrivateMemory(target, historyEnd) {
         r.kind!=='branch' && r.rememberPrivate!==false && r.mainChatId===target.mainChatId &&
         (r.ownerPersona || r.socialPersona)===persona && ownsRoom(r) && r.sessionSources?.includes(target.id));
     if (!peers.length) return [];
-    const host=getContext().chat || [], histories=[];
+    const host=phoneHistoryRows(), histories=[];
     for (const peer of peers) {
         const id=peer.contactId || peer.group?.members?.[0]?.profileId;
         const name=people.get(id);
@@ -7609,7 +7582,7 @@ function memberPrivateMemory(target, historyEnd) {
             }
             // The first older part can sit immediately behind the 30 raw
             // bubbles. Check its coverage without adding any extra raw text.
-            if (lines.length===30 && (summaries.length || !parts.size)) break;
+            if (lines.length===30 && summaries.length) break;
             if (lines.length===30 && !m.ppFloor) continue;
             let line;
             if (m.ppFloor) {
@@ -7625,7 +7598,7 @@ function memberPrivateMemory(target, historyEnd) {
                         if (!summaries.length && count>0 && count<=list.length && row.extra.pocket_phone_private_summary &&
                             list.every(x=>eligible(x) && !x.openingContext) &&
                             row.extra.pocket_phone_private_summary===Branches.Archive.version(copy.mes)) {
-                            const text=copy.mes.match(/【短信摘要】\n([\s\S]*?)\n\n【最近短信原文】\n/)?.[1];
+                            const text=savedPhoneSummary(copy);
                             if (text) summaries.push(text);
                         }
                     }
@@ -7677,7 +7650,7 @@ function sharedGroupMemory(target, historyEnd) {
         .sort((a,b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     if (!sources.length) return [];
     const floors = new Map(), result = [];
-    for (const row of getContext().chat || []) {
+    for (const row of phoneHistoryRows()) {
         const id = row.extra?.pocket_phone_batch;
         if (id) floors.set(id, floors.has(id) ? null : row);
     }
@@ -7722,7 +7695,7 @@ function sharedGroupMemory(target, historyEnd) {
             if (row.extra.pocket_phone_import_mode==='memory' && row.extra.pocket_phone_share_summary
                 && row.extra.pocket_phone_count===list.length && count>0 && count<=list.length
                 && list.every(m=>!m.openingContext && eligible(m)) && Branches.Archive.version(projected.mes)===row.extra.pocket_phone_share_summary) {
-                const text=projected.mes.match(/【短信摘要】\n([\s\S]*?)(?=\n\n【最近短信原文】\n)/)?.[1];
+                const text=savedPhoneSummary(projected);
                 if(text) floorSummaries.set(list[count-1],text);
             }
             for (const [m,line] of sharedFloorLines(projected, list, eligible)) raw.set(m,line);
@@ -10050,6 +10023,10 @@ function mainChatTime(row, ctx) {
     return time;
 }
 
+function phoneHistoryRows(chat = getContext().chat || []) {
+    return chat.flatMap(row=>row.extra?.pocket_phone_segments ? Branches.Archive.timelineRows(row) : row);
+}
+
 function isOwnPhoneFloor(row, rec) {
     const extra = row.extra;
     return !!extra?.pocket_phone_import && (extra.pocket_phone_thread
@@ -10088,12 +10065,13 @@ function mainChatTimeline(cutoff = 0) {
         if (!mixed.has(m.ppFloor)) mixed.set(m.ppFloor,[]);
         mixed.get(m.ppFloor).push(m);
     }
-    for (let row of rec?.kind === 'branch' ? [] : ctx.chat || []) {
+    for (let row of rec?.kind === 'branch' ? [] : phoneHistoryRows(ctx.chat)) {
         const extra = row.extra;
         const own = isOwnPhoneFloor(row, rec);
         if (extra?.pocket_phone_import && !own) continue;
-        if (own && rec?.pendingReceipt?.id === floorKey(row) && !row.is_system && extra.type !== 'comment'
-            && deliveryVersion(rec.messages.filter(m=>m.ppQueued===floorKey(row))) !== rec.pendingReceipt.source) continue;
+        const receipt = rec?.pendingReceipt;
+        if (own && receipt && receiptBatches(receipt).has(floorKey(row)) && !row.is_system && extra.type !== 'comment'
+            && deliveryVersion(receiptMessages(rec),rec) !== receipt.source) continue;
         if (own && hidden.has(floorKey(row))) {
             const id = floorKey(row);
             batches.add(id);
@@ -10309,14 +10287,14 @@ function withPhoneBackground(messages, data) {
     return result;
 }
 
-function getPhoneMemorySummary(key = boundCharacterKey || threadKey(), chatId = getMainChatId()) {
-    const group = currentRecord()?.group;
+function getPhoneMemorySummary(key = boundCharacterKey || threadKey(), chatId = getMainChatId(), rec = currentRecord()) {
+    const group = rec?.group;
     if (group) return group.summary || '';
     const ov = getCharacterOverride(key);
     if (!ov.memoryByChat || typeof ov.memoryByChat !== 'object') ov.memoryByChat = {};
-    const cid = chatScopeId(chatId);
+    const cid = chatScopeId(chatId,rec);
     // 旧版按角色单份记忆 → 迁到当前主聊作用域一次
-    if (!currentRecord()?.separateMain && typeof ov.memorySummary === 'string' && ov.memorySummary.trim()) {
+    if (!rec?.separateMain && typeof ov.memorySummary === 'string' && ov.memorySummary.trim()) {
         if (!ov.memoryByChat[cid]) ov.memoryByChat[cid] = ov.memorySummary;
         delete ov.memorySummary;
         persistSettingsNow();
@@ -10324,8 +10302,7 @@ function getPhoneMemorySummary(key = boundCharacterKey || threadKey(), chatId = 
     return String(ov.memoryByChat[cid] || '').trim();
 }
 
-function setPhoneMemorySummary(text, key = boundCharacterKey || threadKey(), chatId = getMainChatId()) {
-    const rec=currentRecord();
+function setPhoneMemorySummary(text, key = boundCharacterKey || threadKey(), chatId = getMainChatId(), rec = currentRecord(), persist = true) {
     const group = rec?.group;
     if(rec?.preparedPart) {
         const part=rec.memoryParts?.find(p=>p.id===rec.preparedPart);
@@ -10338,12 +10315,12 @@ function setPhoneMemorySummary(text, key = boundCharacterKey || threadKey(), cha
             }
         }
     }
-    if (group) { group.summary = String(text || '').trim(); persistSettingsNow(); return; }
+    if (group) { group.summary = String(text || '').trim(); if (persist) persistSettingsNow(); return; }
     const ov = getCharacterOverride(key);
     if (!ov.memoryByChat || typeof ov.memoryByChat !== 'object') ov.memoryByChat = {};
-    ov.memoryByChat[chatScopeId(chatId)] = String(text || '').trim();
+    ov.memoryByChat[chatScopeId(chatId,rec)] = String(text || '').trim();
     if (!rec?.separateMain && Object.prototype.hasOwnProperty.call(ov, 'memorySummary')) delete ov.memorySummary;
-    persistSettingsNow();
+    if (persist) persistSettingsNow();
 }
 
 // Strip only our closing transition, after all archive hashes have been checked.
@@ -10452,11 +10429,11 @@ async function generateViaMemoryModel(prompt) {
     return out.trim();
 }
 
-function buildMemoryCompressAsk(transcript, prevSummary) {
+function buildMemoryCompressAsk(transcript, prevSummary, rec = currentRecord()) {
     const template = getMemorySummaryPrompt();
     if (!template) throw new Error('未加载压缩模板，请在记忆管理中填写压缩提示词');
     const vars = {
-        user: getActiveUserInfo().name, char: phonePeer() || getActiveCharacter()?.name || '',
+        user: getActiveUserInfo().name, char: phonePeer(rec) || getActiveCharacter()?.name || '',
         phoneHistory: transcript, phoneMemory: prevSummary || '',
     };
     const prompt=template.replace(/{{(user|char|phoneHistory|phoneMemory)}}/g, (_, key) => vars[key]);
@@ -10976,13 +10953,10 @@ async function sendStMessages(messages, onDelta, onReasoning, signal, settings =
     return info;
 }
 
-// A save may reject after the chat and UI already contain the message.
-// Retrying must save the existing entry, without emitting or drawing it again.
-const unsavedPhoneImports = new WeakSet();
-
-function deliveryVersion(messages) {
+function deliveryVersion(messages, rec = currentRecord()) {
+    const user = getActiveUserInfo().name, peer = phonePeer(rec) || getActiveCharacter()?.name || '角色';
     return Branches.Archive.version(JSON.stringify(messages.map(m => [
-        m.ts, m.ppAudience, m.socialOrigin, !!m.socialReview, archiveText([m])
+        m.ts, m.ppAudience, m.socialOrigin, !!m.socialReview, formatHistoryLine(visibleImportMessage(m),user,peer)
     ])));
 }
 
@@ -11001,6 +10975,7 @@ async function readPhoneImport(ctx, msg, chatId = getMainChatId()) {
     const rows = saved.filter(row => row.extra?.pocket_phone_batch === msg.extra.pocket_phone_batch
         && row.extra?.pocket_phone_thread === msg.extra.pocket_phone_thread);
     if (rows.length > 1 || rows.length && (rows[0].mes !== msg.mes || !rows[0].mes?.trim()
+        || JSON.stringify(rows[0].extra.pocket_phone_segments)!==JSON.stringify(msg.extra.pocket_phone_segments)
         || rows[0].is_system || rows[0].extra.type === 'comment')) {
         throw Error('这批短信在酒馆中已变化，请核对后重试。没有覆盖酒馆中的修改。');
     }
@@ -11008,7 +10983,6 @@ async function readPhoneImport(ctx, msg, chatId = getMainChatId()) {
 }
 
 async function savePhoneImport(ctx, msg) {
-    unsavedPhoneImports.add(msg);
     const chatId = getMainChatId();
     const body = msg.mes;
     if (typeof ctx.saveChat !== 'function' || await ctx.saveChat() === false) throw Error('酒馆未能保存聊天');
@@ -11016,7 +10990,6 @@ async function savePhoneImport(ctx, msg) {
         (ctx.getRequestHeaders && !await readPhoneImport(ctx,msg,chatId)) || msg.mes !== body) {
         throw Error('未能确认酒馆已保存该批短信，已保留待写回记录');
     }
-    unsavedPhoneImports.delete(msg);
 }
 
 async function appendMessageToMainChat(message, isCurrent, replace) {
@@ -11026,7 +10999,6 @@ async function appendMessageToMainChat(message, isCurrent, replace) {
         if (index < 0 || !isCurrent()) throw Error('原写回位置已变化');
         replace.mes = message.mes;
         replace.extra = {...message.extra, pocket_phone:true};
-        unsavedPhoneImports.add(replace);
         ctx.updateMessageBlock?.(index,replace);
         return savePhoneImport(ctx,replace);
     }
@@ -11034,7 +11006,6 @@ async function appendMessageToMainChat(message, isCurrent, replace) {
     if (typeof ctx.addOneMessage !== 'function') throw new Error('当前酒馆无法写入主聊天');
 
     const msg = { ...message, send_date: Date.now(), extra: { ...message.extra, pocket_phone: true } };
-    unsavedPhoneImports.add(msg);
     const messageId = ctx.chat.push(msg) - 1;
     const notify = async type => {
         try { await eventSource.emit(type, messageId, 'extension'); }
@@ -11049,14 +11020,14 @@ async function appendMessageToMainChat(message, isCurrent, replace) {
     await savePhoneImport(ctx, msg);
 }
 
-function getPhoneImportState(key = boundCharacterKey || threadKey(), chatId = getMainChatId()) {
-    const group = currentRecord()?.group;
+function getPhoneImportState(key = boundCharacterKey || threadKey(), chatId = getMainChatId(), rec = currentRecord()) {
+    const group = rec?.group;
     if (group) return group.importState ??= { lastMsgTs: 0 };
     const ov = getCharacterOverride(key);
     if (!ov.importStateByChat || typeof ov.importStateByChat !== 'object') ov.importStateByChat = {};
-    const cid = chatScopeId(chatId);
+    const cid = chatScopeId(chatId,rec);
     // 旧版按角色单份游标 → 迁到当前主聊
-    if (!currentRecord()?.separateMain && ov.importState && typeof ov.importState === 'object' && !ov.importStateByChat[cid]) {
+    if (!rec?.separateMain && ov.importState && typeof ov.importState === 'object' && !ov.importStateByChat[cid]) {
         ov.importStateByChat[cid] = {
             lastMemoryFp: ov.importState.lastMemoryFp || '',
             lastMsgTs: Number(ov.importState.lastMsgTs || 0) || 0,
@@ -11113,6 +11084,18 @@ function phoneTailStart(messages) {
     return 0;
 }
 
+// A local summary prepared before exit must fit back in one timeline slot.
+// A gap in delivery order may contain another window's conversation. Keep
+// the first visit's raw tail intact when it already has enough messages.
+function pendingArchiveCut(messages) {
+    const cut = phoneTailStart(messages);
+    if (!cut) return 0;
+    const end = messages.findIndex((m,i)=>i && (m.ppAudience!==messages[0].ppAudience ||
+        (m.ppOrder && messages[i-1].ppOrder && m.ppOrder>messages[i-1].ppOrder+1)));
+    if (end<0) return cut;
+    return Math.min(cut,phoneTailStart(messages.slice(0,end)) || end);
+}
+
 function memoryTokenText(m) {
     const text=splitTranslation(messageContent(visibleImportMessage(m))).original;
     return m.openingContext ? m.openingContext+'\n'+text : text;
@@ -11122,16 +11105,15 @@ function visibleImportMessage(m) {
     return m.recall === 'char' ? { role: 'char', text: '[撤回了一条消息]', ...(m.openingContext ? {openingContext:m.openingContext} : {}), ...(m.speaker ? { speaker: m.speaker } : {}) } : m;
 }
 
-function markDelivered(messages, batchId) {
-    const visit = phoneVisits.get(activeThread);
+function markDelivered(messages, batchId, rec = currentRecord()) {
+    const visit = phoneVisits.get(rec.messages);
     for (const m of messages) {
         if (batchId) {
             m.ppFloor = batchId;
             if(m.ppPart) {
-                const part=currentRecord()?.memoryParts?.find(p=>p.id===m.ppPart);
+                const part=rec.memoryParts?.find(p=>p.id===m.ppPart);
                 if(part && !part.floors) {
                     part.sent=batchId;
-                    const rec=currentRecord();
                     if(rec.preparedPart===part.id) delete rec.preparedPart;
                 }
             }
@@ -11143,12 +11125,6 @@ function markDelivered(messages, batchId) {
     }
 }
 
-// A social arrival can be withdrawn independently of ordinary SMS. Keep it
-// and every distinct historical audience in separate delivery intervals.
-function sameDeliveryRange(a,b) {
-    return a.ppAudience === b.ppAudience && a.socialOrigin === b.socialOrigin;
-}
-
 function pendingPhoneMessages(room,since) {
     if (!room) return [];
     const visit = phoneVisits.get(room.messages);
@@ -11158,13 +11134,9 @@ function pendingPhoneMessages(room,since) {
         && (m.ppQueued || (visit ? !visit.prior.has(m) : since!=null && (!since || Number(m.ts || 0)>since))));
 }
 
-function phoneBatch(since = getPhoneImportState().lastMsgTs, singleRange = false) {
-    const range = singleRange instanceof Set ? singleRange : null;
-    const pending = pendingPhoneMessages(currentRecord(),since);
-    const messages = range ? pending.filter(m=>range.has(m)) : pending;
-    const boundary = singleRange && !range ? messages.findIndex(m => !sameDeliveryRange(m,messages[0])) : -1;
-    if (boundary > 0) messages.length = boundary;
-    const cut = phoneTailStart(messages);
+function phoneBatch(since = getPhoneImportState().lastMsgTs) {
+    const messages = pendingPhoneMessages(currentRecord(),since);
+    const cut = pendingArchiveCut(messages);
     // The main chat is visible without tapping "偷看". Keep the character's
     // original in phone history only, even when older turns are summarized.
     const exported = messages.map(visibleImportMessage);
@@ -11174,11 +11146,11 @@ function phoneBatch(since = getPhoneImportState().lastMsgTs, singleRange = false
     const rec=currentRecord();
     const reuse=rec?.memoryParts?.length
         ? Branches.Archive.reusePrefix(rec,messages,cut,archiveText) : {count:0,texts:[]};
-    return { messages, prefix, tokenText, cut, reuse, range, more: boundary > 0, tail: phoneTranscript(exported.slice(cut)) };
+    return { messages, prefix, tokenText, cut, reuse, tail: phoneTranscript(exported.slice(cut)) };
 }
 
 function samePhoneBatch(batch, since) {
-    const latest = phoneBatch(since,batch.range || true);
+    const latest = phoneBatch(since);
     return latest.messages.length === batch.messages.length && latest.messages.every((m,i) => m === batch.messages[i])
         && latest.prefix === batch.prefix && latest.tail === batch.tail
         && JSON.stringify(latest.reuse)===JSON.stringify(batch.reuse);
@@ -11225,10 +11197,9 @@ function phoneKnowledge(rec, messages, userName, charName) {
         +'仅当时在场的群成员知情，不得推断群外角色或后来入群者知情。';
 }
 
-function wrapPhoneBlockForMainChat(innerBody, messages=currentRecord()?.messages || []) {
+function wrapPhoneBlockForMainChat(innerBody, messages=currentRecord()?.messages || [], rec=currentRecord()) {
     const ch = getActiveCharacter();
     const user = getActiveUserInfo();
-    const rec=currentRecord();
     const charName = phonePeer(rec) || ch?.name || 'Char';
     const userName = user.name || 'User';
     const head = phoneKnowledge(rec,messages,userName,charName) || `[Note: The following dialogue occurred as an online phone conversation between ${charName} and ${userName}.]`;
@@ -11243,19 +11214,19 @@ function uncommittedMemory(text) {
     return currentRecord()?.preparedPart || matchesMemory(text, getPhoneImportState()) ? '' : text;
 }
 
-async function compressPhoneTranscript(transcript, messages, valid) {
-    const previous=uncommittedMemory(getPhoneMemorySummary());
+async function compressPhoneTranscript(transcript, messages, valid, rec=currentRecord(), previous=uncommittedMemory(getPhoneMemorySummary())) {
+    const render = ms=>archiveText(ms,rec);
     const limit=Branches.Archive;
     if (transcript.length<=limit.maxChars && messages.length<=limit.maxBubbles)
-        return generateViaMemoryModel(buildMemoryCompressAsk(transcript,previous));
+        return generateViaMemoryModel(buildMemoryCompressAsk(transcript,previous,rec));
     // Keep an oversized import atomic. A failed chunk must not advance any
     // cursor. Never feed an earlier chunk's summary into the next request.
     const pieces=[];
     for (let from=0;from<messages.length;) {
         if (!valid()) throw Error('待写回内容已变化');
         const next=messages.slice(from,from+limit.maxBubbles);
-        const count=limit.chunkEnd(next,next.length,archiveText);
-        const ask=buildMemoryCompressAsk(archiveText(next.slice(0,count)),from ? '' : previous);
+        const count=limit.chunkEnd(next,next.length,render);
+        const ask=buildMemoryCompressAsk(render(next.slice(0,count)),from ? '' : previous,rec);
         const text=(await generateViaMemoryModel(ask)).trim();
         if (!text) throw Error('分段压缩结果为空');
         pieces.push(text);
@@ -11264,254 +11235,380 @@ async function compressPhoneTranscript(transcript, messages, valid) {
     return pieces.join('\n\n');
 }
 
-// A manual import and a close can overlap during token counting, compression,
-// Tavern event handlers or saving. Reserve this chat before any of those steps.
+// These receipts cover one physical save, even if a room appears many times.
+// Older single-room receipts used the floor ID as their only batch ID.
+function receiptBatches(receipt) {
+    return new Set(receipt.batches || [receipt.id]);
+}
+
+function receiptMessages(rec) {
+    const ids = receiptBatches(rec.pendingReceipt);
+    return rec.messages.filter(m=>ids.has(m.ppQueued));
+}
+
+function savedPhoneBody(row) {
+    return row?.mes?.match(/<phone>([\s\S]*)<\/phone>/)?.[1]?.trim() || '';
+}
+
+function savedPhoneSummary(row) {
+    if (row?.extra?.pocket_phone_import_mode !== 'memory') return '';
+    const body = savedPhoneBody(row);
+    return body.startsWith('【短信摘要】\n') ? body.slice('【短信摘要】\n'.length).split('\n\n【最近短信原文】')[0] : body;
+}
+
+function commitPhoneMemory(q, summary) {
+    if (!summary) return;
+    const {rec,state,key,host,before} = q;
+    rememberMemory(summary,state);
+    if (getPhoneMemorySummary(key,host,rec) === before && before !== summary) {
+        setPhoneMemorySummary(summary,key,host,rec,false);
+        const ta = rec===currentRecord() && document.getElementById('pp-memory-text');
+        if (ta) ta.value = summary;
+    }
+}
+
+// Confirm the entire interrupted save before acknowledging any of its rooms.
+// A changed, still-unsaved message can be rebuilt only in its original slot.
+async function recoverPhoneSave(rooms, chat, owner, valid) {
+    const ids = new Set(rooms.map(r=>r.pendingReceipt?.id).filter(Boolean));
+    let replace;
+    for (const id of ids) {
+        const participants = rooms.filter(r=>r.pendingReceipt?.id===id);
+        if (participants.some(r=>r.pendingReceipt.owner && r.pendingReceipt.owner!==owner))
+            throw Error('还有另一身份的短信待确认，请先切回原身份处理');
+        const matches = chat.filter(row=>row.extra?.pocket_phone_batch===id);
+        if (!matches.length) continue; // A reload discarded the unsaved row. Rebuild from the queue.
+        const row = matches[0];
+        const intact = () => valid() && chat.includes(row) && !row.is_system && row.extra.type!=='comment' &&
+            participants.every(r=>Branches.Archive.version(row.mes || '')===r.pendingReceipt.body);
+        if (matches.length!==1 || !intact()) throw Error('待写回楼层已被修改，已暂停写回');
+        const sections = phoneHistoryRows([row]);
+        if (!sections.length || sections.some(s=>!participants.some(r=>isOwnPhoneFloor(s,r) &&
+            receiptBatches(r.pendingReceipt).has(floorKey(s))))) throw Error('请先在原身份下确认本轮全部窗口');
+        const pos = chat.indexOf(row);
+        if (phoneHistoryRows(chat.slice(pos+1)).some(s=>participants.some(r=>isOwnPhoneFloor(s,r))))
+            throw Error('待确认短信后出现了新的写回，请核对酒馆记录');
+        const remote = await readPhoneImport(getContext(),row);
+        if (!intact()) throw Error('待写回楼层已变化');
+        if (participants.every(r=>deliveryVersion(receiptMessages(r),r)===r.pendingReceipt.source)) {
+            if (!remote) await savePhoneImport(getContext(),row);
+            if (!intact() || participants.some(r=>deliveryVersion(receiptMessages(r),r)!==r.pendingReceipt.source))
+                throw Error('待写回内容已变化');
+            continue;
+        }
+        if (replace || row!==chat.at(-1)) throw Error('本批短信已变化，请核对酒馆里的旧楼层');
+        if (participants.some(r=>receiptMessages(r).some(m=>!m.socialReview && !m.ppLocal))) {
+            replace = row;
+        } else {
+            if (remote || !getContext().getRequestHeaders) throw Error('未能确认旧楼层是否已保存');
+            chat.pop();
+            document.querySelector('#chat .mes[mesid="'+pos+'"]')?.remove();
+            for (const rec of participants) delete rec.pendingReceipt;
+            persistSettingsNow();
+        }
+    }
+    return replace;
+}
+
+// Reconcile a successful host save whose local acknowledgement was interrupted.
+// Use each segment's own ID, including identical texts and equal timestamps.
+function restorePhoneRoom(rec, key, host, history) {
+    const state = getPhoneImportState(key,host,rec);
+    const imports = history.filter(row=>isOwnPhoneFloor(row,rec));
+    const prior = imports.at(-1);
+    const saved = new Set(imports.map(row=>row.extra.pocket_phone_batch).filter(Boolean));
+    const confirmed = rec.messages.filter(m=>saved.has(m.ppQueued));
+    const before = getPhoneMemorySummary(key,host,rec);
+    const committed = matchesMemory(before,state);
+    const receipt = rec.pendingReceipt;
+    const recovered = !!receipt && [...receiptBatches(receipt)].every(id=>saved.has(id));
+    for (const m of confirmed) markDelivered([m],m.ppQueued,rec);
+    if (recovered) delete rec.pendingReceipt;
+    const until = Number(prior?.extra.pocket_phone_until) || 0;
+    if (recovered || confirmed.length || until > (state.lastMsgTs || 0)) {
+        const old = state.lastMsgTs || 0;
+        state.lastMsgTs = Math.max(old,until);
+        const body = savedPhoneBody(prior);
+        if (body) state.lastSessionFp = fingerprintText(body);
+        const last = imports.findLast(row=>row.extra.pocket_phone_import_mode==='memory' &&
+            (Number(row.extra.pocket_phone_until)>old || (recovered && receiptBatches(receipt).has(floorKey(row)))));
+        if (last && !last.is_system && last.extra.type!=='comment') {
+            const summary = savedPhoneSummary(last);
+            if (summary && (!before || committed || receipt?.memory===Branches.Archive.version(before)))
+                commitPhoneMemory({rec,key,host,state,before},summary);
+            else if (summary) rememberMemory(summary,state);
+        }
+        persistSettingsNow();
+    }
+    return {rec,key,host,state,prior, since:Number(state.lastMsgTs)||0, runs:[],
+        before:getPhoneMemorySummary(key,host,rec)};
+}
+
+// A switch is a chronological boundary, not a reset of the room's token
+// budget. Once a prefix is folded, leave its tail at its original position.
+// Short returns accumulate toward the next compression in this room alone.
+async function planPhoneCompression(q, valid, multi) {
+    const {rec,runs} = q;
+    const render = ms=>archiveText(ms,rec);
+    const limit = getMemoryTokenLimit();
+    const live = [], texts = [], ends = [];
+    let available = phoneTailStart(q.messages);
+    for (const run of runs) {
+        const ms = run.messages;
+        run.reuse = Branches.Archive.reusePrefix(rec,ms,Math.min(available,ms.length),render);
+        available = Math.max(0,available-ms.length);
+        run.prefix = run.reuse.count;
+        // A prepared prefix already met the threshold here. A later return
+        // cannot consume the original tail of that completed compression.
+        const settled = run.prefix && run.prefix>=phoneTailStart(ms);
+        run.available = settled ? 0 : ms.length-run.prefix;
+        for (let i=run.prefix;i<run.prefix+run.available;i++) {
+            live.push(ms[i]);
+            texts.push(memoryTokenText(ms[i]));
+        }
+        ends.push(live.length);
+    }
+    // Under budget, even hundreds of short visits need only one token count.
+    // When over budget locate the first crossing at a switch, then repeat for
+    // later visits. Never move a summary across an intervening conversation.
+    let start = 0;
+    while (start<runs.length && valid()) {
+        const from = start ? ends[start-1] : 0;
+        let lo = start, hi = runs.length-1;
+        const over = async i => {
+            const ms = live.slice(from,ends[i]);
+            if (multi && !phoneTailStart(ms)) return false;
+            return await countPromptTokens(texts.slice(from,ends[i]).join('\n'))>limit;
+        };
+        if (!await over(hi)) break;
+        while (lo<hi && valid()) {
+            const mid = Math.floor((lo+hi)/2);
+            if (await over(mid)) hi=mid;
+            else lo=mid+1;
+        }
+        let left = phoneTailStart(live.slice(from,ends[lo]));
+        for (let i=start; i<=lo && left; i++) {
+            const part = runs[i];
+            const n = Math.min(left,part.available);
+            part.prefix += n;
+            left -= n;
+        }
+        start = lo+1;
+    }
+}
+
+async function renderPhoneRun(run, valid) {
+    const {q, messages, prefix, reuse} = run;
+    const {rec} = q;
+    const render = ms=>archiveText(ms,rec);
+    const pieces = [...reuse.texts];
+    const earlier = messages.slice(reuse.count,prefix);
+    const previous = q.previous;
+    if (earlier.length) {
+        phoneWriteStatus('正在压缩较早的聊天记录…');
+        const text = (await compressPhoneTranscript(render(earlier),earlier,valid,rec,previous))?.trim();
+        if (!text) throw Error('压缩结果为空');
+        pieces.push(text);
+    }
+    const summary = pieces.join('\n\n');
+    if (summary) {
+        q.summary = summary;
+        q.previous = '';
+    }
+    const raw = render(messages.slice(prefix));
+    run.inner = summary ? '【短信摘要】\n'+summary+(raw ? '\n\n【最近短信原文】\n'+raw : '') : raw;
+    run.until = messages.reduce((latest,m)=>Math.max(latest,Number(m.ts)||0),q.since);
+    run.batch = newLocalId('sms');
+    if (!summary || previous) return;
+    run.shareable = sharedSource(rec) && !reuse.count &&
+        messages.every(m=>!m.ppPart && m.ppAudience && m.ppAudience===messages[0].ppAudience);
+    run.privateSummary = rec.direct && messages.every((m,i)=>!m.openingContext && (!m.ppPart ||
+        (i<reuse.count && rec.memoryParts?.some(p=>p.id===m.ppPart && !p.privateSummary))));
+}
+
+function phoneRoundMessage(runs, id, auto) {
+    const last = runs.at(-1), single = runs.length===1;
+    const segments = [];
+    let mes;
+    if (single) {
+        mes = wrapPhoneBlockForMainChat(last.inner,last.messages,last.q.rec);
+    } else {
+        const user = getActiveUserInfo().name, name = getActiveCharacter().name;
+        for (const run of runs) {
+            const rec = run.q.rec;
+            const head = phoneKnowledge(rec,run.messages,user,name) ||
+                phoneKnowledge({direct:true,title:name},run.messages,user,name);
+            run.head = head;
+            const body = head+'\n<phone>\n'+run.inner+'\n</phone>';
+            segments.push({head,thread:rec.id,batch:run.batch,until:run.until,count:run.messages.length,prefix:run.prefix,
+                ...(run.privateSummary ? {privateSummary:Branches.Archive.version(body)} : {}),
+                ...(run.shareable ? {shareSummary:Branches.Archive.version(body)} : {})});
+        }
+        mes = Branches.Archive.timelineBody(runs);
+    }
+    const memory = runs.some(r=>r.prefix || r.memoryOnly);
+    return {name:'Phone', is_user:false, is_system:false, mes, extra:{
+        type:'narrator', pocket_phone_import:true, pocket_phone_import_auto:!!auto, pocket_phone_round:true,
+        pocket_phone_thread:last.q.rec.id, pocket_phone_batch:id, pocket_phone_until:last.until,
+        pocket_phone_count:runs.reduce((n,r)=>n+r.messages.length,0),
+        pocket_phone_import_mode:memory ? 'memory' : 'raw',
+        ...(single ? {pocket_phone_prefix_count:last.prefix} : {pocket_phone_segments:segments}),
+        ...(single && last.privateSummary ? {pocket_phone_private_summary:Branches.Archive.version(mes)} : {}),
+        ...(single && last.shareable ? {pocket_phone_share_summary:Branches.Archive.version(mes)} : {}),
+    }};
+}
+
+// Manual import and close share the same reservation and acknowledgement.
 const phoneImports = new Map();
 
-async function importPhoneThreadToMainChat({ auto = false, silent = false, force = false, range } = {}) {
-    if (currentRecord()?.spectator) {
+async function importPhoneThreadToMainChat({auto=false, silent=false, force=false} = {}) {
+    const rec = currentRecord();
+    if (rec?.spectator) {
         if (!auto) toastr.info('旁观记录仅保留在小手机内');
         return {ok:true,skipped:true};
     }
-    const ch = getActiveCharacter();
-    if (!ch) {
-        if (!auto) toastr?.warning?.('请先选择角色并进入对话');
-        return { ok: false, reason: 'no_char' };
-    }
-    const chatId = getMainChatId();
-    if (auto && !phoneSyncAllowed()) return {ok:false,reason:'local'};
-    if (!currentRecord() || currentBranch() || !chatId || !sameChat() || boundChatId !== chatId) {
+    if (!getActiveCharacter() || !rec || currentBranch() || !getMainChatId() || !sameChat()) {
         if (!auto) toastr?.warning?.('只有当前主对话绑定的短信可以写回');
-        return { ok: false, reason: 'unlinked' };
+        return {ok:false,reason:'unlinked'};
     }
-    const owner = sharedPersona();
-    const scope = JSON.stringify([ch.key, chatId, currentRecord().id]);
-    if (phoneImports.has(scope)) return phoneImports.get(scope);
-    const thread = activeThread;
-    const chat = getContext().chat;
-    const isCurrent = () => thread === activeThread && ch.key === threadKey()
-        && owner === sharedPersona() && ownsRoom(currentRecord()) && chatId === getMainChatId() && chat === getContext().chat && (!auto || phoneSyncAllowed());
+    if (auto && !phoneSyncAllowed(rec)) return {ok:false,reason:'local'};
+    // A manual retry can acknowledge a previous multi-room save but cannot
+    // opt any other room's new messages into an explicit single-room import.
+    const rooms = rec.pendingReceipt?.batches ? ensureThreadStore().threads.filter(r=>
+        r.mainChatId===rec.mainChatId && r.pendingReceipt?.id===rec.pendingReceipt.id) : [rec];
+    return writePhoneRooms(rooms,{auto,silent,force,manualRoom:rec});
+}
+
+function writePhoneRooms(rooms, {auto,silent,force,manualRoom}) {
+    const key = threadKey(), host = getMainChatId(), owner = sharedPersona();
+    const bag = ensureThreadStore(key), chat = getContext().chat, thread = activeThread;
+    const scopes = rooms.map(r=>JSON.stringify([key,host,r.id]));
+    for (const scope of scopes) if (phoneImports.has(scope)) return phoneImports.get(scope);
+    const valid = () => thread===activeThread && sameChat() && key===threadKey() && host===getMainChatId()
+        && owner===sharedPersona() && chat===getContext().chat && getSettings().threadStore?.[key]===bag
+        && rooms.every(r=>bag.threads.includes(r) && r.mainChatId===host && ownsRoom(r) && (!auto || phoneSyncAllowed(r)));
+    const changed = {ok:false,reason:'changed'};
     const btn = document.getElementById('pp-memory-import-main');
     if (btn) btn.disabled = true;
-    const writeRange = async () => {
-        const working=partJobs.get(currentRecord());
-        if (working) await working;
-        if (!isCurrent()) return { ok: false, reason: 'changed' };
-        const state = getPhoneImportState(ch.key, chatId);
-        const threadId = currentRecord().id;
-        // Recover the last successful batch if Tavern saved the chat but the
-        // extension settings did not finish saving before a reload.
-        const imports = chat.filter(m => isOwnPhoneFloor(m, currentRecord()));
-        const rec = currentRecord(), receipt = rec.pendingReceipt;
-        const tentative = receipt && imports.find(row=>floorKey(row) === receipt.id);
-        if (receipt?.owner && receipt.owner !== owner) throw Error('还有另一身份的短信待确认，请先切回原身份处理');
-        if (tentative && tentative !== imports.at(-1)) throw Error('待确认短信后出现了新的写回，请核对酒馆记录');
-        let replace;
-        if (tentative) {
-            if (Branches.Archive.version(tentative.mes || '') !== receipt.body || tentative.is_system
-                || tentative.extra.type === 'comment') throw Error('待写回楼层已被修改，已暂停写回');
-            const remote = await readPhoneImport(getContext(),tentative);
-            if (!isCurrent() || !chat.includes(tentative) || Branches.Archive.version(tentative.mes) !== receipt.body)
-                return {ok:false,reason:'changed'};
-            const members = thread.filter(m=>m.ppQueued===receipt.id);
-            if (deliveryVersion(members) !== receipt.source) {
-                // A failed append is already visible in Tavern's in-memory chat.
-                // Rebuild it in place instead of acknowledging obsolete text.
-                if (!members.some(m=>!m.socialReview && !m.ppLocal)) {
-                    if (remote || !getContext().getRequestHeaders || tentative !== chat.at(-1))
-                        throw Error('本批短信已全部变更，请先核对酒馆里的旧楼层');
-                    const index = chat.length-1;
-                    chat.pop();
-                    document.querySelector('#chat .mes[mesid="'+index+'"]')?.remove();
-                    delete rec.pendingReceipt;
-                    persistSettingsNow();
-                } else replace = tentative;
-                imports.splice(imports.indexOf(tentative),1);
-            }
+
+    const write = async () => {
+        // Let the status paint before serializing or counting large queues.
+        // A hidden tab may not receive animation frames.
+        if (closingPhone && window.requestAnimationFrame && !document.hidden) {
+            await new Promise(resolve=>{
+                const timeout = setTimeout(resolve,100);
+                window.requestAnimationFrame(()=>window.requestAnimationFrame(()=>{
+                    clearTimeout(timeout);
+                    resolve();
+                }));
+            });
         }
-        const prior = imports.at(-1);
-        const unsaved = prior && (unsavedPhoneImports.has(prior) || prior === tentative);
-        if (unsaved) {
-            await savePhoneImport(getContext(), prior);
-            if (!isCurrent()) return { ok: false, reason: 'changed' };
-        }
-        // Recover a host save even when a page reload interrupted the settings
-        // write. Batch IDs disambiguate equal timestamps and identical texts.
-        const saved = new Set(imports.map(m => m.extra.pocket_phone_batch).filter(Boolean));
-        let recovered = false;
-        for (const m of thread) {
-            if (!saved.has(m.ppQueued)) continue;
-            markDelivered([m], m.ppQueued);
-            recovered = true;
-        }
-        if (tentative && !replace) delete rec.pendingReceipt;
-        if (recovered) persistSettingsNow();
-        const priorBody = prior?.mes?.match(/<phone>([\s\S]*)<\/phone>/)?.[1]?.trim();
-        const priorMode = prior?.extra?.pocket_phone_import_mode;
-        const priorTs = Number(prior?.extra?.pocket_phone_until) || 0;
-        if (priorTs > (Number(state.lastMsgTs) || 0)) {
-            state.lastMsgTs = priorTs;
-            if (priorBody) {
-                state.lastSessionFp = fingerprintText(priorBody);
-                if (priorMode === 'memory') {
-                    const saved = priorBody.match(/^【短信摘要】\n([\s\S]*?)\n\n【最近短信原文】\n/)?.[1] || priorBody;
-                    const local = getPhoneMemorySummary(ch.key, chatId);
-                    if (!local || (unsaved && matchesMemory(local,state))) setPhoneMemorySummary(saved, ch.key, chatId);
-                    rememberMemory(saved,state);
-                }
+        for (const rec of rooms) if (partJobs.has(rec)) await partJobs.get(rec);
+        if (!valid()) return changed;
+        const replace = await recoverPhoneSave(rooms,chat,owner,valid);
+        if (!valid()) return changed;
+        const history = phoneHistoryRows(chat.filter(row=>row!==replace));
+        const queues = [];
+        for (const rec of rooms) {
+            const q = restorePhoneRoom(rec,key,host,history);
+            if (manualRoom && rec!==manualRoom && !replace && !rec.pendingReceipt) continue;
+            const since = rec===currentRecord() ? q.since : undefined;
+            const retry = manualRoom && rec!==manualRoom && receiptBatches(rec.pendingReceipt);
+            q.pending = () => pendingPhoneMessages(rec,since).filter(m=>!retry || retry.has(m.ppQueued));
+            q.messages = q.pending();
+            if (!q.messages.length && !(force && rec===manualRoom && q.before && !matchesMemory(q.before,q.state) && !rec.preparedPart)) continue;
+            const prior = phoneVisits.get(rec.messages)?.prior;
+            const through = Math.max(q.since,Number(q.prior?.extra.pocket_phone_until) || mainChatTime(q.prior || {},getContext()));
+            for (const m of rec.messages) {
+                if (prior?.has(m) && isSms(m) && !m.ppFloor && !m.ppQueued && !m.archivedIn
+                    && (!through || m.ts>through)) m.ppLocal = true;
             }
-            persistSettingsNow();
+            for (const m of q.messages) if (!m.ppQueued) queueDelivery(m);
+            q.previous = rec.preparedPart || matchesMemory(q.before,q.state) ? '' : q.before;
+            q.source = deliveryVersion(q.messages,rec);
+            queues.push(q);
         }
-        const since = Number(state.lastMsgTs) || 0;
-        const batch = phoneBatch(since,range || true);
-        const batchId = replace ? floorKey(replace) : newLocalId('sms');
-        if (batch.messages.length) {
-            // Advancing the legacy timestamp cursor must not make older,
-            // unsynced SMS disappear when a newer batch is acknowledged.
-            const priorVisit = phoneVisits.get(thread)?.prior;
-            const through = Math.max(since, priorTs || mainChatTime(prior || {}, getContext()));
-            for (const m of thread) {
-                if (priorVisit?.has(m) && isSms(m) && !m.ppFloor && !m.ppQueued && !m.archivedIn
-                    && (!through || m.ts > through)) m.ppLocal = true;
-            }
-            for (const m of batch.messages) m.ppQueued = batchId;
-            persistSettingsNow();
+        if (!queues.length) {
+            if (!auto && !silent) toastr?.info?.('没有可导入的小手机内容');
+            return {ok:true,skipped:true,reason:'empty'};
         }
-        const before = getPhoneMemorySummary(ch.key, chatId);
-        const until = batch.messages.reduce((latest, m) => Math.max(latest, Number(m.ts) || 0), since);
-        let summary = '';
-        let inner = '';
-        let mode = 'raw';
-        let prefixCount = batch.cut;
-        if (!batch.messages.length) {
-            // A deliberate manual export of an edited summary is still supported.
-            if (!force || !before || matchesMemory(before,state) || currentRecord()?.preparedPart) {
-                if (!auto && !silent) toastr?.info?.('没有可导入的小手机内容');
-                return { ok: true, skipped: true, reason: 'empty' };
-            }
-            mode = 'memory';
-            inner = summary = before;
-        } else {
-            const tokens = await countPromptTokens(batch.tokenText);
-            const unchanged = () => isCurrent() && getPhoneMemorySummary(ch.key, chatId) === before
-                && samePhoneBatch(batch, since);
-            if (!unchanged()) return { ok: false, reason: 'changed' };
-            if (batch.prefix && (batch.reuse.count || tokens > getMemoryTokenLimit())) {
-                if (!auto && !force && !window.confirm(`本次约 ${tokens} tokens，将保留最近 30 条气泡原文并压缩更早内容。继续？`)) {
-                    return { ok: false, reason: 'cancelled' };
-                }
-                if (btn && !auto) btn.textContent = '压缩中…';
-                if (batch.reuse.count) {
-                    const remaining=batch.messages.slice(batch.reuse.count,batch.cut);
-                    const pieces=[...batch.reuse.texts];
-                    if (remaining.length) {
-                        const rest=batch.messages.slice(batch.reuse.count);
-                        const uncompressed=rest.map(memoryTokenText).join('\n');
-                        if (await countPromptTokens(uncompressed)<=getMemoryTokenLimit()) {
-                            // A few more texts after a completed segment can stay verbatim.
-                            prefixCount=batch.reuse.count;
-                        } else {
-                            if(!unchanged()) return {ok:false,reason:'changed'};
-                            const more=(await compressPhoneTranscript(archiveText(remaining),remaining,unchanged))?.trim();
-                            if (!more) throw Error('压缩未覆盖完整批次');
-                            pieces.push(more);
-                        }
-                    }
-                    summary=pieces.join('\n\n');
-                } else summary=(await compressPhoneTranscript(batch.prefix,batch.messages.slice(0,batch.cut),unchanged))?.trim();
-                if (!unchanged()) return { ok: false, reason: 'changed' };
-                if (!summary) throw new Error('压缩结果为空');
-                mode = 'memory';
-                const raw=prefixCount===batch.cut ? batch.tail : archiveText(batch.messages.slice(prefixCount));
-                inner = `【短信摘要】\n${summary}\n\n【最近短信原文】\n${raw}`;
-            } else {
-                inner = [batch.prefix, batch.tail].filter(Boolean).join('\n');
-            }
-            // A pre-cursor import may already have been saved. Never deduplicate a
-            // new batch just because the summary or the last line happens to match.
-            if (!priorTs && priorMode === 'raw' && priorBody === inner && Number(prior.send_date) >= until) {
-                state.lastMsgTs = until;
-                markDelivered(batch.messages, prior.extra.pocket_phone_batch);
+        persistSettingsNow();
+        const runs = Branches.Archive.deliveryRuns(queues);
+        for (const q of queues) {
+            await planPhoneCompression(q,valid,runs.length>1);
+            if (!valid()) return changed;
+        }
+        if (btn && !auto && runs.some(r=>r.prefix)) btn.textContent = '压缩中…';
+        for (const run of runs) {
+            await renderPhoneRun(run,valid);
+            if (!valid()) return changed;
+        }
+        if (!runs.length) {
+            const q = queues[0];
+            q.summary = q.before;
+            const run = {q, messages:[], inner:q.before, batch:newLocalId('sms'), until:q.since, prefix:0, memoryOnly:true};
+            runs.push(run);
+            q.runs.push(run);
+        }
+        for (const q of queues) {
+            const live = q.pending();
+            if (q.before!==getPhoneMemorySummary(key,host,q.rec) || deliveryVersion(live,q.rec)!==q.source ||
+                live.some((m,i)=>m!==q.messages[i])) return changed;
+        }
+        const last = runs.at(-1);
+        if (runs.length===1 && !replace) {
+            const {prior,state,rec} = last.q;
+            if (!prior?.extra.pocket_phone_until && prior?.extra.pocket_phone_import_mode==='raw'
+                && savedPhoneBody(prior)===last.inner && Number(prior.send_date)>=last.until) {
+                state.lastMsgTs = last.until;
+                markDelivered(last.messages,prior.extra.pocket_phone_batch,rec);
                 persistSettingsNow();
-                return { ok: true, skipped: true, reason: 'duplicate' };
+                return {ok:true,skipped:true,reason:'duplicate'};
             }
         }
-
-        if (!isCurrent()) return { ok: false, reason: 'changed' };
-        const body=wrapPhoneBlockForMainChat(inner,batch.messages);
-        const shareable=mode==='memory' && sharedSource(currentRecord()) && !uncommittedMemory(before)
-            && !batch.reuse.count && batch.messages.length && batch.messages.every(m=>!m.ppPart && m.ppAudience===batch.messages[0].ppAudience && m.ppAudience);
-        // An automatic local segment can survive the hand-off. A manual
-        // summary may contain other notes and is never granted to the group.
-        const privateSummary=mode==='memory' && rec.direct && !uncommittedMemory(before) &&
-            batch.messages.length && batch.messages.every((m,i)=>!m.openingContext && (!m.ppPart ||
-                (i<batch.reuse.count && rec.memoryParts?.some(p=>p.id===m.ppPart && !p.privateSummary))));
-        if (replace && (Branches.Archive.version(replace.mes) !== receipt.body || !chat.includes(replace)))
+        if (replace && (!chat.includes(replace) || Branches.Archive.version(replace.mes)!==
+            rooms.find(r=>r.pendingReceipt?.id===floorKey(replace))?.pendingReceipt.body))
             throw Error('酒馆中待写回的原文已变化');
-        rec.pendingReceipt = {id:batchId, owner, body:Branches.Archive.version(body), source:deliveryVersion(batch.messages)};
-        persistSettingsNow();
-        await appendMessageToMainChat({
-            name: 'Phone',
-            is_user: false,
-            is_system: false,
-            mes: body,
-            extra: {
-                type: 'narrator',
-                pocket_phone_import: true,
-                ...(privateSummary ? {pocket_phone_private_summary:Branches.Archive.version(body)} : {}),
-                ...(shareable ? {pocket_phone_share_summary:Branches.Archive.version(body)} : {}),
-                pocket_phone_import_mode: mode,
-                pocket_phone_count: batch.messages.length,
-                pocket_phone_prefix_count: mode==='memory' ? prefixCount : 0,
-                pocket_phone_import_auto: !!auto,
-                pocket_phone_thread: threadId,
-                pocket_phone_batch: batchId,
-                pocket_phone_until: until,
-                pocket_phone_round: true,
-            },
-        }, isCurrent, replace);
-
-        if (!isCurrent() || deliveryVersion(thread.filter(m=>m.ppQueued===batchId)) !== rec.pendingReceipt.source)
-            return { ok: false, reason: 'changed' };
-        delete rec.pendingReceipt;
-        state.lastSessionFp = fingerprintText(inner);
-        state.lastMsgTs = until;
-        markDelivered(batch.messages, batchId);
-        if (summary) {
-            rememberMemory(summary,state);
-            if (before !== summary && getPhoneMemorySummary(ch.key, chatId) === before) {
-                setPhoneMemorySummary(summary, ch.key, chatId);
-                const ta = document.getElementById('pp-memory-text');
-                if (ta) ta.value = summary;
-            }
+        const id = replace ? floorKey(replace) : runs.length===1 ? last.batch : newLocalId('round');
+        if (runs.length===1) last.batch = id;
+        const message = phoneRoundMessage(runs,id,auto);
+        const body = Branches.Archive.version(message.mes);
+        for (const q of queues) {
+            for (const run of q.runs) for (const m of run.messages) m.ppQueued = run.batch;
+            q.rec.pendingReceipt = {id,owner,body,source:q.source,memory:Branches.Archive.version(q.before),
+                ...(runs.length>1 ? {batches:q.runs.map(r=>r.batch)} : {})};
         }
         persistSettingsNow();
-        if (!auto && !batch.more && isCurrent()) await syncMemoryPage();
-        if (!silent && !batch.more) {
-            toastr?.success?.(mode === 'memory'
-                ? (auto ? '已写入一轮压缩记忆到主对话' : '已导入一轮压缩记忆')
-                : (auto ? '已写入一轮小手机原文到主对话' : '已导入一轮小手机原文'));
+        phoneWriteStatus('正在保存并核对主对话…');
+        await appendMessageToMainChat(message,valid,replace);
+        if (!valid() || queues.some(q=>q.rec.pendingReceipt?.id!==id || deliveryVersion(receiptMessages(q.rec),q.rec)!==q.source))
+            return changed;
+        for (const rec of rooms) if (rec.pendingReceipt?.id===id) delete rec.pendingReceipt;
+        for (const q of queues) {
+            const {rec,state} = q;
+            for (const run of q.runs) markDelivered(run.messages,run.batch,rec);
+            state.lastSessionFp = fingerprintText(q.runs.at(-1).inner);
+            state.lastMsgTs = q.runs.at(-1).until;
+            commitPhoneMemory(q,q.summary);
         }
-        return { ok: true, mode, more: batch.more };
+        persistSettingsNow();
+        if (!auto && valid()) await syncMemoryPage();
+        const mode = message.extra.pocket_phone_import_mode;
+        if (!silent) toastr?.success?.(mode==='memory' ? '已导入一轮压缩记忆' : '已导入一轮小手机原文');
+        return {ok:true,mode};
     };
-    const task = Promise.resolve().then(async () => {
-        let result;
-        do {
-            result = await writeRange();
-        } while (result.ok && result.more && isCurrent());
-        return result;
-    }).catch(err => {
-        console.error('[st-pocket-phone] import to main chat failed', err);
+    const task = Promise.resolve().then(write).catch(err=>{
+        console.error('[st-pocket-phone] import to main chat failed',err);
         if (!silent) toastr?.error?.(`导入失败：${err?.message || err}`);
-        return { ok: false, reason: 'error', error: err };
-    }).finally(() => {
-        phoneImports.delete(scope);
+        return {ok:false,reason:'error',error:err};
+    }).finally(()=>{
+        for (const scope of scopes) phoneImports.delete(scope);
         if (btn) {
             btn.disabled = false;
             btn.textContent = '导入主对话';
         }
     });
-    phoneImports.set(scope, task);
+    for (const scope of scopes) phoneImports.set(scope,task);
     return task;
 }
 

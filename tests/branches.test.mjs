@@ -2558,14 +2558,16 @@ test('late join across 90 bubbles keeps separate audiences, eligible raw tail an
         ui.stampSharedExperience(rec,rec.messages.at(-1));
     }
     assert.ok((await ui.manual()).ok);
-    assert.equal(ui.ctx.chat.length,2);
-    assert.doesNotMatch(ui.ctx.chat[0].mes,/新成员/);
-    assert.match(ui.ctx.chat[1].mes,/新成员/);
+    assert.equal(ui.ctx.chat.length,1);
+    const segments=Branches.Archive.timelineRows(ui.ctx.chat[0]);
+    assert.equal(segments.length,2);
+    assert.doesNotMatch(segments[0].mes,/新成员/);
+    assert.match(segments[1].mes,/新成员/);
     const text=read();
     assert.equal((text.match(/本段摘要/g)||[]).length,1);
     for(let i=1;i<=90;i++)assert.equal(text.split('《短信'+i+'》').length-1,Number(i>60));
     await ui.manual();
-    assert.equal(ui.ctx.chat.length,2);
+    assert.equal(ui.ctx.chat.length,1);
     assert.equal(rec.messages.length,90);
 });
 
@@ -2923,15 +2925,21 @@ test('return to group retains role-only private context before and after a singl
     await go(source);
     assert.equal(ui.ctx.chat.length,1);
     await ui.closePhone();
-    const rows=ui.ctx.chat.slice(1);
+    assert.equal(ui.ctx.chat.length,2);
+    assert.equal(ui.ctx.saveChat.mock.callCount(),1);
+    const floor=ui.ctx.chat[1];
+    assert.equal(floor.mes.match(/<phone>/g).length,1);
+    assert.equal(floor.mes.match(/以下回到线下/g).length,1);
+    assert.match(floor.mes,/出发前集合[\s\S]*仅双方知情[\s\S]*小门等你[\s\S]*我答应了[\s\S]*群里新进展/);
+    const rows=Branches.Archive.timelineRows(floor);
     assert.deepEqual(rows.map(r=>r.extra.pocket_phone_thread),[source.id,dm.id,source.id]);
     assert.deepEqual(rows.map(r=>r.extra.pocket_phone_count),[1,4,1]);
-    assert.match(rows[1].mes,/仅双方知情[\s\S]*小门等你[\s\S]*我答应了[\s\S]*以下回到线下/);
+    assert.match(rows[1].mes,/仅双方知情[\s\S]*小门等你[\s\S]*我答应了/);
     assert.doesNotMatch(rows[0].mes+rows[2].mes,/小门等你|我答应了/);
     assert.equal(ui.currentRecord(),source);
     await check();
     await ui.closePhone();
-    assert.equal(ui.ctx.chat.length,4);
+    assert.equal(ui.ctx.chat.length,2);
     assert.equal(ui.requests.length,0);
 });
 
@@ -2942,18 +2950,20 @@ test('same-time interleaving and interrupted exit retry stay ordered without dup
     add('第三段',21);
     await go(dm);
     add('第四段',21);
-    ui.ctx.saveChat.mock.mockImplementationOnce(async()=>true);
-    ui.ctx.saveChat.mock.mockImplementationOnce(async()=>false,1);
+    ui.ctx.saveChat.mock.mockImplementationOnce(async()=>false);
     assert.equal(await ui.flushPhoneQueue(),false);
-    assert.equal(ui.ctx.chat.length,3);
+    assert.equal(ui.ctx.chat.length,2);
+    assert.ok([source,dm].every(rec=>rec.messages.every(m=>m.ppQueued && !m.ppFloor)));
     assert.equal(ui.currentRecord(),dm);
     const retry=setup(t,structuredClone(ui.settings));
     retry.ctx.chat=structuredClone(ui.ctx.chat);
     assert.equal(await retry.flushPhoneQueue(),true);
-    const rows=retry.ctx.chat.slice(1);
+    const rows=Branches.Archive.timelineRows(retry.ctx.chat[1]);
     assert.deepEqual(rows.map(r=>r.extra.pocket_phone_thread),[source.id,dm.id,source.id,dm.id]);
     assert.deepEqual(rows.map(r=>r.mes.split('<phone>\n')[1].split('\n')[0].split(': ').at(-1)),['出发前集合','第二段','第三段','第四段']);
-    assert.equal(retry.ctx.chat.length,5);
+    assert.equal(retry.ctx.chat.length,2);
+    assert.equal(retry.ctx.saveChat.mock.callCount(),1);
+    assert.ok(retry.listCharacterThreads().every(rec=>!rec.pendingReceipt && rec.messages.every(m=>m.ppFloor && !m.ppQueued)));
 });
 
 test('personal snippets stay scoped to the original group, member, persona, host and visible messages',async t=>{
@@ -3082,4 +3092,180 @@ test('verified local private segment stays attached to the same 30 originals aft
     assert.equal(excerpt(),before);
     dm.memoryParts[0].enabled=false;
     assert.doesNotMatch(excerpt(),/本段摘要/);
+});
+
+test('500 group, 100 private, 15 more group bubbles keep separate thresholds and tails in one host round',async t=>{
+    const {ui,source,dm,add,go}=await linkedPrivateVisit(t);
+    await go(source);
+    for (let i=2;i<=500;i++) add('群消息《'+i+'》',20+i);
+    await go(dm);
+    for (let i=1;i<=100;i++) add('私下《'+i+'》',520+i,
+        i<=3 ? {role:'char',speaker:'林川',speakerId:'a',socialOrigin:'多次来信'+i} : {});
+    await go(source);
+    for (let i=1;i<=15;i++) add('回来《'+i+'》',620+i);
+    ui.ctx.getTokenCountAsync=async text=>text.split('\n').length>30 ? 12000 : 100;
+    ui.summarize.mock.mockImplementation(async prompt=>prompt.includes('群消息《')?'前段群聊摘要':'单独私聊摘要');
+    ui.ctx.addOneMessage=t.mock.fn();
+    await Promise.all([ui.closePhone(),ui.closePhone(),ui.manual()]);
+    assert.equal(ui.ctx.chat.length,2);
+    assert.equal(ui.ctx.addOneMessage.mock.callCount(),1);
+    assert.equal(ui.ctx.saveChat.mock.callCount(),1);
+    assert.equal(ui.summarize.mock.callCount(),2);
+    const [groupPrompt,dmPrompt]=ui.summarize.mock.calls.map(c=>c.arguments[0]);
+    assert.match(groupPrompt,/出发前集合[\s\S]*群消息《470》/);
+    assert.doesNotMatch(groupPrompt,/群消息《471》|私下《|回来《/);
+    assert.match(dmPrompt,/私下《1》[\s\S]*私下《70》/);
+    assert.doesNotMatch(dmPrompt,/群消息《|前段群聊摘要|私下《71》|回来《/);
+    const floor=ui.ctx.chat[1];
+    assert.equal(floor.extra.pocket_phone_count,615);
+    assert.deepEqual(floor.extra.pocket_phone_segments.map(s=>[s.thread,s.count,s.prefix]),
+        [[source.id,500,470],[dm.id,100,70],[source.id,15,0]]);
+    assert.match(floor.mes,/前段群聊摘要[\s\S]*群消息《471》[\s\S]*群消息《500》[\s\S]*单独私聊摘要[\s\S]*私下《71》[\s\S]*私下《100》[\s\S]*回来《1》[\s\S]*回来《15》/);
+    for (const [pattern,count] of [[/群消息《/g,30],[/私下《/g,30],[/回来《/g,15]]) assert.equal(floor.mes.match(pattern).length,count);
+    assert.equal(source.group.summary,'前段群聊摘要');
+    assert.equal(source.group.importState.lastMsgTs,635);
+    assert.equal(dm.group.summary,'单独私聊摘要');
+    assert.equal(dm.group.importState.lastMsgTs,620);
+    const reload=setup(t,structuredClone(ui.settings));
+    reload.ctx.chat=structuredClone(ui.ctx.chat);
+    const [group,peer]=reload.settings.threadStore[key].threads;
+    const read=rec=>{
+        reload.switchToThread(rec);
+        return reload.phoneDataForTurn('接着说',rec.messages.length).mainHistory.map(m=>m.mes).join('\n');
+    };
+    assert.match(read(group),/前段群聊摘要[\s\S]*群消息《471》[\s\S]*回来《15》/);
+    assert.doesNotMatch(read(group),/单独私聊摘要|私下《/);
+    assert.match(read(peer),/单独私聊摘要[\s\S]*私下《71》/);
+    assert.doesNotMatch(read(peer),/群消息《|回来《|前段群聊摘要/);
+    assert.doesNotMatch(JSON.stringify(reload.windowPayload(peer)),/群消息《|回来《|前段群聊摘要/);
+    await reload.closePhone();
+    assert.equal(reload.ctx.chat.length,2);
+    assert.equal(reload.ctx.saveChat.mock.callCount(),0);
+});
+
+test('room totals span short returns while an under-budget peer keeps every original',async t=>{
+    const {ui,source,dm,add,go}=await linkedPrivateVisit(t);
+    for (let i=1;i<=25;i++) add('私信'+i,21+i);
+    await go(source);
+    for (let i=1;i<=20;i++) add('群前'+i,46+i);
+    await go(dm);
+    for (let i=26;i<=45;i++) add('私信'+i,41+i);
+    await go(source);
+    for (let i=1;i<=20;i++) add('群后'+i,86+i);
+    ui.ctx.getTokenCountAsync=async text=>text.includes('群前') && text.includes('群后') ? 10001 : 300;
+    await ui.closePhone();
+    assert.equal(ui.ctx.chat.length,2);
+    const row=ui.ctx.chat[1];
+    assert.deepEqual(row.extra.pocket_phone_segments.map(s=>s.prefix),[1,0,10,0,0]);
+    assert.equal(row.mes.match(/私信\d/g).length,45);
+    assert.equal(row.mes.match(/群[前后]\d/g).length,30);
+    assert.match(row.mes,/本段摘要[\s\S]*私信25[\s\S]*本段摘要[\s\S]*群前11[\s\S]*私信45[\s\S]*群后20/);
+    assert.ok(ui.summarize.mock.calls.every(c=>!c.arguments[0].includes('私信')));
+    assert.equal(dm.group.summary || '','');
+});
+
+test('compression failure in the second room leaves all rooms pending, with no partial host save',async t=>{
+    const {ui,source,dm,add,go}=await linkedPrivateVisit(t);
+    for(let i=1;i<=35;i++)add('私聊内容'+i,21+i);
+    await go(source);
+    for(let i=1;i<=35;i++)add('群里内容'+i,56+i);
+    ui.ctx.getTokenCountAsync=async()=>12000;
+    ui.summarize.mock.mockImplementationOnce(async()=>{throw Error('offline')},1);
+    assert.equal(await ui.flushPhoneQueue(),false);
+    assert.equal(ui.ctx.chat.length,1);
+    assert.equal(ui.ctx.saveChat.mock.callCount(),0);
+    for (const rec of [source,dm]) {
+        assert.ok(rec.messages.every(m=>m.ppQueued && !m.ppFloor));
+        assert.equal(rec.group.importState.lastMsgTs,0);
+        assert.equal(rec.group.summary || '','');
+    }
+    assert.ok(await ui.flushPhoneQueue());
+    assert.equal(ui.ctx.chat.length,2);
+    assert.equal(ui.ctx.saveChat.mock.callCount(),1);
+    assert.ok([source,dm].every(r=>r.messages.every(m=>m.ppFloor && !m.ppQueued)));
+});
+
+test('a merged row follows each host edit and a damaged section boundary cannot leak another room',async t=>{
+    const {ui,source,dm,add,go}=await linkedPrivateVisit(t);
+    add('只告诉你的事',22);
+    await go(source);
+    add('公布行程',23);
+    await ui.closePhone();
+    const row=ui.ctx.chat.at(-1);
+    row.mes=row.mes.replace('只告诉你的事','只告诉你的新约定').replace('公布行程','调整了全体行程');
+    const read=()=>ui.phoneDataForTurn('下一句',ui.currentRecord().messages.length).mainHistory.map(m=>m.mes).join('\n');
+    assert.match(read(),/出发前集合[\s\S]*调整了全体行程/);
+    assert.doesNotMatch(read(),/只告诉你/);
+    ui.switchToThread(dm);
+    assert.match(read(),/只告诉你的新约定/);
+    assert.doesNotMatch(read(),/出发前集合|全体行程/);
+    row.mes=row.mes.replace(row.extra.pocket_phone_segments[1].head,'');
+    assert.doesNotMatch(read(),/出发前集合|全体行程|只告诉你/);
+    ui.switchToThread(source);
+    assert.doesNotMatch(read(),/出发前集合|全体行程|只告诉你/);
+    await ui.closePhone();
+    assert.equal(ui.ctx.chat.length,2);
+});
+
+test('a prepared group summary keeps its entire tail on return, including after a failed host acknowledgement',async t=>{
+    const {ui,source,dm,add,go}=await linkedPrivateVisit(t);
+    await go(source);
+    for (let i=2;i<=50;i++) add('群里第'+i+'句',20+i);
+    await go(dm);
+    add('单独来信',71,{role:'char',speaker:'林川',socialOrigin:'来源'});
+    await go(source);
+    for (let i=1;i<=15;i++) add('继续第'+i+'句',71+i);
+    ui.ctx.getTokenCountAsync=async()=>12000;
+    await ui.buildArchive(source,'part');
+    assert.equal(source.memoryParts[0].count,20);
+    ui.ctx.getRequestHeaders=()=>({});
+    ui.ctx.readBack=[];
+    assert.equal(await ui.flushPhoneQueue(),false);
+    assert.equal(ui.summarize.mock.callCount(),1);
+    assert.ok([source,dm].every(rec=>rec.pendingReceipt && !rec.group.importState.lastMsgTs));
+    assert.equal(ui.ctx.chat.length,2);
+    assert.deepEqual(ui.ctx.chat[1].extra.pocket_phone_segments.map(p=>p.prefix),[20,0,0]);
+    assert.match(ui.ctx.chat[1].mes,/群里第21句[\s\S]*群里第50句[\s\S]*单独来信[\s\S]*继续第15句/);
+    ui.ctx.readBack=structuredClone(ui.ctx.chat);
+    assert.ok(await ui.flushPhoneQueue());
+    assert.equal(ui.ctx.saveChat.mock.callCount(),1);
+    assert.equal(ui.summarize.mock.callCount(),1);
+    assert.equal(source.group.summary,'本段摘要');
+    assert.equal(source.group.importState.lastMsgTs,86);
+    assert.equal(dm.group.importState.lastMsgTs,71);
+    assert.ok([source,dm].every(rec=>!rec.pendingReceipt && rec.messages.every(m=>m.ppFloor && !m.ppQueued)));
+});
+
+test('ordinary chat, two groups and two private contacts share one round, with bounded token counts on frequent switches',async t=>{
+    const {ui,source,threads,dm,go,add}=await linkedPrivateVisit(t);
+    const other={...structuredClone(source),id:'other',title:'另一群',messages:[]};
+    const main={id:'main',mainChatId:source.mainChatId,title:'私聊',messages:[]};
+    threads.push(other,main);
+    add('私聊甲',22);
+    await go(other);
+    add('第二群开场',23);
+    await ui.openPeerRoom(other,[other.group.members[1]]);
+    const peer=ui.currentRecord();
+    add('私聊乙',24);
+    await go(main);
+    add('普通私聊开场',25,{role:'char'});
+    for (let i=0;i<40;i++) {
+        await go(source);
+        add('群聊'+i+'号',26+2*i);
+        await go(main);
+        add('单聊'+i+'号',27+2*i);
+    }
+    ui.ctx.getTokenCountAsync=t.mock.fn(async text=>text.length);
+    await ui.closePhone();
+    assert.equal(ui.ctx.chat.length,2);
+    const row=ui.ctx.chat[1];
+    assert.equal(row.extra.pocket_phone_segments.length,85);
+    assert.equal(ui.ctx.getTokenCountAsync.mock.callCount(),2);
+    assert.equal(ui.summarize.mock.callCount(),0);
+    assert.deepEqual(row.extra.pocket_phone_segments.slice(0,5).map(p=>p.thread),[source.id,dm.id,other.id,peer.id,main.id]);
+    assert.match(row.mes,/出发前集合[\s\S]*林川[\s\S]*私聊甲[\s\S]*第二群开场[\s\S]*小满[\s\S]*私聊乙[\s\S]*小季: 普通私聊开场/);
+    const entries=Array.from(row.mes.matchAll(/(群聊|单聊)(\d+)号/g),m=>m[0]);
+    assert.deepEqual(entries,Array.from({length:40},(_,i)=>['群聊'+i+'号','单聊'+i+'号']).flat());
+    const data=ui.phoneDataForTurn('主私聊',main.messages.length);
+    assert.doesNotMatch(JSON.stringify(data.mainHistory),/出发前集合|私聊甲|私聊乙|第二群开场|群聊\d+号/);
 });
