@@ -4,7 +4,7 @@ import { bubbleTextColor, floatingBubble, phoneNavigation, themeValues } from '.
 
 test('the gallery stays newest first across renders and keeps the pencil fallback', () => {
     const gallery = () => Array.from(phoneNavigation().matchAll(/data-style="([^"]+)"/g), match => match[1]);
-    const order = ['kakao', 'ios-retro', 'win7', 'ios', 'line', 'mono', 'garden', 'cherry-tea', 'bunny-post', 'mint', 'ink'];
+    const order = ['mist-letter-demo', 'kakao', 'ios-retro', 'win7', 'ios', 'line', 'mono', 'garden', 'cherry-tea', 'bunny-post', 'mint', 'ink'];
     assert.deepEqual(gallery(), order);
     assert.equal(themeValues({}).theme.id, 'ink');
     assert.deepEqual(gallery(), order);

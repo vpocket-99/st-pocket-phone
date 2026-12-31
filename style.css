@@ -849,6 +849,46 @@ body.pocket-phone-open #pocket-phone-fab { display: none !important; }
 #pocket-phone-root .pp-earlier-sms i { color: var(--pp-preset-accent); font-size: .85em; }
 #pocket-phone-root .pocket-phone-messages .pp-earlier-sms:active { background: var(--pp-preset-accent-soft); }
 
+/* Float over the message list, above the quote, keyboard and drawer. */
+#pocket-phone-root .pp-jump-slot {
+    position: relative;
+    flex: none;
+    height: 0;
+    z-index: 3;
+}
+#pocket-phone-root #pp-jump-latest {
+    position: absolute;
+    right: max(12px, env(safe-area-inset-right), (100% - 720px) / 2);
+    bottom: 10px;
+    display: grid;
+    place-items: center;
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    margin: 0;
+    border: 1px solid var(--pp-border);
+    border-radius: 50%;
+    background: var(--pp-panel);
+    color: var(--pp-preset-accent, var(--pp-text));
+    box-shadow: 0 2px 9px #11182729;
+    cursor: pointer;
+    touch-action: manipulation;
+}
+#pocket-phone-root #pp-jump-latest[hidden] { display: none; }
+#pocket-phone-root #pp-jump-latest:active { transform: scale(.94); }
+#pocket-phone-root #pp-jump-latest:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+#pocket-phone-root #pp-jump-latest.has-new::after {
+    content: "";
+    position: absolute;
+    right: 0;
+    top: 0;
+    width: 9px;
+    height: 9px;
+    background: #fa5265;
+    border: 2px solid var(--pp-panel);
+    border-radius: 50%;
+}
+
 #pocket-phone-root .pp-sms-time {
     align-self: center;
     flex: none;
@@ -1109,7 +1149,7 @@ body.pocket-phone-open #pocket-phone-fab { display: none !important; }
     background: #fff;
     overflow: hidden;
 }
-#pocket-phone-root .pp-settings-row, #pocket-phone-root .pp-appearance button {
+#pocket-phone-root .pp-settings-row {
     display: flex;
     align-items: center;
     gap: 12px;
@@ -1126,8 +1166,7 @@ body.pocket-phone-open #pocket-phone-fab { display: none !important; }
     cursor: pointer;
 }
 #pocket-phone-root .pp-settings-group > .pp-settings-row:not(:first-child) { border-top: 1px solid #f0f3f1; }
-#pocket-phone-root .pp-settings-row:is(:hover,:active),
-#pocket-phone-root .pp-appearance button:is(:hover,:active) { background: #f2faf6; }
+#pocket-phone-root .pp-settings-row:is(:hover,:active) { background: #f2faf6; }
 .pp-settings-row > span, .pp-idle-switch span { margin-right: auto; flex-shrink: 0; }
 .pp-settings-row small {
     font-size: var(--pp-fs-sm);
@@ -1136,7 +1175,6 @@ body.pocket-phone-open #pocket-phone-fab { display: none !important; }
     text-overflow: ellipsis;
     white-space: nowrap;
 }
-.pp-settings-row.pp-more-item-on small { color: #087553; }
 .pp-settings-row .fa-chevron-right { font-size: 11px; color: #96a59e; }
 .pp-settings-group i[class*="pp-tint-"] {
     display: inline-grid;
@@ -1152,13 +1190,6 @@ body.pocket-phone-open #pocket-phone-fab { display: none !important; }
 .pp-tint-purple { color: #7564b6; background: #f1edfc; }
 .pp-tint-pink { color: #bd5c82; background: #ffebf2; }
 .pp-tint-gold { color: #b8732a; background: #fcf0df; }
-.pp-appearance { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-#pocket-phone-root .pp-appearance button {
-    flex-direction: column;
-    gap: 7px;
-    padding: 16px 0;
-    font-size: var(--pp-fs-sm);
-}
 .pp-settings-page .pp-page-head { margin-bottom: 14px; }
 .pp-settings-page .pp-page-back { background: #e6eeeb; color: #245943; }
 .pp-sticker-import .pp-api-nav { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -2209,7 +2240,6 @@ body.pocket-phone-open #pocket-phone-fab { display: none !important; }
     #pp-modal[data-chat-tool] .pp-modal-actions { margin-top: 9px; }
 }
 
-#pocket-phone-root #pp-more-recall > span { flex-shrink: 1; }
 #pp-recall-percent { flex-shrink: 0; font-variant-numeric: tabular-nums; }
 .pp-recall-editor { color: var(--pp-text); display: grid; gap: 12px; }
 .pp-recall-field, .pp-recall-field span {
@@ -3358,15 +3388,38 @@ body.pocket-phone-open dialog[open] {
 @media (prefers-reduced-motion: reduce) {
     .pocket-phone-bubble[data-role] { transition: none; }
 }
-#pocket-phone-root .pp-time-setting > span { flex: 1; min-width: 0; }
-#pocket-phone-root .pp-time-setting small {
+#pocket-phone-root [data-view="more"] :is(.pp-settings-row,.pp-idle-switch) > span:first-of-type {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+#pocket-phone-root [data-view="more"] .pp-settings-row > span small {
     display: block;
     margin-top: 4px;
     white-space: normal;
     font-weight: var(--pp-fw-regular);
     line-height: 1.45;
 }
+#pocket-phone-root [data-view="more"] #pp-recall-scope { white-space: nowrap; }
+#pp-current-persona { flex: 1 1 0; min-width: 0; text-align: right; }
+#pocket-phone-root #pp-manage-voices { margin-top: 12px; width: 100%; }
+#pocket-phone-root .pp-settings-row .pp-color-pair {
+    display: flex;
+    margin: 0;
+    padding-inline-start: 5px;
+}
+.pp-color-pair::before, .pp-color-pair::after {
+    content: "";
+    width: 21px;
+    height: 21px;
+    margin-inline-start: -5px;
+    border-radius: 50%;
+    box-shadow: inset 0 0 0 1px rgb(0 0 0 / 12%), 0 0 0 2px var(--pp-panel);
+    background: var(--pp-picked-char, var(--pp-char-bubble));
+}
+.pp-color-pair::after { background: var(--pp-picked-user, var(--pp-user-bubble)); }
 .pp-idle-settings { padding: 12px 15px; }
+#pp-manual-help { margin: 6px 0 0 45px; line-height: 1.45; }
 #pocket-phone-root .pp-idle-settings label {
     display: flex;
     align-items: center;
@@ -3865,7 +3918,7 @@ body.pocket-phone-open dialog[open] {
 }
 #pocket-phone-root:is([data-theme="ink"],.pp-stationery) .pp-settings-group > .pp-settings-row:not(:first-child),
 #pocket-phone-root:is([data-theme="ink"],.pp-stationery) .pp-voice-editor { border-top: 1px dashed var(--pp-border); }
-#pocket-phone-root:is([data-theme="ink"],.pp-stationery) :is(.pp-settings-row,.pp-appearance button,.pp-roster-main,.pp-bubble-menu button):is(:hover,:active) {
+#pocket-phone-root:is([data-theme="ink"],.pp-stationery) :is(.pp-settings-row,.pp-roster-main,.pp-bubble-menu button):is(:hover,:active) {
     background: rgb(0 0 0 / 5%);
 }
 #pocket-phone-root:is([data-theme="ink"],.pp-stationery) :is(.pp-settings-wrap h3,.pp-settings-group small,.pp-settings-group .fa-chevron-right,
@@ -4172,7 +4225,7 @@ body.pocket-phone-open dialog[open] {
     justify-self: start;
     padding: 0;
     background: transparent;
-    color: #15151a;
+    color: var(--transcript-ink,#15151a);
 }
 #pocket-phone-root .pp-styles .pp-mini-screen:is([data-sample-skin="win7"],[data-sample-skin="transcript"]) > span::before {
     content: "对方: ";
@@ -4830,7 +4883,6 @@ body.pocket-phone-open dialog[open] {
     box-shadow: none;
 }
 #pocket-phone-root.pp-stationery .pp-api-card :is(summary i,.pp-manual-model button,.pp-api-heading button),
-#pocket-phone-root.pp-stationery .pp-settings-group .pp-more-item-on small,
 #pocket-phone-root.pp-stationery :is(#pp-voice-status,.pp-voice-result):not(.pp-error) { color: var(--pp-accent); }
 #pocket-phone-root.pp-stationery .pocket-phone-panel:not(.pp-preset-view)
     :is(input[type="text"],input[type="search"],input[type="password"],input[type="number"],textarea,select) {
@@ -5764,7 +5816,7 @@ body.pocket-phone-open dialog[open] {
     border-color: #424242;
     box-shadow: 0 0 0 1px #424242;
 }
-#pocket-phone-root[data-theme="mono"] :is(.pp-settings-row,.pp-appearance button,.pp-roster-main,.pp-bubble-menu button):is(:hover,:active) { background: #00000008; }
+#pocket-phone-root[data-theme="mono"] :is(.pp-settings-row,.pp-roster-main,.pp-bubble-menu button):is(:hover,:active) { background: #00000008; }
 #pocket-phone-root[data-theme="mono"] :is(.pp-settings-group,.pp-api-card,.pp-idle-settings,.pp-voice-field,.pp-modal-panel)
     :is(label,button:not(:where(.pp-primary-btn)),strong,summary,summary i,.pp-idle-delay,.pp-voice-note,.pp-voice-field small,.pp-token-slider-val) { color: var(--pp-text); }
 #pocket-phone-root[data-theme="mono"] :is(.pp-settings-wrap h3,.pp-settings-group small,.pp-settings-group .fa-chevron-right,
@@ -6345,7 +6397,7 @@ body.pocket-phone-open dialog[open] {
     background: white;
     color: var(--pp-text);
 }
-#pocket-phone-root[data-theme="line"] :is(.pp-settings-row,.pp-appearance button,.pp-idle-settings label,.pp-page-title,.pp-api-nav button) { color: var(--pp-text); }
+#pocket-phone-root[data-theme="line"] :is(.pp-settings-row,.pp-idle-settings label,.pp-page-title,.pp-api-nav button) { color: var(--pp-text); }
 #pocket-phone-root[data-theme="line"] :is(.pp-settings-group i[class*="pp-tint-"],.pp-page-back,.pp-api-nav,.pp-secondary-btn,.pp-mini-btn) {
     color: var(--pp-text);
     background: #edeef0;
@@ -6851,7 +6903,7 @@ body.pocket-phone-open dialog[open] {
     color: var(--pp-text);
 }
 #pocket-phone-root[data-theme="ios"] :is(.pp-modal-panel,.pp-bubble-menu) { box-shadow: 0 6px 36px #0002; }
-#pocket-phone-root[data-theme="ios"] :is(.pp-section-title,.pp-card-title,.pp-avatar-edit-name,.pp-settings-row,.pp-appearance button,
+#pocket-phone-root[data-theme="ios"] :is(.pp-section-title,.pp-card-title,.pp-avatar-edit-name,.pp-settings-row,
     .pp-page-title,.pp-roster-name,.pp-modal-title,.pp-voice-person strong,.pp-persona-meta strong,.pp-bubble-menu button,
     .pp-api-card summary,.pp-token-slider-val,.pp-quote-copy,.pp-think-panel-title,.pp-think-panel-body) { color: var(--pp-text); }
 #pocket-phone-root[data-theme="ios"] :is(.pocket-phone-panel,.pp-modal-body,.pp-idle-settings) label,
@@ -6862,7 +6914,7 @@ body.pocket-phone-open dialog[open] {
 #pocket-phone-root[data-theme="ios"] :is(.pp-settings-group > .pp-settings-row:not(:first-child),.pp-voice-editor,.pp-section-title) {
     border-top-color: var(--pp-border);
 }
-#pocket-phone-root[data-theme="ios"] :is(.pp-settings-row,.pp-appearance button,.pp-bubble-menu button,.pp-roster-act):is(:hover,:active) {
+#pocket-phone-root[data-theme="ios"] :is(.pp-settings-row,.pp-bubble-menu button,.pp-roster-act):is(:hover,:active) {
     background: var(--ios-fill);
 }
 #pocket-phone-root[data-theme="ios"] .pp-settings-group [class*="pp-tint-"] {
@@ -6876,7 +6928,7 @@ body.pocket-phone-open dialog[open] {
 #pocket-phone-root[data-theme="ios"] .pp-settings-group .pp-tint-gold { background: #ff9500; }
 #pocket-phone-root[data-theme="ios"] .pp-settings-group .pp-tint-pink { background: #ff375f; }
 #pocket-phone-root[data-theme="ios"] :is(.pp-api-heading button,.pp-manual-model button,.pp-saved-id b,.pp-api-card summary i,
-    .pp-compose-note button,.pp-persona-item em,.pp-voice-result,.pp-voice-field label small,.pp-settings-row.pp-more-item-on small) { color: var(--ios-blue); }
+    .pp-compose-note button,.pp-persona-item em,.pp-voice-result,.pp-voice-field label small) { color: var(--ios-blue); }
 #pocket-phone-root[data-theme="ios"] :is(.pp-lang-item.is-active,.pp-persona-item.is-current,.pp-roster-item.is-pinned) {
     border-color: var(--ios-blue);
     background: var(--pp-preset-accent-soft);
@@ -6891,6 +6943,8 @@ body.pocket-phone-open dialog[open] {
 }
 #pocket-phone-root[data-theme="ios"] :is(.pp-voice-edit,.pp-voice-edit::after,.pp-api-card .pp-help) { color: var(--pp-muted); }
 #pocket-phone-root[data-theme="ios"] :is(.pp-api-nav,.pp-think-panel) { background: var(--ios-fill); border-color: var(--pp-border); }
+/* Ignore indentation around the title. The body keeps its own pre-wrap. */
+#pocket-phone-root[data-theme="ios"] .pp-think-panel { white-space: normal; }
 #pocket-phone-root[data-theme="ios"] .pp-api-nav button { color: var(--pp-text); }
 #pocket-phone-root[data-theme="ios"] .pp-api-nav button[aria-pressed="true"] { background: var(--ios-field); color: var(--ios-blue); }
 #pocket-phone-root[data-theme="ios"] .pp-api-card summary::after { border-color: var(--pp-muted); }
@@ -8747,6 +8801,55 @@ body.pocket-phone-open dialog[open] {
     --example-text: #111;
     --example-wall: var(--retro-wall);
 }
+#pocket-phone-root[data-theme-key="ios-retro"][data-ios-dark] #pp-pane-color { --example-text: var(--pp-text); }
+
+/* Miniatures use their own saved mode even while a different pack is active. */
+#pocket-phone-root .pp-theme-page :is(.pp-mini-screen,.pp-color-preview)[data-sample-skin="mist-letter-demo"] {
+    --grid: color-mix(in srgb,var(--pp-depth) 7%,transparent);
+    background-image: linear-gradient(90deg,var(--grid) 1px,transparent 1px),linear-gradient(var(--grid) 1px,transparent 1px);
+    background-size: 15px 15px;
+}
+#pocket-phone-root .pp-styles .pp-mini-screen[data-sample-skin="mist-letter-demo"] {
+    --example-user: var(--pp-picked-user,var(--pp-swatch));
+    background-color: color-mix(in srgb,var(--pp-swatch) 21%,#fffdf6);
+    color: #253634;
+    background-size: 9px 9px;
+}
+#pocket-phone-root .pp-theme-page [data-sample-skin="mist-letter-demo"] > * {
+    border-radius: 3px 12px 12px;
+    box-shadow: 0 1px 1px #15333426;
+}
+#pocket-phone-root .pp-theme-page [data-sample-skin="mist-letter-demo"] > :last-child { border-radius: 12px 3px 12px 12px; }
+#pocket-phone-root .pp-styles [data-ios-dark] .pp-mini-screen[data-sample-skin] { color: #f3f6fc; }
+#pocket-phone-root .pp-styles [data-ios-dark] .pp-mini-screen[data-sample-skin="mist-letter-demo"] {
+    --example-user: var(--pp-picked-user,color-mix(in srgb,var(--pp-depth) 84%,#1d282c));
+    --example-char: var(--pp-picked-char,color-mix(in srgb,var(--pp-depth) 32%,#22282c));
+    background-color: color-mix(in srgb,var(--pp-depth) 13%,#0c1015);
+}
+#pocket-phone-root .pp-styles [data-ios-dark] [data-sample-skin="mist-letter-demo"],
+#pocket-phone-root[data-ios-dark] .pp-color-preview[data-sample-skin="mist-letter-demo"] {
+    --grid: color-mix(in srgb,var(--pp-swatch) 6%,transparent);
+}
+#pocket-phone-root .pp-styles [data-ios-dark] .pp-mini-screen[data-sample-skin="ios-retro"] {
+    --example-user: var(--pp-picked-user,#355b20);
+    --example-char: var(--pp-picked-char,#334358);
+    --retro-glass: linear-gradient(#0003,transparent 11%,#fff3 19%,#ffffff0d 47%,transparent 53%,#0002 76%,#fff2);
+    background: #111b29;
+}
+#pocket-phone-root .pp-styles [data-ios-dark] .pp-mini-screen[data-sample-skin="pink-retro"] {
+    --example-user: var(--pp-picked-user,#663850);
+    --example-char: var(--pp-picked-char,#333c61);
+    background: #1e192a;
+    box-shadow: inset 0 0 0 2px #754c6d,inset 0 0 0 3px #887699;
+}
+#pocket-phone-root .pp-styles [data-ios-dark] .pp-mini-screen[data-sample-skin="win7"] {
+    --example-user: var(--pp-picked-user,#8dbaff);
+    --example-char: var(--pp-picked-char,#ff9a94);
+    --transcript-ink: #edf0fb;
+    background: #12151e;
+    border-color: #484f60;
+    box-shadow: inset 0 12px #242631, inset 1px 13px #101116, inset -1px -1px #606576;
+}
 /* The colour panel and gallery share bubble shapes. Position tails relative
    to their own bubbles, even at the smallest gallery width. */
 #pocket-phone-root .pp-theme-page :is([data-sample-skin="kakao"],[data-sample-skin="ios-retro"],[data-sample-skin="pink-retro"]) > * {
@@ -8886,6 +8989,8 @@ body.pocket-phone-open dialog[open] {
     padding: 0;
     box-shadow: none;
 }
+#pocket-phone-root[data-skin-messages="transcript"][data-ios-dark] .pp-color-preview { background: var(--ios-canvas); }
+#pocket-phone-root[data-skin-messages="transcript"][data-ios-dark] .pp-color-preview > div { color: var(--pp-text); }
 #pocket-phone-root[data-skin-messages="transcript"] .pp-color-preview strong { display: inline; color: var(--example-char); }
 #pocket-phone-root[data-skin-messages="transcript"] .pp-color-preview .pp-example-user strong { color: var(--example-user); }
 #pocket-phone-root[data-skin-messages="transcript"] .pp-color-preview strong::after { content: "："; }

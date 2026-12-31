@@ -1,4 +1,4 @@
-import packs from './theme-packs.js';
+import packs, { nightStyles } from './theme-packs.js';
 
 // A library belongs to one Tavern settings profile. Large files stay out of settings.json.
 const FORMAT = 'pocket-phone-theme';
@@ -10,6 +10,16 @@ const fail = message => { throw new Error(message); };
 const custom = new Map();
 const originals = new Map();
 const themeLimit = 2 * 1024 * 1024;
+
+const xpPalette = `
+#pocket-phone-root[data-skin][data-screen][data-recolored] {
+    --win-bar: linear-gradient(100deg,var(--pp-depth),var(--pp-swatch) 49%,color-mix(in srgb,var(--pp-swatch) 52%,white));
+    --ios-blue: var(--pp-depth);
+    --ios-out: var(--pp-depth);
+    --pp-preset-accent: var(--pp-depth);
+    --win-paper: color-mix(in srgb,var(--pp-swatch) 11%,#f6f5ee);
+    --pp-bg: var(--win-paper);
+}`;
 
 export function readTheme(raw) {
     if (!raw || raw.format !== FORMAT || raw.schemaVersion !== 1) fail('不支持的美化包格式或版本');
@@ -38,6 +48,16 @@ export function readTheme(raw) {
     const plain = css.replace(/url\("data:image\/(?:png|webp|jpeg|svg\+xml);base64,[a-z0-9+/]+=*"\)/gi,'');
     if (/\\|@(?!container\s)|(?:url|src|image|image-set|cross-fade|element|paint|expression|attr)\s*\(|-moz-binding|behavior\s*:|position\s*:\s*fixed|<\/style/i.test(plain)) fail('仅支持本地样式与内嵌图片，不能引用外部资源或脚本');
     Object.assign(pack,{base,messages,header,title,css,preview,version:String(raw.version || '1').slice(0,30)});
+    // Also cover an older exported copy in the local library. A user edit,
+    // even under the same ID, must keep its own stylesheet.
+    if (base === 'ios' && nightStyles[id]) {
+        const day = packs.find(p => p.id === id).css;
+        const fullDay = id === 'win7' ? day + xpPalette : day;
+        if (css === day || css === fullDay) {
+            pack.css = fullDay + nightStyles[id];
+            pack.version = '1.1.0';
+        }
+    }
     if (typeof raw.orb==='string' && /^data:image\/png;base64,[a-z0-9+/]+=*$/i.test(raw.orb)) pack.orb = raw.orb;
     if (raw.colors) {
         const entries = Object.entries(raw.colors);
@@ -94,15 +114,6 @@ xp.colors = {
     olive: ['橄榄绿','#739240','#344e1f'],
     silver: ['银灰紫','#8482a3','#474565'],
 };
-xp.css += `
-#pocket-phone-root[data-skin][data-screen][data-recolored] {
-    --win-bar: linear-gradient(100deg,var(--pp-depth),var(--pp-swatch) 49%,color-mix(in srgb,var(--pp-swatch) 52%,white));
-    --ios-blue: var(--pp-depth);
-    --ios-out: var(--pp-depth);
-    --pp-preset-accent: var(--pp-depth);
-    --win-paper: color-mix(in srgb,var(--pp-swatch) 11%,#f6f5ee);
-    --pp-bg: var(--win-paper);
-}`;
 export const bundledThemes = [...packaged.values()].map(({id, name, base}) => ({
     id, name, font:'default', layout:base==='ios'?'ios':id,
 }));

@@ -99,5 +99,356 @@ export default [
                 "#655080"
             ]
         }
-    }
+    },
+    {
+        format: 'pocket-phone-theme', schemaVersion: 1,
+        id: 'mist-letter-demo', name: '雾青信纸', version: '1.0',
+        base: 'ios', messages: 'grouped', header: 'standard', title: '雾青信纸',
+        preview: ['#f0f6ef','#fffdf6','#b9dcd4','#265e58'],
+        colors: {
+            mist: ['雾青','#b9dcd4','#265e58'],
+            rose: ['藕粉','#f1cdd3','#8a4356'],
+            sea: ['浅蓝','#c4d9f3','#335980'],
+        },
+        options: {font:'default',fontScale:100,palette:'mist'},
+        css: `/* 雾青信纸 · 基于小手机的 iOS 布局。单独导入 CSS 时使用备用色。 */
+#pocket-phone-root[data-skin][data-theme="ios"] {
+    --letter-tint: var(--pp-swatch, #b9dcd4);
+    --letter-ink: var(--pp-depth, #265e58);
+    --letter-paper: #fffdf6;
+    --letter-rule: color-mix(in srgb, var(--letter-ink) 20%, var(--letter-paper));
+
+    --ios-blue: var(--letter-ink);
+    --ios-canvas: color-mix(in srgb, var(--letter-tint) 21%, var(--letter-paper));
+    --ios-ink: #253634;
+    --ios-bar: var(--letter-paper);
+    --ios-fill: color-mix(in srgb, var(--letter-tint) 43%, var(--letter-paper));
+    --ios-field: var(--letter-paper);
+    --ios-in: var(--letter-paper);
+    --ios-out: var(--letter-tint);
+    --ios-on-out: #1d302d;
+    --ios-divider: var(--letter-rule);
+    --pp-bg: var(--ios-canvas);
+    --pp-panel: var(--letter-paper);
+    --pp-border: var(--letter-rule);
+    --pp-muted: #526763;
+}
+
+/* 留出用户已选的聊天背景。用两层细线画纸张格纹。 */
+#pocket-phone-root[data-skin] #pocket-phone-messages:not(.pp-has-custom-bg) {
+    --grid: color-mix(in srgb, var(--letter-ink) 6%, transparent);
+    background-color: var(--ios-canvas);
+    background-image:
+        linear-gradient(90deg, var(--grid) 1px, transparent 1px),
+        linear-gradient(var(--grid) 1px, transparent 1px);
+    background-size: 22px 22px;
+}
+#pocket-phone-root[data-skin] .pocket-phone-topbar {
+    background: var(--letter-paper);
+    border-bottom: 3px double var(--letter-rule);
+}
+#pocket-phone-root[data-skin] #pocket-phone-title {
+    color: var(--letter-ink);
+    letter-spacing: .05em;
+    font-weight: 650;
+}
+#pocket-phone-root[data-skin] .pp-ios-time {
+    color: var(--letter-ink);
+    background: var(--letter-paper);
+    border: 1px dashed var(--letter-rule);
+    border-radius: 4px;
+    letter-spacing: .035em;
+    padding: 3px 11px;
+}
+#pocket-phone-root[data-skin] .pocket-phone-messages { gap: 8px; }
+#pocket-phone-root[data-skin] .pocket-phone-bubble:is(.pp-role-char,.pp-role-user) {
+    border: 1px solid color-mix(in srgb, var(--letter-ink) 16%, transparent);
+    border-radius: 5px 16px 16px 16px;
+    box-shadow: 0 2px 0 color-mix(in srgb, var(--letter-ink) 7%, transparent);
+    line-height: 1.53;
+    padding: .48em .82em;
+}
+#pocket-phone-root[data-skin] .pocket-phone-bubble.pp-role-user {
+    border-radius: 16px 5px 16px 16px;
+}
+#pocket-phone-root[data-skin] .pocket-phone-bubble:is(.pp-role-char,.pp-role-user)::before {
+    content: none;
+}
+
+/* 沿用原有思考和心理话的折叠逻辑。 */
+#pocket-phone-root[data-skin] .pp-think-btn {
+    background: var(--ios-fill);
+    color: var(--letter-ink);
+    border-radius: 6px;
+    border: 1px solid var(--letter-rule);
+}
+#pocket-phone-root[data-skin] .pp-think-btn.is-open {
+    color: var(--letter-paper);
+    background: var(--letter-ink);
+}
+#pocket-phone-root[data-skin] .pp-think-panel {
+    border: 0;
+    border-inline-start: 3px solid var(--letter-ink);
+    background: var(--ios-canvas);
+    border-radius: 2px 8px 8px 2px;
+}
+
+/* 底部输入栏、快捷功能与设置。 */
+#pocket-phone-root[data-skin] .pocket-phone-composer {
+    background: var(--letter-paper);
+    border-top: 1px solid var(--letter-rule);
+}
+#pocket-phone-root[data-skin] .pp-composer-input-wrap {
+    border-radius: 13px;
+    background: var(--ios-canvas);
+}
+#pocket-phone-root[data-skin] .pp-composer-more {
+    color: var(--letter-ink);
+    border-radius: 11px;
+}
+#pocket-phone-root[data-skin] #pp-chat-drawer {
+    background: var(--ios-canvas);
+    border-top: 1px dashed var(--letter-rule);
+}
+#pocket-phone-root[data-skin] #pp-chat-drawer .pp-drawer-grid button span {
+    background: var(--letter-paper);
+    color: var(--letter-ink);
+    border-radius: 12px;
+    border: 1px solid var(--letter-rule);
+    box-shadow: 0 2px 0 var(--letter-rule);
+}
+#pocket-phone-root[data-skin] [data-view="more"] .pp-settings-group {
+    border-radius: 12px;
+    box-shadow: 0 2px 0 var(--letter-rule);
+}
+#pocket-phone-root[data-skin] [data-view="more"] .pp-settings-group i[class*="pp-tint-"] {
+    color: var(--letter-ink);
+    background: var(--ios-fill);
+    border-radius: 8px;
+}
+#pocket-phone-root[data-skin] [data-view="more"] :is(#pp-auto-enabled,#pp-real-time):checked {
+    background: var(--letter-ink);
+}
+`,
+    },
 ];
+
+// The compact packs originally had no fourth slot for the iOS day/night toggle.
+const compactControls = `
+#pocket-phone-root[data-theme="ios"][data-skin][data-screen][data-compact-home] {
+    & .pocket-phone-topbar:has(> [data-tab="sms"]:not([hidden])),
+    &:is([data-screen="sms"],[data-screen="threads"]) .pocket-phone-topbar {
+        grid-template-columns: 44px minmax(0,1fr) 44px 44px;
+    }
+    &[data-screen="home"] .pocket-phone-topbar {
+        grid-template-columns: max-content minmax(0,1fr) 42px 42px;
+    }
+    &[data-screen="home"][data-skin-messages="transcript"] .pocket-phone-topbar {
+        grid-template-columns: minmax(0,1fr) auto 34px 34px;
+    }
+    & .pocket-phone-topbar .pp-ios-mode { grid-area: 1 / -2; justify-self: center; }
+    & .pocket-phone-topbar .pp-ios-mode[aria-pressed=true] { color: #ffda7c; }
+    &[data-ios-dark] .pp-think-btn {
+        color: var(--ios-blue);
+        background: var(--ios-field);
+        opacity: 1;
+    }
+    &[data-ios-dark] .pp-think-btn.is-open { color: var(--pp-text); box-shadow: inset 0 0 0 1px var(--ios-blue); }
+}
+`;
+
+const retroNight = compactControls + `
+#pocket-phone-root[data-theme="ios"][data-skin][data-screen][data-ios-dark] {
+    --retro-wall: #111b29;
+    --retro-stripes: repeating-linear-gradient(90deg,#172433 0 2px,#1b293b 2px 5px);
+    --retro-nav: linear-gradient(#485f80,#304765 49%,#243952 50%,#1b2b44);
+    --retro-key: linear-gradient(#506d92,#36567e 49%,#29466c 50%,#1b3457);
+    --retro-rim: inset 0 1px #ffffff42,inset 0 -1px #04091366,0 1px #ffffff12;
+    --retro-well: inset 0 2px 4px #03091499,0 1px #ffffff26;
+    --retro-glass: linear-gradient(#0003,transparent 11%,#fff3 19%,#ffffff0d 47%,transparent 53%,#0002 76%,#fff2);
+    --retro-lime: #355b20;
+    --retro-pearl: #334358;
+    --ios-canvas: var(--retro-wall);
+    --ios-ink: #f1f6ff;
+    --ios-blue: #a7ceff;
+    --ios-out: #335b90;
+    --ios-fill: #304158;
+    --ios-field: #141f2e;
+    --ios-bar: #1b2a3f;
+    --ios-divider: var(--pp-border);
+    --pp-muted: #b6c5dc;
+    --pp-panel: #223145;
+    --pp-bg: var(--retro-wall);
+    --pp-border: #475b74;
+    --pp-user-bubble: var(--retro-lime);
+    --pp-preset-bg: var(--pp-bg);
+    --pp-preset-border: var(--pp-border);
+    --pp-preset-accent: var(--ios-blue);
+    --pp-preset-accent-soft: var(--ios-fill);
+
+    & .pocket-phone-topbar { border-color: #111828; box-shadow: var(--retro-rim); }
+    & .pocket-phone-messages { --ios-on-out: #f6fff1; }
+    & .pocket-phone-messages:not(.pp-has-custom-bg) :is(.pp-ios-time,.pp-ios-status),
+    & :is(.pp-ios-heading h2,.pp-page-title,.pp-section-title) {
+        color: var(--pp-muted);
+        text-shadow: 0 1px #0007;
+    }
+    & .pocket-phone-bubble:not(.pp-role-meta,.pp-typing,.pp-quote-ready,.pp-role-sticker,.pp-role-photo,:has(.pp-user-photo,.pp-sticker-image)) {
+        box-shadow: inset 0 2px 3px #0003,inset 0 -2px 3px #fff3;
+        &::before { background-image: linear-gradient(transparent,#fff2); }
+    }
+    & .pocket-phone-composer, & #pp-chat-drawer[aria-label],
+    & :is(.pp-modal-panel,.pp-bubble-menu,#pp-expressions,.pp-think-panel) {
+        background: linear-gradient(var(--ios-fill),var(--ios-bar));
+        border-color: var(--pp-border);
+        box-shadow: var(--retro-rim);
+    }
+    & .pp-ios-tools button, & #pp-chat-drawer .pp-drawer-grid button { color: var(--pp-text); }
+    & .pp-composer-input-wrap, & .pp-ios-search {
+        background: var(--ios-field);
+        border-color: var(--pp-border);
+        box-shadow: var(--retro-well);
+    }
+    & :is(.pp-settings-group,.pp-avatar-edit-card,.pp-api-card,.pp-roster-item,.pp-window-actions,
+        .pp-window,.pp-memory-card,.pp-memory-options,.pp-card,.pp-persona-item,.pp-lang-item,.pp-ios-recents:has(.pp-ios-thread)) {
+        background: linear-gradient(var(--pp-panel),var(--ios-bar));
+        border-color: var(--pp-border);
+        box-shadow: var(--retro-rim);
+    }
+    & .pp-ios-thread time, & .pp-speaker { color: var(--ios-blue); }
+    & .pp-ios-thread strong { color: var(--pp-text); }
+    & :is(.pp-wallet-tabs,.pp-api-nav) { background: var(--ios-field); }
+    & :is(.pocket-phone-panel,.pp-modal-panel) :is(.pp-secondary-btn,.pp-mini-btn),
+    & :is(.pp-wallet-tabs,.pp-api-nav) button:not([aria-pressed="true"]),
+    & :is(.pp-preset-tools,.pp-pe-tools) button:not(#pp-new-preset) {
+        background: linear-gradient(var(--ios-fill),var(--ios-bar));
+        color: var(--pp-text);
+        border-color: var(--pp-border);
+    }
+    & .pp-theme-page { --theme-line: 1px solid var(--pp-border); --theme-mark: var(--ios-blue); }
+    & .pp-styles [data-style] { box-shadow: 0 1px #ffffff18; }
+    & :is(#pp-auto-enabled,#pp-real-time,#pp-show-avatars,.pp-sticker-enabled) {
+        box-shadow: var(--retro-well);
+        &:not(:checked) { background: var(--ios-fill); }
+    }
+}
+`;
+
+const pinkNight = retroNight + `
+#pocket-phone-root[data-theme="ios"][data-skin][data-screen][data-ios-dark] {
+    --retro-nav: linear-gradient(105deg,#232044,#38396a 65%,#4d5387);
+    --retro-key: linear-gradient(#715683,#493c69);
+    --retro-wall: #1e192a;
+    --retro-stripes: linear-gradient(110deg,#261d32,#211d35 60%,#301f36);
+    --retro-lime: #663850;
+    --retro-pearl: #333c61;
+    --retro-rim: inset 1px 1px #ffffff42,inset -1px -1px #151127;
+    --retro-well: inset 1px 1px #120f21,1px 1px #ffffff26;
+    --pink-key: linear-gradient(#65557c,#493e60);
+    --pink-edge: 1px solid #81688c;
+    --ios-ink: #fff3fa;
+    --ios-blue: #f6b7d7;
+    --ios-out: #8a476b;
+    --ios-fill: #47314f;
+    --ios-field: #211a2d;
+    --ios-bar: #2e253f;
+    --pp-muted: #d3bcd9;
+    --pp-panel: #352a44;
+    --pp-border: #634e70;
+    & .pocket-phone-screen { border-color: #754c6d; }
+    & .pocket-phone-messages { --ios-on-out: #fff2f8; scrollbar-color: #7c638a var(--retro-wall); }
+    & .pocket-phone-bubble:not(.pp-role-meta,.pp-typing,.pp-quote-ready,.pp-role-sticker,.pp-role-photo,:has(.pp-user-photo,.pp-sticker-image)) {
+        box-shadow: inset 1px 1px #ffffff25,1px 1px #160f23;
+        &::before { background-image: none; }
+    }
+    & .pocket-phone-topbar :is(.pp-toolbar-btn,.pp-ios-edit), & .pp-page-back {
+        background: var(--pink-key); color: var(--pp-text); border: var(--pink-edge); border-radius: 2px;
+    }
+    & .pocket-phone-topbar .pp-ios-mode[aria-pressed=true] { color: #ffda7c; }
+    /* These pixel glyphs have dark ink baked into their transparent PNGs. */
+    & .pocket-phone-topbar [data-action="close"]::before, & .pp-line-back > svg,
+    & .pocket-phone-topbar [data-tab="sms"] > svg, & .pp-composer-more > svg,
+    & .pp-settings-row .fa-chevron-right::before, & .fa-plus::before, & .fa-xmark::before {
+        filter: brightness(4) saturate(.6) !important;
+    }
+    & .pp-ios-tools { background: linear-gradient(110deg,#45314e,#312540); border-color: var(--pp-border); box-shadow: var(--retro-rim); }
+    & .pp-wallet-summary [data-wallet-act=credit] { color: var(--pp-text); }
+    & #pp-chat-drawer [data-drawer-page]::before { background: var(--ios-fill); }
+    & #pp-chat-drawer [data-drawer-page][aria-current=true]::before { background: var(--ios-blue); }
+}
+`;
+
+const xpNight = compactControls + `
+#pocket-phone-root[data-theme="ios"][data-skin][data-screen][data-ios-dark] {
+    --win-paper: color-mix(in srgb,var(--pp-swatch,#1054b8) 12%,#242631);
+    --win-bar: linear-gradient(100deg,var(--pp-depth,#082879),color-mix(in srgb,var(--pp-swatch,#1054b8) 68%,#0a1422));
+    --win-key: linear-gradient(#484e5e,#343947 60%,#2a2e3a);
+    --win-up: inset 1px 1px #74798a,inset -1px -1px #10121a,inset -2px -2px #252732;
+    --win-in: inset 1px 1px #101116,inset 2px 2px #080910,inset -1px -1px #606576,inset -2px -2px #333746;
+    --ios-canvas: #12151e;
+    --ios-ink: #edf0fb;
+    --ios-blue: color-mix(in srgb,var(--pp-swatch,#1054b8) 36%,white);
+    --ios-fill: #343a49;
+    --ios-field: var(--ios-canvas);
+    --ios-divider: var(--pp-border);
+    --ios-out: var(--pp-depth,#173e83);
+    --ios-on-out: white;
+    --pp-panel: #1b1e29;
+    --pp-muted: #b6bfd5;
+    --pp-border: #484f60;
+    --pp-preset-border: var(--pp-border);
+    --pp-preset-accent: var(--ios-blue);
+    --pp-preset-accent-soft: var(--ios-fill);
+    --pp-char-bubble: #ff9a94;
+    --pp-user-bubble: #8dbaff;
+
+    & .pocket-phone-screen, & .pp-ios-thread { border-color: var(--pp-border); }
+    & .pocket-phone-topbar { box-shadow: inset 0 1px #ffffff38; }
+    & .pocket-phone-topbar :is(.pp-toolbar-btn,.pp-ios-edit), & .pp-page-back,
+    & :is(.pp-primary-btn,.pp-secondary-btn,.pp-mini-btn,.pp-api-nav button,.pp-preset-tools button,.pp-modal-actions button),
+    & .pocket-phone-composer :is(.pp-composer-btn,.pp-photo-attach,.pp-voice-attach),
+    & .pp-ios-tools button, & .pp-ios-search { color: var(--pp-text); }
+    & :is(.pp-ios-search,.pp-ios-recents,.pp-composer-input-wrap,.pp-settings-group,.pp-api-card,.pp-memory-card,.pp-window-actions) {
+        background: var(--pp-panel);
+    }
+    & .pp-ios-thread strong { color: var(--ios-blue); }
+    & .pp-ios-thread time, & #pocket-phone-messages .pp-ios-time { color: var(--pp-muted); }
+    & .pp-ios-thread .pw-toggle::before { background: var(--win-key); color: var(--pp-text); }
+    & .pp-ios-thread:has([aria-expanded=true]), & .pp-ios-thread:hover, & .pw-list button:hover,
+    & .pp-ios-tools button:is(:hover,:active) { background: var(--ios-fill); }
+    & .pp-ios-tools, & .pp-ios-tools button+button { border-color: #11141e; box-shadow: inset 1px 1px #ffffff22; }
+    & .pp-ios-home .pp-ios-recents, & .pocket-phone-messages { scrollbar-color: #555d72 var(--win-paper); }
+    & .pocket-phone-messages:not(.pp-has-custom-bg) { background: var(--ios-canvas); }
+    & #pocket-phone-messages .pocket-phone-bubble:not(.pp-role-meta,.pp-typing,.pp-quote-ready) { color: var(--pp-text); }
+    & #pocket-phone-messages :is(.pp-sender-label,.pp-group-row .pp-speaker) { color: var(--pp-char-bubble); }
+    & #pocket-phone-messages .user .pp-sender-label { color: var(--pp-user-bubble); }
+    & .pp-theme-page { --theme-mark: var(--ios-blue); --theme-line: 1px solid var(--pp-border); }
+    & .pp-think-btn { border-radius: 1px; box-shadow: var(--win-up); }
+    & .pp-think-panel { border-radius: 0; box-shadow: var(--win-in); background: var(--win-paper); }
+}
+`;
+
+const letterNight = `
+#pocket-phone-root[data-theme="ios"][data-skin][data-ios-dark] {
+    --letter-ink: var(--letter-tint);
+    --letter-paper: color-mix(in srgb,var(--pp-depth,#265e58) 24%,#151b20);
+    --ios-blue: var(--letter-ink);
+    --ios-canvas: color-mix(in srgb,var(--pp-depth,#265e58) 13%,#0c1015);
+    --ios-ink: #f2f4ee;
+    --ios-fill: color-mix(in srgb,var(--letter-tint) 12%,var(--letter-paper));
+    --ios-in: color-mix(in srgb,var(--letter-tint) 7%,var(--letter-paper));
+    --ios-out: color-mix(in srgb,var(--pp-depth,#265e58) 84%,#1d282c);
+    --ios-on-out: #fffdf6;
+    --pp-muted: color-mix(in srgb,var(--letter-tint) 70%,#909499);
+    & .pp-think-panel { background: var(--letter-paper); }
+    & .pp-composer-more { background: var(--ios-fill); }
+    & [data-view="more"] :is(#pp-auto-enabled,#pp-real-time):checked { background: var(--pp-depth,#265e58); }
+}
+`;
+
+export const nightStyles = {
+    'ios-retro': retroNight,
+    'pink-retro': pinkNight,
+    win7: xpNight,
+    'mist-letter-demo': letterNight,
+};

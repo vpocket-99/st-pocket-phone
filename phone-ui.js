@@ -265,7 +265,7 @@ export function chatDrawer(walletIcon) {
         ['wallet', '我的钱包', walletIcon('wallet')],
         ['toggle-multilang', '多语言', svg('24 24', '<path d="M2 6h13M8 3v3m4.5 0q-1 8-10 12M5 9q2 4.5 6 6m1 6 5-12 5 12m-8.4-4h6.8"/>', 1.8)],
         ['chat-bg', '聊天背景', lineIcon('photo')],
-        ['more', '全部设置', penIcon('settings')],
+        ['more', '更多设置', penIcon('settings')],
     ];
     // The group picker and the one-to-one call share one spot.
     const pages = [tools.slice(0, 9), tools.slice(9)];
@@ -732,6 +732,13 @@ function themePage() {
     </section>`;
 }
 
+// Do not offer the switch on a day-only replacement of an iOS pack.
+function supportsNight(id, settings) {
+    if (id === 'ios') return true;
+    const pack = importedTheme(themeAsset(id, settings));
+    return pack?.base === 'ios' && pack.css.includes('[data-ios-dark]');
+}
+
 export function themeValues(settings) {
     const theme = themes.find(t => t.id === themeFamily(settings.phoneTheme)) || themes[0];
     const options = settings.phoneAppearance?.[settings.phoneTheme] ?? settings.phoneAppearance?.[theme.id];
@@ -742,7 +749,7 @@ export function themeValues(settings) {
     const fontScale = Number.isFinite(percent)
         ? Math.min(fontSize.max, Math.max(fontSize.min, Math.round(percent / fontSize.step) * fontSize.step))
         : fontSize.normal;
-    const dark = theme.id === 'ios' && options?.dark === true;
+    const dark = options?.dark === true && supportsNight(theme.id, settings);
     return { theme, face, tone, fabric, fontScale, dark, palette: selectedPalette(settings, theme.id) };
 }
 
@@ -847,7 +854,11 @@ function paintPalette(root, page, settings, theme) {
         }
     }
     tint(root, theme.id);
-    for (const tile of page.querySelectorAll('[data-style]')) tint(tile, tile.dataset.style);
+    for (const tile of page.querySelectorAll('[data-style]')) {
+        const id = tile.dataset.style;
+        tint(tile, id);
+        tile.toggleAttribute('data-ios-dark', settings.phoneAppearance?.[id]?.dark === true && supportsNight(id, settings));
+    }
     const choices = theme.id === 'ios-retro' ? Object.keys(retroColors) : palettes[theme.id];
     const ios = theme.id === 'ios';
     const picker = page.querySelector('#pp-ios-color');
@@ -897,10 +908,9 @@ function paintTheme(root, settings) {
     root.toggleAttribute('data-compact-home',classicHeader);
     root.toggleAttribute('data-ios-dark', dark);
     const mode = root.querySelector('.pp-ios-mode');
-    mode.hidden = theme.id !== 'ios';
+    mode.hidden = !supportsNight(theme.id, settings);
     mode.setAttribute('aria-pressed', String(dark));
     mode.title = dark ? '切换到日间模式' : '切换到夜间模式';
-    root.querySelector('[data-style="ios"]').toggleAttribute('data-ios-dark', settings.phoneAppearance?.ios?.dark === true);
     root.querySelector('.pp-expression-toggle').innerHTML = expressionIcon(theme.id);
     root.dataset.font = face;
     const garden = theme.id === 'garden';
@@ -975,8 +985,8 @@ export function bindThemePage(root, getSettings, save, editColors) {
         else paintTheme(root, settings);
         save();
     };
-    root.querySelector('.pp-ios-mode').addEventListener('click', () => {
-        if (getSettings().phoneTheme === 'ios') change({ dark: !root.hasAttribute('data-ios-dark') });
+    root.querySelector('.pp-ios-mode').addEventListener('click', event => {
+        if (!event.currentTarget.hidden) change({ dark: !root.hasAttribute('data-ios-dark') });
     });
     for (const palette of root.querySelectorAll('.pp-garden-colors')) {
         palette.addEventListener('click', event => {

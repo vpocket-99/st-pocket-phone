@@ -57,12 +57,6 @@ function sendKeys() {
         <button type="button" data-wallet-act="packet">${badge('packet')}发红包</button>`;
 }
 
-export function shortcuts() {
-    return `<nav class="pp-settings-group pp-pay-shortcuts" aria-label="钱包与转账">
-        <button type="button" data-tab="wallet">${badge('wallet')}我的钱包</button>${sendKeys()}
-    </nav>`;
-}
-
 export function card(message) {
     const p = message.payment;
     const sent = message.role === 'user';

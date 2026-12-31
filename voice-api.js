@@ -352,7 +352,7 @@ export async function fetchVoiceAudio(options, text, emotion, signal) {
                 1039: '请求过于频繁，请稍后再试',
                 2013: '请求参数无效，请核对模型和音色',
                 2049: '密钥无效，请核对密钥和「语音 → 高级设置」中的站点',
-                2054: '当前账号找不到该音色，请在「更多」核对完整的 Voice ID',
+                2054: '当前账号找不到该音色，请在「＋ → 音色 ID」核对完整的 Voice ID',
             }[code] || '合成失败，请核对语音设置';
             throw new Error(`MiniMax（${code}）${reason}`);
         }

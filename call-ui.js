@@ -423,7 +423,7 @@ export function settingsDialog(openModal, saved, preset, save) {
         '<option value="'+k+'" '+(opts[key]===k?'selected':'')+'>'+v+'</option>').join('')+'</select></label>';
     const checkbox = (key,label) => '<label>'+label+'<input type="checkbox" name="'+key+'" '+(opts[key]?'checked':'')+'></label>';
     const fields = { invite:'电话邀请',mode:'通话模式',ambient:'环境音' };
-    openModal({ title:'电话', chatTool:'call-settings', okLabel:'保存',
+    openModal({ title:'通话偏好', chatTool:'call-settings', okLabel:'保存',
         bodyHtml:'<div class="pp-call-settings">'+select('incoming','角色主动来电',{off:'关闭',asked:'仅在我提出时',natural:'自然判断',active:'更积极'})
             +select('answer','角色接听方式',{natural:'根据情境',always:'必定接听'})
             +checkbox('follow','拒接或未接后允许回应')+checkbox('sounds','显示环境音描述')+checkbox('ring','来电铃声')+checkbox('vibrate','来电振动（设备支持时）')

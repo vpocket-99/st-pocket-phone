@@ -44,7 +44,7 @@ import { mountMemberPicker } from './member-picker.js';
 const MODULE_NAME = 'st-pocket-phone';
 const EXTENSION_FOLDER = `scripts/extensions/third-party/${MODULE_NAME}`;
 /** 升级 UI 结构时递增，确保旧 DOM 被重建 */
-const PP_UI_VERSION = '132';
+const PP_UI_VERSION = '134';
 const PP_EXPORT_VERSION = 2;
 /** 导入/压缩触发阈值默认值（可在总结记忆页改） */
 const DEFAULT_MEMORY_TOKEN_LIMIT = 10000;
@@ -238,6 +238,7 @@ let activeThread = [];
 // Display only. The full array and its absolute indices belong to the thread.
 const SMS_PAGE_SIZE = 50;
 let visibleSmsCount = SMS_PAGE_SIZE;
+let renderedSmsStart = null;
 /** Only this turn may update the conversation or release the composer. */
 let activeReply = null;
 let liveCall = null, closeCallReader;
@@ -1669,6 +1670,13 @@ function ensureUi() {
                 <section id="pp-call-log" class="pocket-phone-view" data-view="call-log" aria-label="通话记录"></section>
                 <div class="pocket-phone-view" data-view="sms">
                     <div class="pocket-phone-messages" id="pocket-phone-messages"></div>
+                    <div class="pp-jump-slot">
+                        <button type="button" id="pp-jump-latest" title="回到最新消息" aria-label="回到最新消息" aria-controls="pocket-phone-messages" hidden>
+                            <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M12 4v15m-7-7 7 7 7-7"/>
+                            </svg>
+                        </button>
+                    </div>
                     <div id="pp-quote-preview" class="pp-compose-note" hidden>
                         <div class="pp-quote-copy"></div>
                         <button type="button" id="pp-cancel-quote" aria-label="取消引用" title="取消引用"><i class="fa-solid fa-xmark"></i></button>
@@ -1914,75 +1922,49 @@ function ensureUi() {
                 <div class="pocket-phone-view pocket-phone-panel pp-settings-page pp-wallet-page" data-view="wallet"></div>
                 <div class="pocket-phone-view pocket-phone-panel pp-settings-page" data-view="more">
                     <div class="pp-settings-wrap">
-                        ${WalletUI.shortcuts()}
-                        <h3>角色设置</h3>
-                        <div class="pp-settings-group">
-                            <button type="button" class="pp-settings-row" data-more-action="voice-id" aria-label="音色设置">
-                                <i class="fa-solid fa-wave-square pp-tint-mint"></i>
-                                <span>音色设置</span>
-                                <small id="pp-more-voice-summary"></small>
-                                <i class="fa-solid fa-chevron-right"></i>
-                            </button>
-                            <button type="button" class="pp-settings-row" data-more-action="toggle-multilang" id="pp-more-multilang">
-                                <i class="fa-solid fa-language pp-tint-blue"></i>
-                                <span>多语言</span>
-                                <small class="pp-more-multilang-label"></small>
-                                <i class="fa-solid fa-chevron-right"></i>
-                            </button>
-                            <button type="button" class="pp-settings-row" data-more-action="memory">
-                                <i class="fa-solid fa-book-open pp-tint-purple"></i>
-                                <span>记忆管理</span>
-                                <i class="fa-solid fa-chevron-right"></i>
-                            </button>
-                            <button type="button" class="pp-settings-row" id="pp-more-recall" data-more-action="recall" aria-haspopup="dialog" hidden>
-                                <i class="fa-solid fa-rotate-left pp-tint-gold"></i>
-                                <span>撤回后可见概率</span>
-                                <small id="pp-recall-percent"></small>
-                                <i class="fa-solid fa-chevron-right"></i>
-                            </button>
-                        </div>
-                        <section class="pp-character-stickers" aria-label="表情包使用设置"></section>
-                        <h3>对话</h3>
-                        <div class="pp-settings-group">
+                        <h3 id="pp-reply-heading">回复与时间</h3>
+                        <div class="pp-settings-group" role="group" aria-labelledby="pp-reply-heading">
                             <section class="pp-idle-settings" aria-label="回复方式">
                                 <label class="pp-idle-switch" for="pp-auto-enabled">
-                                    <i class="fa-solid fa-clock pp-tint-mint"></i><span>停止输入后自动回复</span>
+                                    <i class="fa-solid fa-clock pp-tint-mint" aria-hidden="true"></i><span>停止输入后自动回复</span>
                                     <input type="checkbox" id="pp-auto-enabled" role="switch" aria-describedby="pp-manual-help" />
                                 </label>
-                                <label class="pp-idle-delay">停止输入 <input type="number" id="pp-auto-seconds" min="1" max="300" step="1" inputmode="numeric" aria-label="等待秒数" /> 秒后发送草稿和气泡</label>
+                                <label class="pp-idle-delay">等待 <input type="number" id="pp-auto-seconds" min="1" max="300" step="1" inputmode="numeric" aria-label="等待秒数" /> 秒后发送</label>
                                 <p class="pp-voice-note" id="pp-manual-help">关闭后，点发送只添加气泡。输入框为空时再点一次发送，角色才会回复。</p>
                             </section>
-                            <button type="button" class="pp-settings-row" data-more-action="call-settings" aria-haspopup="dialog">
-                                <i class="fa-solid fa-phone pp-tint-mint"></i><span>电话</span><i class="fa-solid fa-chevron-right"></i>
-                            </button>
-                            <label class="pp-settings-row pp-time-setting" for="pp-real-time">
+                            <label class="pp-settings-row" for="pp-real-time">
                                 <i class="fa-solid fa-calendar-days pp-tint-blue" aria-hidden="true"></i>
-                                <span>真实时间感知<small id="pp-time-help">每天标注一次日期，时分至少间隔 15 分钟。问时间时用当前时分。</small></span>
+                                <span>真实时间感知<small id="pp-time-help">每天标一次日期，时间标记至少间隔 15 分钟。问时间时用当前时分。</small></span>
                                 <input type="checkbox" id="pp-real-time" role="switch" aria-label="真实时间感知" aria-describedby="pp-time-help" />
                             </label>
-                            <button type="button" class="pp-settings-row" data-more-action="offline" aria-haspopup="dialog" hidden>
-                                <i class="fa-solid fa-location-dot pp-tint-mint"></i>
-                                <span>到线下互动</span>
-                                <i class="fa-solid fa-chevron-right"></i>
+                        </div>
+                        <h3 id="pp-interaction-heading">互动规则</h3>
+                        <div class="pp-settings-group" role="group" aria-labelledby="pp-interaction-heading">
+                            <button type="button" class="pp-settings-row" id="pp-more-recall" data-more-action="recall" aria-haspopup="dialog" hidden>
+                                <i class="fa-solid fa-rotate-left pp-tint-gold" aria-hidden="true"></i>
+                                <span>撤回后可见概率<small id="pp-recall-scope"></small></span>
+                                <small id="pp-recall-percent"></small>
+                                <i class="fa-solid fa-chevron-right" aria-hidden="true"></i>
                             </button>
-                            <button type="button" class="pp-settings-row" data-more-action="new-chat">
-                                <i class="fa-solid fa-comments pp-tint-blue"></i>
-                                <span>窗口管理</span>
-                                <i class="fa-solid fa-chevron-right"></i>
-                            </button>
-                            <button type="button" class="pp-settings-row" data-more-action="switch-user">
-                                <i class="fa-solid fa-user-group pp-tint-purple"></i>
-                                <span>切换身份</span>
-                                <i class="fa-solid fa-chevron-right"></i>
+                            <button type="button" class="pp-settings-row" data-more-action="call-settings" aria-haspopup="dialog">
+                                <i class="fa-solid fa-phone pp-tint-mint" aria-hidden="true"></i>
+                                <span>通话偏好<small>来电、接听、铃声与通话提示词</small></span>
+                                <i class="fa-solid fa-chevron-right" aria-hidden="true"></i>
                             </button>
                         </div>
-                        <h3>聊天外观</h3>
-                        <div class="pp-settings-group pp-appearance">
-                            <button type="button" data-more-action="bubble-color">
-                                <i class="fa-solid fa-palette pp-tint-gold"></i>气泡颜色
+                        <h3 id="pp-personal-heading">身份与外观</h3>
+                        <div class="pp-settings-group" role="group" aria-labelledby="pp-personal-heading">
+                            <button type="button" class="pp-settings-row" data-more-action="switch-user" aria-haspopup="dialog">
+                                <i class="fa-solid fa-user-group pp-tint-purple" aria-hidden="true"></i>
+                                <span>切换身份</span>
+                                <small id="pp-current-persona"></small>
+                                <i class="fa-solid fa-chevron-right" aria-hidden="true"></i>
                             </button>
-                            <button type="button" data-more-action="chat-bg">
-                                <i class="fa-solid fa-image pp-tint-mint"></i>对话背景
+                            <button type="button" class="pp-settings-row" data-more-action="bubble-color" aria-haspopup="dialog">
+                                <i class="fa-solid fa-palette pp-tint-pink" aria-hidden="true"></i>
+                                <span id="pp-more-color-label">气泡颜色</span>
+                                <span class="pp-color-pair" aria-hidden="true"></span>
+                                <i class="fa-solid fa-chevron-right" aria-hidden="true"></i>
                             </button>
                         </div>
                     </div>
@@ -2022,7 +2004,7 @@ function ensureUi() {
                         </div>
                         <h3>共享表情包 <span id="pp-sticker-count"></span></h3>
                         <div id="pp-sticker-packs"></div>
-                        <p class="pp-voice-note">新表情包默认对所有角色开启。可在「更多」里为当前角色单独关闭。重复导入同名包会合并内容。</p>
+                        <p class="pp-voice-note">新表情包默认对所有角色开启。可在「＋ → 表情包设置」里为当前角色单独关闭。重复导入同名包会合并内容。</p>
                         <details class="pp-api-card pp-sticker-variable">
                             <summary>查看变量 <code>{{phoneStickers}}</code></summary>
                             <p class="pp-help"><span id="pp-sticker-scope"></span>变量只包含描述。回复 <span id="pp-sticker-example"></span> 时显示对应图片。</p>
@@ -2034,7 +2016,7 @@ function ensureUi() {
                 <div class="pocket-phone-view pocket-phone-panel pp-settings-page" data-view="character-voice">
                     <div class="pp-settings-wrap">
                         <div class="pp-page-head">
-                            <button type="button" class="pp-page-back" id="pp-character-voice-back" aria-label="返回更多">
+                            <button type="button" class="pp-page-back" id="pp-character-voice-back" aria-label="返回桌面">
                                 <i class="fa-solid fa-chevron-left"></i>
                             </button>
                             <div class="pp-page-title">音色设置</div>
@@ -2053,7 +2035,7 @@ function ensureUi() {
 
                 <div class="pocket-phone-view pocket-phone-panel" data-view="memory">
                     <div class="pp-page-head">
-                        <button type="button" class="pp-page-back" id="pp-memory-back" title="返回更多" aria-label="返回更多">
+                        <button type="button" class="pp-page-back" id="pp-memory-back" title="返回桌面" aria-label="返回桌面">
                             <i class="fa-solid fa-chevron-left"></i>
                         </button>
                         <div class="pp-page-title">记忆管理</div>
@@ -2191,7 +2173,7 @@ function ensureUi() {
     // Minimized calls allow scrolling, reading photos and returning to the call.
     const guard = event => {
         if (!liveCall || !root.classList.contains('pp-in-call')) return;
-        if (event.target.closest('.pp-call, #pp-modal, [data-action="close"], .pp-earlier-sms, .pp-user-photo, [data-media-act="expand"], [data-think-toggle], [data-i18n-toggle]')) return;
+        if (event.target.closest('.pp-call, #pp-modal, [data-action="close"], .pp-earlier-sms, #pp-jump-latest, .pp-user-photo, [data-media-act="expand"], [data-think-toggle], [data-i18n-toggle]')) return;
         event.stopImmediatePropagation();
         if (event.type === 'click') event.preventDefault();
     };
@@ -2213,7 +2195,7 @@ function ensureUi() {
     root.querySelectorAll('[data-tab]').forEach(btn => {
         btn.addEventListener('click', () => {
             const tab = root.dataset.screen === 'wallet' && btn.matches('.pocket-phone-topbar [data-tab="home"]')
-                ? walletOrigin : btn.getAttribute('data-tab');
+                ? 'roster' : btn.getAttribute('data-tab');
             if (['sms', 'more', 'memory', 'character-voice', 'contact'].includes(tab) && !getActiveCharacter()) {
                 if (tab !== 'sms') toastr?.info?.('请先从「最近对话」选一个角色');
                 showView('roster', { pickFor: tab });
@@ -2233,7 +2215,6 @@ function ensureUi() {
             scheduleUiWork(() => {
                 if (root.dataset.screen !== tab) return;
                 if (tab === 'roster') renderCharacterRoster();
-                if (tab === 'more') syncMultilangMoreLabel();
                 if (tab === 'memory') void syncMemoryPage();
             });
         });
@@ -2256,10 +2237,8 @@ function ensureUi() {
         }
         if (!getActiveCharacter()) return toastr.info('请先选择角色，再设置角色表情包或语言');
         if (id === STICKER_ENTRY) {
-            const hasPacks = getSettings().stickerPacks.length > 0;
-            showView(hasPacks ? 'more' : 'stickers');
-            if (hasPacks) root.querySelector('[data-view="more"] .pp-character-stickers')?.scrollIntoView({ block: 'nearest' });
-            return;
+            if (getSettings().stickerPacks.length && sameChat()) return openQuickStickerSettings();
+            return showView('stickers');
         }
         openMultilangLanguagePicker();
     }
@@ -2297,6 +2276,7 @@ function ensureUi() {
     });
 
     bindBubbleInteractions(root);
+    bindSmsScroll(root);
     bindWallet(root);
     root.querySelector('#pp-avatar-file')?.addEventListener('change', onAvatarFilePicked);
     root.querySelector('#pp-import-file')?.addEventListener('change', onImportFilePicked);
@@ -2360,7 +2340,6 @@ function showView(name, { pickFor } = {}) {
     if (name === 'more') {
         syncIdleSettings();
         syncRecallSettings();
-        syncMoreVoiceSummary();
     }
     // 保存记忆设置，离开语音页时结束试听。
     if (current === 'memory' && name !== 'memory') {
@@ -2390,14 +2369,13 @@ function showView(name, { pickFor } = {}) {
         renderThreadList();
     }
     if (name === 'wallet') {
-        walletOrigin = current === 'roster' ? 'roster' : 'more';
         walletFilter = 'all';
         renderWallet();
         root.querySelector('.pp-wallet-page').scrollTop = 0;
     }
     if (name === 'wallet' || current === 'wallet') {
         const home = root.querySelector('.pocket-phone-topbar [data-tab="home"]');
-        home.title = name !== 'wallet' ? '返回桌面' : walletOrigin === 'roster' ? '返回最近对话' : '返回更多';
+        home.title = name === 'wallet' ? '返回最近对话' : '返回桌面';
         home.setAttribute('aria-label', home.title);
     }
     if (name === 'roster' && pickFor === 'preset') root.dataset.pickFor = 'preset';
@@ -2419,14 +2397,18 @@ function showView(name, { pickFor } = {}) {
         back.setAttribute('aria-label', current === 'home' ? '返回桌面' : '返回短信');
     }
     root.querySelector('[data-action="close"]').hidden = !['home', 'sms', 'threads'].includes(name);
-    if (name === 'more') root.querySelector('[data-more-action="offline"]').hidden = !currentBranch() || currentRecord()?.spectator || !sameChat();
-    root.querySelector('.pocket-phone-topbar [data-tab="sms"]').hidden =
-        name !== 'more' && !(name === 'preset' && ['sms', 'contact'].includes(current));
-    if (name === 'stickers') {
-        const back = root.querySelector('#pp-sticker-back');
-        const fromSms = current === 'sms';
-        back.dataset.returnTo = fromSms ? 'sms' : 'home';
-        back.setAttribute('aria-label', fromSms ? '返回短信' : '返回桌面');
+    if (name === 'more' && current !== 'more') root.querySelector('[data-view="more"]').scrollTop = 0;
+    const smsBack = root.querySelector('.pocket-phone-topbar [data-tab="sms"]');
+    const stickerBack = field('pp-sticker-back');
+    if (name === 'stickers' && current === 'preset') stickerBack.dataset.fromSms = String(!smsBack.hidden);
+    const fromSms = ['sms', 'contact'].includes(current) || (current === 'stickers' && stickerBack.dataset.fromSms === 'true');
+    smsBack.hidden = name !== 'more' && !(name === 'preset' && fromSms);
+    if (['stickers', 'memory', 'character-voice'].includes(name) && current !== name) {
+        const back = field(name === 'stickers' ? 'pp-sticker-back' : 'pp-' + name + '-back');
+        const fromPreset = name === 'stickers' && current === 'preset';
+        back.dataset.returnTo = current === 'sms' ? 'sms' : fromPreset ? 'preset' : 'home';
+        back.title = current === 'sms' ? '返回短信' : fromPreset ? '返回预设' : '返回桌面';
+        back.setAttribute('aria-label', back.title);
     }
     for (const button of root.querySelectorAll('.pp-line-dock button')) {
         if (button.dataset.tab === name) button.setAttribute('aria-current', 'page');
@@ -2437,7 +2419,7 @@ function showView(name, { pickFor } = {}) {
     showHomeClock(root, name === 'home');
     if (name === 'home' && root.dataset.theme === 'mono') {
         root.querySelector('.pp-mono-api small').textContent = getSettings().apiMode === 'custom' ? '自定义' : '跟随酒馆';
-        syncMoreVoiceSummary();
+        syncHomeVoiceSummary();
     }
     if (name === 'sms') {
         syncComposerHint();
@@ -2760,6 +2742,29 @@ function phoneParameters(preset = activePhoneRecord()?.settings) {
     return Presets.parameters(preset || {}, connection);
 }
 
+// Only the request copy of a pre-heart SMS preset is eligible. A missing row
+// in a newer preset, a custom guide or a recorded removal is intentional.
+function projectLegacyHeart(settings, order) {
+    const { prompts, prompt_order } = settings;
+    if (!bundledPhonePreset || settings.extensions?.[MODULE_NAME]?.heartPromptRemoved
+        || prompts.some(p => p.identifier === HEART_ENTRY || /<心[理里]话\s*>/.test(p.content))
+        || prompt_order.some(g => g.order.some(row => row.identifier === HEART_ENTRY))) return;
+    const at = order.findIndex(row => row.identifier === 'sms_thinking_rules' && row.enabled);
+    if (at < 0 || !order.some(row => row.identifier === 'sms_user_input' && row.enabled)) return;
+    const guide = prompts.find(p => p.identifier === 'sms_thinking_rules');
+    const template = bundledPhonePreset.prompts.find(p => p.identifier === HEART_ENTRY);
+    if (!guide?.content || !template) return;
+    const hash = getStringHash(guide.content);
+    // Unmodified v1 or the two-part guide shared by v1.1 and early v1.2.
+    if (hash !== 5609315417109510 && hash !== 575300975424493) return;
+    if (hash === 575300975424493) {
+        const updated = bundledPhonePreset.prompts.find(p => p.identifier === 'sms_thinking_rules');
+        if (updated?.content) guide.content = updated.content;
+    }
+    prompts.push(structuredClone(template));
+    order.splice(at + 1, 0, { identifier: HEART_ENTRY, enabled: true });
+}
+
 // Project switches into a fresh copy. No view, model or conversation ever
 // writes its temporary choices to the library, even on reload or cancellation.
 function workingPreset(data = phoneTurnData) {
@@ -2772,11 +2777,12 @@ function workingPreset(data = phoneTurnData) {
     const group = data ? data.group : usesGroupRules() && currentRecord().group;
     // Compatibility is request-only. A missing row in a group-aware preset
     // may be a deliberate edit, so never re-seed those presets.
-    if (group && data && !Groups.hasEntries(settings)
-        && !settings.prompts.some(p => p.identifier.startsWith('pp_group_'))) {
-        data.legacyGroup = Groups.installEntries(settings);
-    }
     const order = Presets.selectedOrder({ ...record, settings }).order;
+    if (data && !Groups.hasEntries(settings)
+        && !settings.prompts.some(p => p.identifier.startsWith('pp_group_'))) {
+        if (group) data.legacyGroup = Groups.installEntries(settings);
+        else if (!data.call) projectLegacyHeart(settings, order);
+    }
     const voice = data?.voiceEntry ?? selectedVoiceEntry();
     const language = data ? data.Language : getActiveCharacter() && privateLanguage();
     const translate = data ? data.privateTranslate !== false : !directContact() || currentRecord().group.translate !== false;
@@ -2833,10 +2839,14 @@ function updateHeader() {
     const avatar = /** @type {HTMLImageElement|null} */ (document.getElementById('pocket-phone-avatar'));
     const view = document.querySelector('#pocket-phone-root .pocket-phone-view.active')?.getAttribute('data-view');
     const picking = document.getElementById('pocket-phone-root')?.dataset.pickFor === 'preset';
-    const pages = { home: document.getElementById('pocket-phone-root')?.dataset?.skinTitle || '小手机', wallet: '我的钱包', roster: picking ? '为预设选择角色' : '最近对话', api: 'API 设置', preset: '预设', theme: '主题', stickers: '表情包' };
+    const pages = { more: '更多设置', home: document.getElementById('pocket-phone-root')?.dataset?.skinTitle || '小手机', wallet: '我的钱包', roster: picking ? '为预设选择角色' : '最近对话', api: 'API 设置', preset: '预设', theme: '主题', stickers: '表情包' };
     if (contact) {
         contact.disabled = true;
         contact.removeAttribute('title');
+    }
+    if (view === 'more') {
+        field('pp-current-persona').textContent = getActiveUserInfo().name;
+        field('pp-more-color-label').textContent = field('pocket-phone-root').dataset.skinMessages === 'transcript' ? '发言人颜色' : '气泡颜色';
     }
     if (pages[view]) {
         if (title) title.textContent = pages[view];
@@ -2861,9 +2871,9 @@ function updateHeader() {
         contact.disabled = false;
         contact.title = usesGroupRules(rec) ? '打开群聊设置' : '打开角色设置';
     }
-    if (view === 'contact') renderContactPage(ch);
-    if (view === 'contact' || view === 'more') {
-        const section = document.querySelector(`#pocket-phone-root [data-view="${view}"] .pp-character-stickers`);
+    if (view === 'contact') {
+        renderContactPage(ch);
+        const section = document.querySelector('#pocket-phone-root [data-view="contact"] .pp-character-stickers');
         renderCharacterStickerSwitches(section, ch.key);
     }
     if (avatar) {
@@ -3482,17 +3492,78 @@ function prependSmsPage(box, button, html, boundaryTime) {
     restore();
 }
 
+// Allow only for subpixel rounding. Even a short scroll up is deliberate.
+function readingEarlierSms(box) {
+    return box.scrollHeight - box.clientHeight - Math.max(0, box.scrollTop) > 2;
+}
+
+function syncLatestButton(box, arrived = false) {
+    const button = document.getElementById('pp-jump-latest');
+    if (!button || !box.clientHeight) return;
+    const hidden = !readingEarlierSms(box);
+    if (button.hidden === hidden && !arrived) return;
+    button.hidden = hidden;
+    if (hidden || arrived) {
+        button.classList.toggle('has-new', !hidden && arrived);
+        button.setAttribute('aria-label', !hidden && arrived ? '有新消息，回到最新消息' : '回到最新消息');
+    }
+}
+
+function bindSmsScroll(root) {
+    const box = root.querySelector('#pocket-phone-messages');
+    const button = root.querySelector('#pp-jump-latest');
+    const update = () => syncLatestButton(box);
+    button.addEventListener('click', scrollMessagesToBottom);
+    box.addEventListener('scroll', update, { passive: true });
+    box.addEventListener('click', update);
+    // Keep following through keyboard resizes and late-loading media only
+    // when the user was already at the bottom before the layout changed.
+    const resized = () => {
+        if (!box.clientHeight) return;
+        if (button.hidden) scrollMessagesToBottom();
+        else update();
+    };
+    if (typeof ResizeObserver !== 'undefined') new ResizeObserver(resized).observe(box);
+    box.addEventListener('load', event => {
+        if (event.target.matches('img.pp-sticker-image, img.pp-user-photo')) resized();
+    }, true);
+}
+
+// Messages are rebuilt for each typing change. Preserve the first visible
+// bubble's offset even if a timestamp or a read receipt above it changes.
+function rememberSmsPosition(box) {
+    const scrollTop = box.scrollTop;
+    const top = box.getBoundingClientRect().top;
+    for (const row of box.querySelectorAll('[data-idx],[data-call-record]')) {
+        const rect = row.getBoundingClientRect();
+        if (rect.bottom <= top) continue;
+        const selector = row.hasAttribute('data-idx')
+            ? '[data-idx="' + row.dataset.idx + '"]' : '[data-call-record="' + row.dataset.callRecord + '"]';
+        return () => {
+            const current = box.querySelector(selector);
+            const delta = current ? current.getBoundingClientRect().top - rect.top : scrollTop - box.scrollTop;
+            if (Math.abs(delta) > .5) box.scrollTop += delta;
+        };
+    }
+    return () => { box.scrollTop = scrollTop; };
+}
+
 /**
  * @param {{ animateIdx?: number|null, forceBottom?: boolean, older?: HTMLButtonElement }} [opts]
  */
 function renderMessages(opts = {}) {
     const box = document.getElementById('pocket-phone-messages');
     if (!box) return;
-    if (!ownsRoom(currentRecord())) { box.replaceChildren(); return; }
+    if (!ownsRoom(currentRecord())) {
+        box.replaceChildren();
+        renderedSmsStart = null;
+        syncLatestButton(box);
+        return;
+    }
+    const reading = !opts.forceBottom && renderedSmsStart != null && readingEarlierSms(box);
     // The history limit counts individual turns. On screen one whole call
     // consumes one slot, even if it has hundreds of transcript rows.
-    const pageStart = count => {
-        let i = activeThread.length;
+    const pageStart = (count, i = activeThread.length) => {
         while (i && count > 0) {
             const m = activeThread[--i];
             if (!m.callId || m.status) count--;
@@ -3500,18 +3571,21 @@ function renderMessages(opts = {}) {
         while (i && activeThread[i-1].callId && !activeThread[i-1].status) i--;
         return i;
     };
-    const before = pageStart(visibleSmsCount);
+    // Keep the loaded page intact while reading. Advancing the 50-message
+    // window would otherwise drop the very message being read at its top.
+    let before = pageStart(visibleSmsCount);
+    if (reading) before = Math.min(before, renderedSmsStart);
     if (opts.older) {
+        before = renderedSmsStart ?? 0;
         if (!before || !box.contains(opts.older)) return;
         visibleSmsCount += Math.min(SMS_PAGE_SIZE, before);
     }
     cancelSmsPin();
-    const start = opts.older ? pageStart(visibleSmsCount) : before;
+    const start = opts.older ? pageStart(SMS_PAGE_SIZE, before) : before;
+    renderedSmsStart = start;
     const visible = activeThread.slice(start);
     const rows = opts.older ? visible.slice(0, before - start) : visible;
     const animateIdx = Number.isFinite(opts.animateIdx) ? Number(opts.animateIdx) : null;
-    const forceBottom = !!opts.forceBottom;
-    const stickBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
     hideBubbleMenu();
     // 重 roll 先隐藏整组，收到第一条完整气泡才替换记录。后续气泡仍用原下标。
     const writeAt = activeReply?.writeAt ?? activeThread.length;
@@ -3596,20 +3670,25 @@ function renderMessages(opts = {}) {
     if (opts.older) {
         prependSmsPage(box, opts.older, parts.join(''), boundary ? timeDivider(boundary, lineStamp(boundary.ts, today)) : '');
         syncVoiceControls();
+        syncLatestButton(box);
         return;
     }
     if (!activeReply && !currentRecord()?.spectator && supportsOpening() && activeThread.every(isReplyFailure)) {
         parts.push('<button type="button" class="pp-branch-start" title="使用当前聊天模型生成第一条短信"><i class="fa-solid fa-comment-dots" aria-hidden="true"></i>' + (usesGroupRules() ? '让群里的人先发' : '让对方先发') + '</button>');
     }
+    const restore = reading && rememberSmsPosition(box);
     replaceMessagesHtml(box, parts.join(''));
     renderPeekReminder(box);
     if (idleTypingRow && !activeReply) box.append(idleTypingRow);
     syncVoiceControls();
-    if (replaceEnd < activeThread.length) {
+    if (restore) {
+        restore();
+        syncLatestButton(box, animateIdx === activeThread.length - 1);
+    } else if (replaceEnd < activeThread.length) {
         // 重试历史轮次时，输入动画和新气泡都留在原处，不跳到对话末尾。
         const selector = phoneTyping ? '.pp-typing' : animateIdx != null ? `[data-idx="${animateIdx}"]` : null;
         if (selector) box.querySelector(selector)?.scrollIntoView({ block: 'nearest' });
-    } else if (forceBottom || stickBottom || phoneTyping || animateIdx != null) {
+    } else {
         scrollMessagesToBottom();
     }
 }
@@ -3625,16 +3704,18 @@ function scrollMessagesToBottom() {
     if (!box) return;
     cancelSmsPin();
     box.scrollTop = box.scrollHeight;
+    syncLatestButton(box);
     const pinned = box.scrollTop;
     pendingSmsPin = requestAnimationFrame(() => {
         pendingSmsPin = 0;
         if (Math.abs(box.scrollTop - pinned) <= 1) box.scrollTop = box.scrollHeight;
+        syncLatestButton(box);
     });
 }
 
 function setTypingIndicator(on) {
     phoneTyping = !!on;
-    renderMessages({ forceBottom: !!on });
+    renderMessages();
 }
 
 // A software keyboard can shrink or pan the visible area without changing
@@ -3690,7 +3771,6 @@ async function openPhone(tab) {
         selectLatestThread();
     }
     showView(want);
-    if (want === 'more') syncMultilangMoreLabel();
     if (want === 'memory') void syncMemoryPage();
 }
 
@@ -3978,6 +4058,7 @@ function syncRecallSettings() {
     if (!row) return;
     const character = getActiveCharacter();
     row.hidden = !character;
+    field('pp-recall-scope').textContent = character ? '当前角色 · ' + (getSettings().characterRoster?.[character.key]?.nickname || character.name) : '';
     field('pp-recall-percent').textContent = character ? currentRecallChance(character.key) + '%' : '';
 }
 
@@ -4064,7 +4145,7 @@ function showIdleTyping() {
     if (activeReply || !idleTypingRow || idleTypingRow.isConnected) return;
     const box = document.getElementById('pocket-phone-messages');
     if (!box) return;
-    const pinned = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+    const pinned = !readingEarlierSms(box);
     box.append(idleTypingRow);
     if (pinned) box.scrollTop = box.scrollHeight;
 }
@@ -4210,6 +4291,7 @@ function useThread(messages) {
     phoneTyping = false;
     activeThread = messages;
     visibleSmsCount = SMS_PAGE_SIZE;
+    renderedSmsStart = null;
     syncComposerHint();
     const saved = drafts.get(messages);
     if (input && saved) {
@@ -4371,7 +4453,7 @@ window.addEventListener('pagehide', () => {
     stopVoice();
 });
 
-function queueUserMessage(content, useQuote = true) {
+function queueUserMessage(content, useQuote = true, forceBottom = true) {
     if (currentRecord()?.spectator || liveCall) return;
     cancelCallFollowup();
     const message = { role: 'user', ...content, ts: Date.now(), pending: true };
@@ -4383,16 +4465,16 @@ function queueUserMessage(content, useQuote = true) {
     activeThread.push(message);
     syncComposerHint();
     persistThread();
-    renderMessages({ forceBottom: true });
+    renderMessages({ forceBottom });
 }
 
-function commitDraft() {
+function commitDraft(forceBottom = true) {
     const input = composerInput();
     const text = input?.value.trim();
     if (!text || currentRecord()?.spectator) return false;
     input.value = '';
     autoGrowComposerInput();
-    queueUserMessage({ text });
+    queueUserMessage({ text }, true, forceBottom);
     return true;
 }
 
@@ -4417,28 +4499,6 @@ function autoGrowComposerInput() {
     input.style.height = `${next}px`;
 }
 
-function syncMultilangMoreLabel() {
-    const label = document.querySelector('#pp-more-multilang .pp-more-multilang-label');
-    const item = document.getElementById('pp-more-multilang');
-    syncPhonePresetEntries({ render: true });
-    const on = currentRecord()?.group ? currentRecord().group.translate !== false : Boolean(getLanguageMacroValue());
-    const lang = getLanguageOption();
-    if (label) {
-        label.textContent = directContact() ? privateLanguage() + (on ? ' · 附翻译' : ' · 不翻译') : currentRecord()?.group ? groupLanguageLabel() : on ? (lang?.label || '未选语言') : '已关闭';
-    }
-    item?.classList.toggle('pp-more-item-on', on);
-}
-
-function openMoreSheet() {
-    showView('more');
-    scheduleUiWork(() => syncMultilangMoreLabel());
-}
-
-function closeMoreSheet() {
-    // 兼容旧调用：回到短信页
-    showView('sms');
-}
-
 function handleMoreAction(action) {
     switch (action) {
         case 'call-settings':
@@ -4447,36 +4507,14 @@ function handleMoreAction(action) {
                 saveSettingsDebounced();
             });
             break;
-        case 'offline':
-            offerOfflineChat();
-            break;
-        case 'preset':
-            showView('preset');
-            break;
-        case 'new-chat':
-            openThreadSwitcher();
-            break;
         case 'bubble-color':
             openBubbleColorEditor();
-            break;
-        case 'voice-id':
-            if (currentRecord()?.group) groupVoiceEditor(currentRecord());
-            else showView('character-voice');
             break;
         case 'recall':
             openRecallSettings();
             break;
-        case 'toggle-multilang':
-            toggleMultilang();
-            break;
         case 'switch-user':
             openPersonaSwitcher();
-            break;
-        case 'chat-bg':
-            openChatBackgroundEditor();
-            break;
-        case 'memory':
-            openMemoryPage();
             break;
         default:
             break;
@@ -4794,7 +4832,7 @@ function bindComposerPanels(root) {
         if (composing || !sameChat()) return;
         // Tapping another button can reset a blurred textarea's selection on mobile.
         if (!toolsOpen()) emojiRange = [input.selectionStart, input.selectionEnd];
-        const pinned = messages.scrollHeight - messages.clientHeight - messages.scrollTop < 80;
+        const pinned = !readingEarlierSms(messages);
         hideBubbleMenu();
         input.blur();
         pauseTimer();
@@ -4836,8 +4874,13 @@ function bindComposerPanels(root) {
         else if (action === 'packs') openQuickStickerSettings();
         else if (action === 'wallet') openQuickWallet();
         else if (action === 'voice-id') openQuickVoiceEditor();
-        else if (action === 'more') openMoreSheet();
-        else handleMoreAction(action);
+        else if (action === 'more') showView('more');
+        else if (action === 'offline') offerOfflineChat();
+        else if (action === 'preset') showView('preset');
+        else if (action === 'new-chat') openThreadSwitcher();
+        else if (action === 'toggle-multilang') openMultilangLanguagePicker();
+        else if (action === 'chat-bg') openChatBackgroundEditor();
+        else if (action === 'memory') openMemoryPage();
     });
 
     // The top handle can also be pulled down on touch screens.
@@ -5283,10 +5326,6 @@ async function refreshMemoryModelList({ silent = true } = {}) {
 function openMemoryPage() {
     if (!currentRecord()) return openThreadSwitcher();
     const root = field('pocket-phone-root');
-    const back = field('pp-memory-back');
-    back.dataset.origin = root.dataset.screen === 'sms' ? 'sms' : 'more';
-    back.title = back.dataset.origin === 'sms' ? '返回短信' : '返回更多';
-    back.setAttribute('aria-label', back.title);
     showView('memory');
     root.querySelector('[data-view="memory"]').scrollTop = 0;
     void syncMemoryPage();
@@ -5784,13 +5823,9 @@ function bindMemoryPageEvents(root) {
         persistSettingsNow();
     };
     root.querySelector('#pp-memory-back')?.addEventListener('click', e => {
-        if (e.currentTarget.dataset.origin === 'sms') {
-            showView('sms');
-            renderMessages();
-        } else {
-            showView('more');
-            syncMultilangMoreLabel();
-        }
+        const origin = e.currentTarget.dataset.returnTo || 'home';
+        showView(origin);
+        if (origin === 'sms') renderMessages();
     });
     root.querySelector('#pp-memory-prompt-reset')?.addEventListener('click', () => {
         const ta = /** @type {HTMLTextAreaElement|null} */ (document.getElementById('pp-memory-prompt'));
@@ -5999,7 +6034,7 @@ function openMultilangLanguagePicker() {
                 return false;
             }
             setCharPhoneLanguage(id, ch.key, input.value);
-            syncMultilangMoreLabel();
+            syncPhonePresetEntries({ render: true });
             renderMessages();
             toastr?.success?.(id ? '已保存角色语言' : '已关闭多语言');
         },
@@ -6020,11 +6055,6 @@ function openMultilangLanguagePicker() {
         select(btn.dataset.lang);
         if (btn.dataset.lang === 'custom') input.focus();
     });
-}
-
-function toggleMultilang() {
-    // 改为打开语言选择；不再单纯翻转开关
-    openMultilangLanguagePicker();
 }
 
 function threadDate(ts) {
@@ -6807,7 +6837,7 @@ function groupLanguageEditor(rec) {
             g.members.forEach((m,i) => { m.language = directContact(rec) ? language : values[i] || ''; });
             persistSettingsNow();
             updateHeader();
-            syncMultilangMoreLabel();
+            syncPhonePresetEntries({ render: true });
         },
     });
 }
@@ -7251,7 +7281,7 @@ async function deliverSocial(plan, raw, origin, users, replies, stickers, isCurr
     }
     const box = document.getElementById('pocket-phone-messages');
     if (box && currentRecord()===plan.source && field('pocket-phone-root')?.dataset.screen==='sms') {
-        const atBottom = box.scrollHeight - box.clientHeight - box.scrollTop < 36;
+        const atBottom = !readingEarlierSms(box);
         if (renderPeekReminder(box) && atBottom) scrollMessagesToBottom();
     }
     noteSocial(plan.preset,'已分发到 '+children.length+' 个对话'+(result.skipped ? '，跳过 '+result.skipped+' 项' : ''));
@@ -8045,7 +8075,6 @@ function closeModal(reason) {
 
 // 钱包只读取小手机的虚拟流水。模型只能提出一笔待领取的钱，不能直接改余额。
 let walletFilter = 'all';
-let walletOrigin = 'more';
 
 function paymentPreview(message) {
     const p = message.payment;
@@ -8200,7 +8229,7 @@ function openPayment(message, key, onReturn) {
             return;
         }
         persistSettingsNow();
-        if (thread.messages === activeThread) renderMessages({ forceBottom: true });
+        if (thread.messages === activeThread) renderMessages();
         walletFilter = 'all';
         renderWallet();
         if (action === 'claim') {
@@ -8459,12 +8488,11 @@ function savedVoiceProvider(provider) {
 // Voice IDs belong to character cards, independently of chats and API settings.
 const voiceContacts = new Map();
 
-function syncMoreVoiceSummary() {
+function syncHomeVoiceSummary() {
     const ch = getActiveCharacter();
     const ids = characterVoiceIds(getSettings().characterOverrides?.[ch?.key] || {});
     const count = Object.values(ids).filter(Boolean).length;
     const summary = !ch ? '管理音色' : directContact() ? '私聊音色' : currentRecord()?.group ? '群聊音色' : count ? '已设置 ' + count + ' 个' : '使用默认音色';
-    field('pp-more-voice-summary').textContent = summary;
     document.querySelector('#pocket-phone-root .pp-mono-sound small').textContent = summary;
 }
 
@@ -8631,7 +8659,7 @@ function saveVoiceEditor(form, contact) {
     saveCharacterVoiceIds(override, ids);
     contact.ids = characterVoiceIds(override);
     persistSettingsNow();
-    syncMoreVoiceSummary();
+    syncHomeVoiceSummary();
 }
 
 function openQuickVoiceEditor() {
@@ -8645,7 +8673,8 @@ function openQuickVoiceEditor() {
     };
     openModal({
         chatTool: 'voice', title: contact.name + ' · 音色 ID',
-        bodyHtml: voiceEditorHtml(contact, true) + '<p class="pp-voice-note">' + voiceEditorNote() + '</p>',
+        bodyHtml: voiceEditorHtml(contact, true) + '<p class="pp-voice-note">' + voiceEditorNote() + '</p>'
+            + '<button type="button" class="pp-secondary-btn" id="pp-manage-voices">管理全部音色</button>',
         okLabel: '保存音色',
         onOk() {
             if (!sameChat() || getActiveCharacter()?.key !== contact.key) return;
@@ -8657,6 +8686,17 @@ function openQuickVoiceEditor() {
         },
     });
     const form = field('pp-modal-body').querySelector('.pp-voice-editor');
+    field('pp-manage-voices').onclick = () => {
+        if (!sameChat() || getActiveCharacter()?.key !== contact.key) return;
+        closeModal();
+        showView('character-voice');
+        // Carry the current draft over without saving it.
+        const current = field('pp-character-voice-current');
+        for (const input of current.querySelectorAll('[data-voice-provider]')) {
+            const draft = form.querySelector('[data-voice-provider="' + CSS.escape(input.dataset.voiceProvider) + '"]');
+            if (draft) input.value = draft.value;
+        }
+    };
     form.addEventListener('submit', event => {
         event.preventDefault();
         field('pp-modal-ok').click();
@@ -8673,7 +8713,7 @@ function openQuickVoiceEditor() {
 
 function bindCharacterVoiceEvents(root) {
     const page = root.querySelector('[data-view="character-voice"]');
-    field('pp-character-voice-back').addEventListener('click', () => showView('more'));
+    field('pp-character-voice-back').addEventListener('click', event => showView(event.currentTarget.dataset.returnTo || 'home'));
     page.addEventListener('input', event => {
         stopVoice();
         if (event.target === field('pp-character-voice-search')) filterVoiceContacts();
@@ -9116,7 +9156,7 @@ function renderVoiceForm(connection, provider, catalog) {
         : meta.id === 'elevenlabs' ? '直连 ElevenLabs 官网（api.elevenlabs.io），请使用官网 API Key。中转地址请在「自定义 URL」填写。'
         : eleven ? '测试只查询音色，不需要模型列表权限。可先选 eleven_multilingual_v2 试听默认音色，可能产生费用。'
         : compatible ? '测试连接只读取模型列表。点「试听」验证合成和播放，可能产生费用。手机和电脑需分别保存密钥。'
-        : '保存后，本机浏览器会按酒馆账号和服务地址记住密钥。新合成和试听可能产生费用。角色音色请在「更多」中设置。';
+        : '保存后，本机浏览器会按酒馆账号和服务地址记住密钥。新合成和试听可能产生费用。角色音色请在「＋ → 音色 ID」中设置。';
     field('pp-voice-preview').hidden = device;
 }
 
@@ -11811,7 +11851,7 @@ function beginCall(incoming = false, invitation) {
         finish(status, byText) {
             liveCall = null;
             if (thread !== activeThread || !sameChat()) return;
-            renderMessages({forceBottom:true});
+            renderMessages();
             syncComposerHint();
             if (status === 'interrupted') return;
             persistSettingsNow();
@@ -11968,6 +12008,17 @@ async function generateModelReply(userTexts, opts = {}) {
     const displayed = new WeakMap();
     const deliveryText = bubble => contact && record.group?.translate === false
         ? splitTranslation(bubble.text).original : bubble.text;
+    // Whichever arrives second completes the pair. Keep this reference local
+    // to the turn so a late block cannot land on a newer or unrelated SMS.
+    let liveHeart, firstVisibleReply;
+    const onHeart = resolveSpeaker ? undefined : heart => {
+        if (!isCurrent()) return;
+        liveHeart = heart;
+        if (!firstVisibleReply || !target.includes(firstVisibleReply)) return;
+        firstVisibleReply.heart = heart;
+        persistThread();
+        renderMessages();
+    };
     const pushBubbleLive = async (b) => {
         if (!isCurrent() || (record?.spectator && b.payment)) return;
         if (turn.delivered) {
@@ -12003,6 +12054,10 @@ async function generateModelReply(userTexts, opts = {}) {
             msg.speakerId=record.contactId;
         }
         if (b.recall) msg.recall = b.recall;
+        if (onHeart && !msg.recall && !firstVisibleReply && isReply(msg)) {
+            firstVisibleReply = msg;
+            if (liveHeart) msg.heart = liveHeart;
+        }
         if (b.payment) msg.payment = { ...b.payment, id: newLocalId('gift') };
         if (b.role === 'sticker') attachSticker(msg,stickers);
         // A stopped or failed request with no bubble is retryable with the photo.
@@ -12040,7 +12095,7 @@ async function generateModelReply(userTexts, opts = {}) {
         turn.delivered = true;
         turn.writeAt += 1;
         persistThread();
-        renderMessages({ animateIdx: at, forceBottom: true });
+        renderMessages({ animateIdx: at });
         lastShownAt = Date.now();
         previousSpeaker = b.speaker;
         if (refreshWallet && (field('pocket-phone-root')?.dataset?.screen === 'wallet'
@@ -12070,7 +12125,7 @@ async function generateModelReply(userTexts, opts = {}) {
             if (revise) revise(revisions);
             persistThread();
             renderMessages();
-        });
+        }, { onHeart });
         // API 原生 reasoning_content（DeepSeek/Claude thoughts 等）与预设要求的 <think> 不是一路；
         // 只作「正文里完全没有思维标签」时的兜底，避免把模型内部推理误当成预设思维链。
         let apiNativeReasoning = '';
@@ -12176,12 +12231,14 @@ async function generateModelReply(userTexts, opts = {}) {
         const presetThinking = String(parserSerial.getThinking() || '').trim();
         const thinking = presetThinking || stripPhotoMemories(String(apiNativeReasoning || '')).trim();
         const heart = parserSerial.getHeart();
+        // Finalize readings, group hearts, recall-only turns and truncated
+        // blocks recovered at end(). A live heart may already be open.
         if (thinking || heart) {
             const replies = activeThread.filter(m => m.replyGroupId === replyGroupId && isReply(m));
             const first = replies.find(m => !m.recall) || replies[0];
-            if (first) {
+            if (first && (thinking || first.heart !== heart)) {
                 if (thinking) first.thinking = thinking;
-                if (heart) first.heart = heart;
+                if (heart && first.heart !== heart) first.heart = heart;
                 persistThread();
                 renderMessages();
             }
@@ -12267,7 +12324,7 @@ async function requestModelReply(automatic = false) {
         if (!automatic) toastr?.warning?.('请先选择角色并进入对话');
         return;
     }
-    commitDraft();
+    commitDraft(!automatic);
     const pending = collectPendingUserTexts(automatic);
     if (automatic && !pending.length) return;
     if (!pending.length) {
@@ -12276,7 +12333,6 @@ async function requestModelReply(automatic = false) {
     }
 
     clearReplyFailures();
-    scrollMessagesToBottom();
     await generateModelReply(pending);
 }
 
@@ -13115,7 +13171,6 @@ function onChatContextChanged() {
         const root = document.getElementById('pocket-phone-root');
         if (root?.classList.contains('pocket-phone-open')) {
             updateHeader();
-            syncMultilangMoreLabel();
         }
         return;
     }
@@ -13132,7 +13187,6 @@ function onChatContextChanged() {
         const root = document.getElementById('pocket-phone-root');
         if (root?.classList.contains('pocket-phone-open')) {
             updateHeader();
-            syncMultilangMoreLabel();
         }
         return;
     }
@@ -13144,9 +13198,10 @@ function onChatContextChanged() {
     if (root?.classList.contains('pocket-phone-open')) {
         // A manual host switch finishes in resumeWindow once Tavern has loaded.
         if (root.dataset.screen === 'threads' && field('pp-threads').inert) return;
+        // bindThread refreshes the preset on a new selection. A late event for
+        // the same chat must not remount the editor over an unsaved draft.
         if (root.dataset.pickFor === 'preset' || root.dataset.screen === 'preset') selectLatestThread();
         else void openCharacterConversation();
-        syncMultilangMoreLabel();
     }
 }
 

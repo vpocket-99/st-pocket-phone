@@ -439,7 +439,7 @@ export function stripPhotoMemories(value, onPhoto) {
     }).replace(/<\/?photo_memory\b[^>]*(?:>|$)/gi, '');
 }
 
-export function createTagStreamParser(onBubble, onPhoto, resolveSpeaker, onTranslation, {taggedOnly=false} = {}) {
+export function createTagStreamParser(onBubble, onPhoto, resolveSpeaker, onTranslation, {taggedOnly=false, onHeart} = {}) {
     // A provider can send an adjacent <i18n> in a later chunk. Retain the
     // exact eligible bubble, never "the last visible message" (which could
     // belong to someone else after a rejected signature).
@@ -519,10 +519,12 @@ export function createTagStreamParser(onBubble, onPhoto, resolveSpeaker, onTrans
         // Don't interpret an example inside an unfinished reading or monologue
         // as a sent SMS. Only the role's separate block belongs to this panel.
         if (!final && /<心[理里]话/.test(buf) && unclosedThinkDepth(buf)) return;
+        const previousHeart = heart;
         buf = buf.replace(/<心[理里]话\s*>([\s\S]*?)<\/心[理里]话\s*>/g, (_, text) => {
             heart = mergeThinkingParts(heart, text);
             return '\n';
         });
+        if (heart !== previousHeart) onHeart?.(heart);
         const opening = /<心[理里]话\s*>/.exec(buf);
         if (opening) {
             if (!final) return;
@@ -584,6 +586,7 @@ export function createTagStreamParser(onBubble, onPhoto, resolveSpeaker, onTrans
             buf += String(chunk);
             // Keep spaces at chunk boundaries inside a message until its closing tag.
             if (chunk.includes('>') && (/<\/(?:msg|voice|ima|表情|sticker|转账|红包|撤回|recall)\s*>/i.test(buf)
+                || (onHeart && emitted && /<\/心[理里]话\s*>/.test(buf))
                 || (adjacent && /<\/i18n>/i.test(buf)))) await drain(false);
         },
         async end() {
